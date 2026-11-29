@@ -1,0 +1,1328 @@
+[
+ {
+  "categorie": "Arms (Armor)",
+  "recette": "Antium Arms",
+  "nb": "3",
+  "detenteurs": "Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Arms (Armor)",
+  "recette": "Antium Arms Moss Camo",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Arms (Armor)",
+  "recette": "Antium Arms Sand",
+  "nb": "2",
+  "detenteurs": "Palasthan, Skyse"
+ },
+ {
+  "categorie": "Arms (Armor)",
+  "recette": "Antium Arms Storm",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Arms (Armor)",
+  "recette": "Antium Helmet Jet",
+  "nb": "3",
+  "detenteurs": "ALFREDO_O, Palasthan, Skyse"
+ },
+ {
+  "categorie": "Arms (Armor)",
+  "recette": "Aril Arms",
+  "nb": "3",
+  "detenteurs": "Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Arms (Armor)",
+  "recette": "Calico Arms Tactical",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Arms (Armor)",
+  "recette": "Corbel Arms Halcyon",
+  "nb": "2",
+  "detenteurs": "Hydrolik, Palasthan"
+ },
+ {
+  "categorie": "Arms (Armor)",
+  "recette": "Corbel Arms Mire",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Arms (Armor)",
+  "recette": "Dust Devil Armor Arms",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Arms (Armor)",
+  "recette": "Geist Armor Arms",
+  "nb": "3",
+  "detenteurs": "ALFREDO_O, Hydrolik, Palasthan"
+ },
+ {
+  "categorie": "Arms (Armor)",
+  "recette": "Geist Armor Arms ASD Edition",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Arms (Armor)",
+  "recette": "Geist Armor Arms Forest",
+  "nb": "2",
+  "detenteurs": "Palasthan, Skyse"
+ },
+ {
+  "categorie": "Arms (Armor)",
+  "recette": "Monde Arms",
+  "nb": "3",
+  "detenteurs": "ALFREDO_O, Palasthan, WIDENMAX"
+ },
+ {
+  "categorie": "Arms (Armor)",
+  "recette": "Monde Arms Delta Camo",
+  "nb": "2",
+  "detenteurs": "Palasthan, WIDENMAX"
+ },
+ {
+  "categorie": "Arms (Armor)",
+  "recette": "Monde Arms Hiro",
+  "nb": "3",
+  "detenteurs": "ALFREDO_O, Palasthan, WIDENMAX"
+ },
+ {
+  "categorie": "Arms (Armor)",
+  "recette": "Morozov-SH Arms",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Arms (Armor)",
+  "recette": "Strata Arms",
+  "nb": "2",
+  "detenteurs": "Palasthan, Skyse"
+ },
+ {
+  "categorie": "Arms (Armor)",
+  "recette": "Strata Arms Levski Edition",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Arms (Armor)",
+  "recette": "Testudo Arms Combustion",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Backpack (Armor)",
+  "recette": "H4-PBF Ammo Carrier",
+  "nb": "3",
+  "detenteurs": "ALFREDO_O, Palasthan, WIDENMAX"
+ },
+ {
+  "categorie": "Backpack (Armor)",
+  "recette": "Novikov Backpack Patina",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Backpack (Armor)",
+  "recette": "Testudo Backpack",
+  "nb": "3",
+  "detenteurs": "Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Backpack (Armor)",
+  "recette": "Testudo Backpack Combustion",
+  "nb": "4",
+  "detenteurs": "ALFREDO_O, Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Backpack (Armor)",
+  "recette": "Testudo Backpack Earthshake",
+  "nb": "2",
+  "detenteurs": "Palasthan, Skyse"
+ },
+ {
+  "categorie": "Container",
+  "recette": "GOLEM MC-4 Ore Pod",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Container",
+  "recette": "MISC Enhanced Ore Pod",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Cooler",
+  "recette": "NightFall Stealth A",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Cooler",
+  "recette": "SnowBlind Stealth A",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Cooler",
+  "recette": "VaporBlock Stealth B",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Cooler",
+  "recette": "Winter-Star SL Civilian D",
+  "nb": "3",
+  "detenteurs": "ALFREDO_O, Palasthan, Skyse"
+ },
+ {
+  "categorie": "Docking Collar",
+  "recette": "Bendix",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Docking Collar",
+  "recette": "Ezra",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Docking Collar",
+  "recette": "Harkin",
+  "nb": "2",
+  "detenteurs": "Palasthan, Skyse"
+ },
+ {
+  "categorie": "Docking Collar",
+  "recette": "Lindstrom",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Docking Collar",
+  "recette": "Marlin",
+  "nb": "4",
+  "detenteurs": "ALFREDO_O, Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Docking Collar",
+  "recette": "Norfield",
+  "nb": "2",
+  "detenteurs": "Palasthan, Skyse"
+ },
+ {
+  "categorie": "Docking Collar",
+  "recette": "RN-7s",
+  "nb": "3",
+  "detenteurs": "ALFREDO_O, Palasthan, Skyse"
+ },
+ {
+  "categorie": "Docking Collar",
+  "recette": "Torrez",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "Arclight \"Desert Shadow\" Pistol",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "Arclight \"Midnight\" Pistol",
+  "nb": "4",
+  "detenteurs": "ALFREDO_O, Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "Arclight \"Nightstalker\" Pistol",
+  "nb": "3",
+  "detenteurs": "Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "Arclight \"Warhawk\" Pistol",
+  "nb": "3",
+  "detenteurs": "Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "Atzkav \"Igniter\" Sniper Rifle",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "Atzkav \"Mirage\" Sniper Rifle",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "Coda \"Big Boss\" Pistol",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "Coda \"Nighthawk\" Pistol",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "Coda Pistol",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "Fresnel \"Molten\" Energy LMG",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "Fresnel \"Rockfall\" Energy LMG",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "Novian \"Wildshot\" Crossbow",
+  "nb": "1",
+  "detenteurs": "WIDENMAX"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "Parallax \"Sanguine\" Energy Assault Rifle",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "Parallax Energy Assault Rifle",
+  "nb": "3",
+  "detenteurs": "Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "Pulse \"Rouge\" Pistol",
+  "nb": "2",
+  "detenteurs": "ALFREDO_O, Skyse"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "Pulse Laser Pistol",
+  "nb": "2",
+  "detenteurs": "Palasthan, Skyse"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "Quartz \"Deadfall\" Energy SMG",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "R97 \"Righteous\" Shotgun",
+  "nb": "2",
+  "detenteurs": "Palasthan, Skyse"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "R97 Shotgun",
+  "nb": "4",
+  "detenteurs": "ALFREDO_O, Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "Ravager-212 Twin Shotgun",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "Ripper \"Sunblock\" SMG",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "Scalpel Sniper Rifle",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "Skarnov \"Raider Camo\" Rifle",
+  "nb": "2",
+  "detenteurs": "Palasthan, Skyse"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "Zenith \"Darkwave\" Laser Sniper Rifle",
+  "nb": "2",
+  "detenteurs": "Palasthan, WIDENMAX"
+ },
+ {
+  "categorie": "FPS Weapon",
+  "recette": "Zenith \"Landslide\" Laser Sniper Rifle",
+  "nb": "2",
+  "detenteurs": "Hydrolik, Palasthan"
+ },
+ {
+  "categorie": "Helmet (Armor)",
+  "recette": "Antium Helmet",
+  "nb": "4",
+  "detenteurs": "ALFREDO_O, Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Helmet (Armor)",
+  "recette": "Antium Helmet Maroon",
+  "nb": "2",
+  "detenteurs": "Palasthan, Skyse"
+ },
+ {
+  "categorie": "Helmet (Armor)",
+  "recette": "Antium Helmet Moss Camo",
+  "nb": "3",
+  "detenteurs": "ALFREDO_O, Palasthan, Skyse"
+ },
+ {
+  "categorie": "Helmet (Armor)",
+  "recette": "Antium Helmet Storm",
+  "nb": "2",
+  "detenteurs": "Palasthan, Skyse"
+ },
+ {
+  "categorie": "Helmet (Armor)",
+  "recette": "Aril Helmet",
+  "nb": "3",
+  "detenteurs": "Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Helmet (Armor)",
+  "recette": "BUL-H4 Helmet",
+  "nb": "3",
+  "detenteurs": "Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Helmet (Armor)",
+  "recette": "Calico Helmet Tactical",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Helmet (Armor)",
+  "recette": "Corbel Helmet Patina",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Helmet (Armor)",
+  "recette": "Defiance Helmet Tactical",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Helmet (Armor)",
+  "recette": "Geist Armor Helmet",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Helmet (Armor)",
+  "recette": "Geist Armor Helmet ASD Edition",
+  "nb": "3",
+  "detenteurs": "Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Helmet (Armor)",
+  "recette": "Manticore Helmet",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Helmet (Armor)",
+  "recette": "Monde Helmet",
+  "nb": "4",
+  "detenteurs": "ALFREDO_O, Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Helmet (Armor)",
+  "recette": "Monde Helmet Delta Camo",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Helmet (Armor)",
+  "recette": "Monde Helmet Hiro",
+  "nb": "2",
+  "detenteurs": "ALFREDO_O, Skyse"
+ },
+ {
+  "categorie": "Helmet (Armor)",
+  "recette": "Morozov-SH Helmet",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Helmet (Armor)",
+  "recette": "Tailwind Flight Helmet Airwolf",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Helmet (Armor)",
+  "recette": "Testudo Helmet Clanguard",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Helmet (Armor)",
+  "recette": "Testudo Helmet Combustion",
+  "nb": "3",
+  "detenteurs": "ALFREDO_O, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Helmet (Armor)",
+  "recette": "Testudo Helmet Earthshake",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Helmet (Armor)",
+  "recette": "Testudo Helmet Nightveil",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Legs (Armor)",
+  "recette": "Antium Legs",
+  "nb": "3",
+  "detenteurs": "Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Legs (Armor)",
+  "recette": "Antium Legs Maroon",
+  "nb": "3",
+  "detenteurs": "Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Legs (Armor)",
+  "recette": "Antium Legs Moss Camo",
+  "nb": "4",
+  "detenteurs": "ALFREDO_O, Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Legs (Armor)",
+  "recette": "Antium Legs Storm",
+  "nb": "3",
+  "detenteurs": "Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Legs (Armor)",
+  "recette": "Aril Legs",
+  "nb": "3",
+  "detenteurs": "Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Legs (Armor)",
+  "recette": "Calico Legs Tactical",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Legs (Armor)",
+  "recette": "Corbel Legs Mire",
+  "nb": "3",
+  "detenteurs": "Hydrolik, Palasthan, Skyse"
+ },
+ {
+  "categorie": "Legs (Armor)",
+  "recette": "Corbel Legs Patina",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Legs (Armor)",
+  "recette": "Dust Devil Armor Legs",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Legs (Armor)",
+  "recette": "Geist Armor Legs",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Legs (Armor)",
+  "recette": "Geist Armor Legs ASD Edition",
+  "nb": "2",
+  "detenteurs": "Palasthan, WIDENMAX"
+ },
+ {
+  "categorie": "Legs (Armor)",
+  "recette": "Monde Legs",
+  "nb": "3",
+  "detenteurs": "ALFREDO_O, Palasthan, WIDENMAX"
+ },
+ {
+  "categorie": "Legs (Armor)",
+  "recette": "Monde Legs Delta Camo",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Legs (Armor)",
+  "recette": "Monde Legs Hiro",
+  "nb": "2",
+  "detenteurs": "ALFREDO_O, Palasthan"
+ },
+ {
+  "categorie": "Legs (Armor)",
+  "recette": "Morozov-SH Legs",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Legs (Armor)",
+  "recette": "Strata Legs Levski Edition",
+  "nb": "2",
+  "detenteurs": "Palasthan, Skyse"
+ },
+ {
+  "categorie": "Legs (Armor)",
+  "recette": "Testudo Legs Clanguard",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Legs (Armor)",
+  "recette": "Testudo Legs Combustion",
+  "nb": "3",
+  "detenteurs": "ALFREDO_O, Palasthan, WIDENMAX"
+ },
+ {
+  "categorie": "Mining Modifier",
+  "recette": "Clearcut Module",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Misc",
+  "recette": "Metamaterial Test #152",
+  "nb": "2",
+  "detenteurs": "ALFREDO_O, WIDENMAX"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "@item_Name_scraper_Salvation_Medium",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "@item_Name_scraper_Salvation_Small",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Antium Core Jet",
+  "nb": "2",
+  "detenteurs": "ALFREDO_O, Palasthan"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Arbor MH1",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Batterie d'énergie Quartz pour SMG (45 cap)",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Batterie de pistolet laser pulsé (60 charges)",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Bras Antium Moss Camo",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Bras Geist ASD Edition",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Bras Monde",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Bras Monde Hiro",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Bras Morozov-SH Thule",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Bras Testudo Clanguard",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Bras Testudo Combustion",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Bras Testudo Earthshake",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Bras Testudo Turfwar",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "BUL-H4 Armure",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Casque de vol Tailwind pour ciels bleus",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Chargeur R97 (10 cap)",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Fresnel LMG à Énergie \"Molten\"",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "H4-PBF Chargeur de munitions",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Helix I",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Jambes Geist ASD Edition",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Jambes Monde",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Jambes Monde Hiro",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Jambes Palatino Sunstone",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Jambes Testudo",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Jambes Testudo Combustion",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Jambes Testudo Earthshake",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Klein-S1",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Mil/1/B DynaFlux",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Mil/2/B Bolide",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Mil/3/A QuadraCell MX",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Mil/3/B Fulgur",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Quartz \"Lumen\" SMG à Énergie",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Sniper Laser Zenith \"Darkwave\"",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Tête de recyclage Abrade",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Tête de recyclage Cinch",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Torse Monde",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Torse Monde Hiro",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Torse Palatino Metropolis",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Torse Testudo",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Torse Testudo Combustion",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Torse Testudo Earthshake",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Non classée",
+  "recette": "Torse Testudo Nightveil",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Power Plant",
+  "recette": "Bolide",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Power Plant",
+  "recette": "Bolide Military B",
+  "nb": "1",
+  "detenteurs": "WIDENMAX"
+ },
+ {
+  "categorie": "Power Plant",
+  "recette": "DynaFlux",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Power Plant",
+  "recette": "DynaFlux Military B",
+  "nb": "1",
+  "detenteurs": "WIDENMAX"
+ },
+ {
+  "categorie": "Power Plant",
+  "recette": "Fulgur",
+  "nb": "2",
+  "detenteurs": "Palasthan, WIDENMAX"
+ },
+ {
+  "categorie": "Power Plant",
+  "recette": "JS-400 Military A",
+  "nb": "1",
+  "detenteurs": "WIDENMAX"
+ },
+ {
+  "categorie": "Quantum Drive",
+  "recette": "Zephyr Stealth B",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Radar",
+  "recette": "Surveyor Industrial C",
+  "nb": "2",
+  "detenteurs": "Palasthan, Skyse"
+ },
+ {
+  "categorie": "Radar",
+  "recette": "Surveyor-Go Industrial C",
+  "nb": "2",
+  "detenteurs": "Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Radar",
+  "recette": "Surveyor-Lite Industrial C",
+  "nb": "3",
+  "detenteurs": "Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Radar",
+  "recette": "Surveyor-Max Industrial C",
+  "nb": "3",
+  "detenteurs": "Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Salvage Modifier",
+  "recette": "Hart Scraper Module",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Shield",
+  "recette": "Citadel Industrial B",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Shirt",
+  "recette": "Bellator Shirt and Waistcoat",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Torso (Armor)",
+  "recette": "Antium Core",
+  "nb": "3",
+  "detenteurs": "Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Torso (Armor)",
+  "recette": "Antium Core Maroon",
+  "nb": "2",
+  "detenteurs": "Palasthan, Skyse"
+ },
+ {
+  "categorie": "Torso (Armor)",
+  "recette": "Antium Core Moss Camo",
+  "nb": "3",
+  "detenteurs": "Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Torso (Armor)",
+  "recette": "Antium Core Storm",
+  "nb": "2",
+  "detenteurs": "Palasthan, Skyse"
+ },
+ {
+  "categorie": "Torso (Armor)",
+  "recette": "Aril Core",
+  "nb": "3",
+  "detenteurs": "Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Torso (Armor)",
+  "recette": "Calico Core Tactical",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Torso (Armor)",
+  "recette": "Corbel Core Patina",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Torso (Armor)",
+  "recette": "Dust Devil Armor Core",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Torso (Armor)",
+  "recette": "Geist Armor Core",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Torso (Armor)",
+  "recette": "Geist Armor Core ASD Edition",
+  "nb": "2",
+  "detenteurs": "Palasthan, Skyse"
+ },
+ {
+  "categorie": "Torso (Armor)",
+  "recette": "Geist Armor Core Whiteout",
+  "nb": "2",
+  "detenteurs": "Hydrolik, Palasthan"
+ },
+ {
+  "categorie": "Torso (Armor)",
+  "recette": "Monde Core",
+  "nb": "3",
+  "detenteurs": "ALFREDO_O, Palasthan, WIDENMAX"
+ },
+ {
+  "categorie": "Torso (Armor)",
+  "recette": "Monde Core Delta Camo",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Torso (Armor)",
+  "recette": "Monde Core Hiro",
+  "nb": "3",
+  "detenteurs": "ALFREDO_O, Palasthan, WIDENMAX"
+ },
+ {
+  "categorie": "Torso (Armor)",
+  "recette": "Morozov-SH Core",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Torso (Armor)",
+  "recette": "Strata Core",
+  "nb": "3",
+  "detenteurs": "ALFREDO_O, Palasthan, Skyse"
+ },
+ {
+  "categorie": "Torso (Armor)",
+  "recette": "Testudo Core Clanguard",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Torso (Armor)",
+  "recette": "Testudo Core Combustion",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Torso (Armor)",
+  "recette": "Testudo Core Nightveil",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Torso (Armor)",
+  "recette": "Testudo Core Turfwar",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Undersuit (Armor)",
+  "recette": "BUL-H4 Armor",
+  "nb": "2",
+  "detenteurs": "Palasthan, WIDENMAX"
+ },
+ {
+  "categorie": "Weapon Attachment",
+  "recette": "Arclight Pistol Battery (30 cap)",
+  "nb": "3",
+  "detenteurs": "Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Weapon Attachment",
+  "recette": "Arrowhead Sniper Rifle Battery (16 cap)",
+  "nb": "1",
+  "detenteurs": "WIDENMAX"
+ },
+ {
+  "categorie": "Weapon Attachment",
+  "recette": "Atzkav Sniper Rifle Battery (8 cap)",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Weapon Attachment",
+  "recette": "Coda Pistol Magazine (6 cap)",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Weapon Attachment",
+  "recette": "Deadrig Shotgun Magazine (8 cap)",
+  "nb": "2",
+  "detenteurs": "ALFREDO_O, Palasthan"
+ },
+ {
+  "categorie": "Weapon Attachment",
+  "recette": "Fresnel Energy LMG Battery (165 Cap)",
+  "nb": "2",
+  "detenteurs": "Palasthan, Skyse"
+ },
+ {
+  "categorie": "Weapon Attachment",
+  "recette": "Parallax Rifle Battery (80 Cap)",
+  "nb": "4",
+  "detenteurs": "ALFREDO_O, Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Weapon Attachment",
+  "recette": "Pulse Laser Pistol Battery (60 Cap)",
+  "nb": "3",
+  "detenteurs": "ALFREDO_O, Palasthan, WIDENMAX"
+ },
+ {
+  "categorie": "Weapon Attachment",
+  "recette": "Quartz Energy SMG Battery (45 cap)",
+  "nb": "1",
+  "detenteurs": "WIDENMAX"
+ },
+ {
+  "categorie": "Weapon Attachment",
+  "recette": "R97 Shotgun Magazine (18 cap)",
+  "nb": "3",
+  "detenteurs": "ALFREDO_O, Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Weapon Attachment",
+  "recette": "Ravager-212 Twin Shotgun Magazine (16 cap)",
+  "nb": "2",
+  "detenteurs": "ALFREDO_O, Palasthan"
+ },
+ {
+  "categorie": "Weapon Attachment",
+  "recette": "Scalpel Sniper Rifle Magazine (12 cap)",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Weapon Attachment",
+  "recette": "Skarnov Rifle Battery (30 cap)",
+  "nb": "2",
+  "detenteurs": "Palasthan, Skyse"
+ },
+ {
+  "categorie": "Weapon Attachment",
+  "recette": "Zenith Laser Sniper Rifle Battery (22 Cap)",
+  "nb": "2",
+  "detenteurs": "Palasthan, Skyse"
+ },
+ {
+  "categorie": "Weapon Gun",
+  "recette": "9-Series Longsword Cannon",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Weapon Gun",
+  "recette": "10-Series Greatsword Cannon",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Weapon Gun",
+  "recette": "11-Series Broadsword Cannon",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Weapon Gun",
+  "recette": "Attrition-1 Repeater",
+  "nb": "1",
+  "detenteurs": "Skyse"
+ },
+ {
+  "categorie": "Weapon Gun",
+  "recette": "Attrition-2 Repeater",
+  "nb": "3",
+  "detenteurs": "Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Weapon Gun",
+  "recette": "Attrition-3 Repeater",
+  "nb": "3",
+  "detenteurs": "Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Weapon Gun",
+  "recette": "M6A Cannon",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Weapon Gun",
+  "recette": "M7A Cannon",
+  "nb": "2",
+  "detenteurs": "Palasthan, Skyse"
+ },
+ {
+  "categorie": "Weapon Gun",
+  "recette": "M8A Cannon",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Weapon Gun",
+  "recette": "NN-14 Cannon",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Weapon Gun",
+  "recette": "NN-15 Cannon",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Weapon Gun",
+  "recette": "Singe Cannon (S1)",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Weapon Gun",
+  "recette": "Singe Cannon (S2)",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Weapon Gun",
+  "recette": "Singe Cannon (S3)",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Weapon Gun",
+  "recette": "Sledge I Mass Driver Cannon",
+  "nb": "2",
+  "detenteurs": "ALFREDO_O, Palasthan"
+ },
+ {
+  "categorie": "Weapon Gun",
+  "recette": "Sledge II Mass Driver Cannon",
+  "nb": "1",
+  "detenteurs": "ALFREDO_O"
+ },
+ {
+  "categorie": "Weapon Gun",
+  "recette": "Sledge III Mass Driver Cannon",
+  "nb": "2",
+  "detenteurs": "ALFREDO_O, Palasthan"
+ },
+ {
+  "categorie": "Weapon Gun",
+  "recette": "Strife Mass Driver Cannon",
+  "nb": "2",
+  "detenteurs": "ALFREDO_O, Palasthan"
+ },
+ {
+  "categorie": "Weapon Mining",
+  "recette": "Arbor MHV Mining Laser",
+  "nb": "3",
+  "detenteurs": "Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Weapon Mining",
+  "recette": "Lawson Mining Laser",
+  "nb": "4",
+  "detenteurs": "ALFREDO_O, Palasthan, Skyse, WIDENMAX"
+ },
+ {
+  "categorie": "Weapon Mining",
+  "recette": "Pitman Mining Laser",
+  "nb": "1",
+  "detenteurs": "Palasthan"
+ },
+ {
+  "categorie": "Weapon Mining",
+  "recette": "S0 Helix",
+  "nb": "2",
+  "detenteurs": "Palasthan, Skyse"
+ },
+ {
+  "categorie": "Weapon Mining",
+  "recette": "S00 Hofstede",
+  "nb": "3",
+  "detenteurs": "Palasthan, Skyse, WIDENMAX"
+ }
+]

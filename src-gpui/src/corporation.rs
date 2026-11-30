@@ -847,6 +847,8 @@ pub struct Ship {
     #[serde(default)]
     pub manufacturer: String,
     pub owner_id: Option<String>,
+    pub category: Option<String>,
+    pub capacity_scu: Option<f64>,
     pub location: Option<String>,
     #[serde(default)]
     pub status: ShipStatus,
@@ -868,29 +870,9 @@ pub enum ShipStatus {
     Unknown,
 }
 
-impl ShipStatus {
-    pub const ALL: [Self; 4] = [Self::Flyable, Self::Ingame, Self::Lent, Self::Reclaim];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Flyable => "Prêt au vol",
-            Self::Ingame => "En jeu",
-            Self::Lent => "Prêté",
-            Self::Reclaim => "À récupérer",
-            Self::Unknown => "Inconnu",
-        }
-    }
-}
-
-pub enum ShipPatch {
-    Location(String),
-    Status(ShipStatus),
-    Pledge(bool),
-}
-
 pub enum ShipChange {
     Create(Ship),
-    Update { id: String, patch: ShipPatch },
+    SetPledge { id: String, pledge: bool },
     Delete(String),
 }
 
@@ -898,7 +880,7 @@ impl ShipChange {
     fn id(&self) -> &str {
         match self {
             Self::Create(ship) => &ship.id,
-            Self::Update { id, .. } | Self::Delete(id) => id,
+            Self::SetPledge { id, .. } | Self::Delete(id) => id,
         }
     }
 
@@ -914,34 +896,20 @@ impl ShipChange {
                     json!({
                         "name": ship.name, "model": ship.model, "manufacturer": ship.manufacturer,
                         "owner_id": ship.owner_id, "location": ship.location, "status": ship.status,
+                        "category": ship.category, "capacity_scu": ship.capacity_scu,
                         "pledge": ship.pledge, "created_at": ship.created_at,
                     }),
                     true,
                 )?;
                 Ok(Some(saved.unwrap_or(ship)))
             }
-            Self::Update { id, patch } => {
-                let data = match patch {
-                    ShipPatch::Location(location) => {
-                        if let Some(ship) = &mut previous {
-                            ship.location = Some(location.clone());
-                        }
-                        json!({ "location": location })
-                    }
-                    ShipPatch::Status(status) => {
-                        if let Some(ship) = &mut previous {
-                            ship.status = status;
-                        }
-                        json!({ "status": status })
-                    }
-                    ShipPatch::Pledge(pledge) => {
-                        if let Some(ship) = &mut previous {
-                            ship.pledge = pledge;
-                        }
-                        json!({ "pledge": pledge })
-                    }
-                };
-                Ok(api.save_ship(&id, data, false)?.or(previous))
+            Self::SetPledge { id, pledge } => {
+                if let Some(ship) = &mut previous {
+                    ship.pledge = pledge;
+                }
+                Ok(api
+                    .save_ship(&id, json!({ "pledge": pledge }), false)?
+                    .or(previous))
             }
             Self::Delete(id) => {
                 api.delete("ships", &id)?;
@@ -1170,8 +1138,7 @@ mod tests {
 
     use super::{
         Operation, OperationChange, OperationStatus, ParticipationStatus, Rows, Ship, ShipChange,
-        ShipPatch, ShipStatus, Table, View, owner_names, parse_time, participant_count,
-        read_tables,
+        Table, View, owner_names, parse_time, participant_count, read_tables,
     };
     use crate::backend::tests::fixture;
     use crate::expenses::{ExpenseChange, ExpenseUpdate};
@@ -1291,6 +1258,7 @@ mod tests {
         let created = json!({
             "id": "sh-existing", "name": "Nomade", "model": "Nomad", "owner_id": "pilot-1",
             "manufacturer": "Consolidated Outland", "location": "Hangar", "status": "flyable", "pledge": true,
+            "category": "Transporteur", "capacity_scu": 24.0,
         });
         let mut saved = created.clone();
         saved["location"] = json!("Orison");
@@ -1311,22 +1279,27 @@ mod tests {
             .flatten()
             .unwrap();
         assert_eq!(confirmed.location.as_deref(), Some("Orison"));
-        let updated = ShipChange::Update {
+        assert_eq!(confirmed.category.as_deref(), Some("Transporteur"));
+        assert_eq!(confirmed.capacity_scu, Some(24.0));
+        let updated = ShipChange::SetPledge {
             id: confirmed.id.clone(),
-            patch: ShipPatch::Status(ShipStatus::Lent),
+            pledge: false,
         }
         .send(&api, Some(confirmed))
         .ok()
         .flatten()
         .unwrap();
-        assert!(updated.status == ShipStatus::Lent);
+        assert!(!updated.pledge);
+        assert_eq!(updated.capacity_scu, Some(24.0));
         assert!(ShipChange::Delete(updated.id).send(&api, None).is_ok());
         let requests = server.join().unwrap();
         assert_eq!(requests[0], requests[1]);
         assert_eq!(requests[0]["createOnly"], true);
         assert_eq!(requests[0]["id"], "sh-existing");
         assert!(requests[0]["data"].get("id").is_none());
-        assert_eq!(requests[2]["data"], json!({"status":"lent"}));
+        assert_eq!(requests[0]["data"]["category"], "Transporteur");
+        assert_eq!(requests[0]["data"]["capacity_scu"], 24.0);
+        assert_eq!(requests[2]["data"], json!({"pledge":false}));
         assert_eq!(requests[3]["action"], "del");
     }
 

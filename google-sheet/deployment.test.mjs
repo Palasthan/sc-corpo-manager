@@ -178,9 +178,12 @@ test('batched reads read the sheet once and retrying a fleet write keeps one row
   assert.equal(result.tables.ships[0].owner_id, 'u_aurore');
   assert.equal(post({ action: 'list_many', token: legacyToken, tables: ['ships', 'users'] }).ok, false);
   const request = { action: 'upsert', token: legacyToken, table: 'ships', id: 'sh_retry', createOnly: true,
-    data: { owner_id: 'u_aurore', model: 'Nomad' } };
+    data: { owner_id: 'u_aurore', model: 'Nomad', category: 'Transporteur', capacity_scu: 24 } };
   assert.deepEqual(post(request).item, { ...request.data, id: request.id });
   assert.equal(post({ ...request, data: { ...request.data, model: 'Changed' } }).item.model, 'Nomad');
+  assert.equal(post({ ...request, token: secondToken, createOnly: false, data: { pledge: true } }).ok, false);
+  assert.deepEqual(post({ ...request, createOnly: false, data: { pledge: true } }).item,
+    { ...request.data, id: request.id, pledge: true });
   assert.equal(post({ action: 'list', token: legacyToken, table: 'ships' }).items.filter((row) => row.id === request.id).length, 1);
 });
 

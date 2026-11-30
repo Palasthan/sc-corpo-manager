@@ -112,8 +112,9 @@ Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
   le solde Tricount d’un membre. **Tableau de bord** affiche les compteurs de la corporation
   et sa prochaine opération.
 - **Membres** permet de chercher par pseudo et de changer son propre statut. Dans **Flotte**,
-  déclare un vaisseau et gère la localisation, le statut et le pledge de tes vaisseaux. La fiche
-  affiche les caractéristiques du Wiki et peut ouvrir le visualiseur 3D RSI sous Windows.
+  déclare un vaisseau et gère le pledge de tes vaisseaux. La catégorie en français et la capacité
+  cargo en SCU proviennent du Wiki. La fiche affiche les caractéristiques du Wiki et peut ouvrir
+  le visualiseur 3D RSI sous Windows.
 - **Planning** affiche les opérations de la corporation par semaine. La fiche d’une opération
   permet de gérer son inscription et, pour l’organisateur, les participants et le statut de l’opération.
 - **Tricount** partage les dépenses et gains en aUEC entiers. Le payeur ou destinataire du gain

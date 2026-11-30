@@ -14,6 +14,8 @@ pub struct Vehicle {
     pub size: String,
     pub crew: String,
     pub cargo: String,
+    pub category: Option<String>,
+    pub capacity_scu: Option<f64>,
     pub msrp: String,
     pub wiki: Option<Url>,
     pub rsi: Option<Url>,
@@ -76,6 +78,22 @@ pub fn find(model: &str) -> Result<Option<Vehicle>, String> {
         .map(|_| decode_vehicle(&detail["data"], model)))
 }
 
+pub fn find_by_name(model: &str) -> Result<Option<Vehicle>, String> {
+    let model = model.trim();
+    let client = wiki_client()?;
+    let mut url = api_url("/api/vehicles");
+    url.path_segments_mut()
+        .expect("Valid Wiki base URL")
+        .push(model);
+    let response: Value = get(&client, url)?;
+    let data = &response["data"];
+    Ok(["name", "game_name", "slug", "class_name"]
+        .iter()
+        .filter_map(|&key| data[key].as_str())
+        .any(|identifier| identifier.eq_ignore_ascii_case(model))
+        .then(|| decode_vehicle(data, model)))
+}
+
 pub fn thumbnail(vehicle: &Vehicle) -> Option<Arc<Image>> {
     thumbnail_at(vehicle.thumbnail.clone()?)
 }
@@ -126,12 +144,34 @@ fn decode_vehicle(value: &Value, model: &str) -> Vehicle {
         crew: field(&value["crew"]).unwrap_or_else(unavailable),
         cargo: field(&value["cargo_capacity"])
             .map_or_else(unavailable, |cargo| format!("{cargo} SCU")),
+        category: french_category(value),
+        capacity_scu: value["cargo_capacity"].as_f64().filter(|&scu| scu >= 0.0),
         msrp: field(&value["msrp"]).map_or_else(unavailable, |price| format!("${price}")),
         wiki: secure_url(&value["web_url"]).filter(|url| {
             host_matches(url, "star-citizen.wiki") || host_matches(url, "starcitizen.tools")
         }),
         rsi: secure_url(&value["pledge_url"]).filter(is_rsi_url),
         thumbnail: secure_url(&value["images"][0]["thumbnail_url"]),
+    }
+}
+
+fn french_category(value: &Value) -> Option<String> {
+    let category = value["type"]["fr_FR"]
+        .as_str()
+        .filter(|category| !category.trim().is_empty());
+    match category {
+        Some("Industrial") => Some("Industriel".into()),
+        Some(category) => Some(category.to_owned()),
+        None => match value["career"].as_str()? {
+            "Combat" => Some("Combat".into()),
+            "Competition" => Some("Compétition".into()),
+            "Exploration" => Some("Exploration".into()),
+            "Generalist" | "Multi-Role" => Some("Polyvalent".into()),
+            "Industrial" => Some("Industriel".into()),
+            "Support" => Some("Soutien".into()),
+            "Transporter" => Some("Transporteur".into()),
+            _ => None,
+        },
     }
 }
 
@@ -181,6 +221,7 @@ mod tests {
             &json!({
                 "name": "Nomad", "manufacturer": {"name": {"fr_FR": "Consolidated Outland"}},
                 "size_class": "Petit", "crew": 1, "cargo_capacity": 24, "msrp": 80,
+                "type": {"en_EN": "Transporter", "fr_FR": "Transporteur"},
                 "pledge_url": "https://robertsspaceindustries.com/pledge/ships/nomad/Nomad",
             }),
             "fallback",
@@ -195,6 +236,8 @@ mod tests {
             ("Nomad", "Consolidated Outland", "Petit", "24 SCU")
         );
         assert!(vehicle.rsi.is_some());
+        assert_eq!(vehicle.category.as_deref(), Some("Transporteur"));
+        assert_eq!(vehicle.capacity_scu, Some(24.0));
         for url in [
             "http://robertsspaceindustries.com/",
             "https://fake-robertsspaceindustries.com/",
@@ -203,5 +246,15 @@ mod tests {
         ] {
             assert!(!is_rsi_url(&Url::parse(url).unwrap()));
         }
+    }
+
+    #[test]
+    fn vehicle_category_falls_back_to_career_and_zero_cargo_is_available() {
+        let vehicle = decode_vehicle(
+            &json!({"type": null, "career": "Competition", "cargo_capacity": 0}),
+            "Dragonfly Star Kitten",
+        );
+        assert_eq!(vehicle.category.as_deref(), Some("Compétition"));
+        assert_eq!(vehicle.capacity_scu, Some(0.0));
     }
 }

@@ -6,7 +6,6 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
         input::{Input, InputEvent, InputState},
-        menu::{DropdownMenu, PopupMenuItem},
     },
     prelude::FluentBuilder,
     *,
@@ -16,7 +15,7 @@ use jiff::Timestamp;
 use crate::table_sort::{self, Key, Table};
 use crate::{
     connection::Connection,
-    corporation::{Corporation, Ship, ShipChange, ShipPatch, ShipStatus, owner_names},
+    corporation::{Corporation, Ship, ShipChange, owner_names},
     dashboard::{data_error, muted},
     ship_detail,
     theme::{BORDER, HEADING, card},
@@ -27,18 +26,9 @@ struct Form {
     name: Entity<InputState>,
     model: Entity<InputState>,
     manufacturer: Entity<InputState>,
-    location: Entity<InputState>,
-    status: ShipStatus,
     pledge: bool,
     suggestions: bool,
     _subscriptions: Vec<Subscription>,
-}
-
-struct LocationEdit {
-    id: String,
-    value: Entity<InputState>,
-    original: String,
-    _subscription: Subscription,
 }
 
 struct PendingShip {
@@ -50,7 +40,7 @@ pub struct Fleet {
     data: Entity<Corporation>,
     account: WeakEntity<Connection>,
     form: Option<Form>,
-    location_edit: Option<LocationEdit>,
+    looking_up_model: bool,
     drafts: Vec<PendingShip>,
     names: Option<Vec<String>>,
     wiki_error: Option<String>,
@@ -76,7 +66,7 @@ impl Fleet {
             data,
             account,
             form: None,
-            location_edit: None,
+            looking_up_model: false,
             drafts: Vec::new(),
             names: None,
             wiki_error: None,
@@ -95,12 +85,7 @@ impl Fleet {
             });
             let manufacturer =
                 cx.new(|cx| InputState::new(window, cx).placeholder("Constructeur (auto)"));
-            let location = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .default_value("Hangar")
-                    .placeholder("Localisation")
-            });
-            let mut subscriptions: Vec<_> = [&name, &manufacturer, &location]
+            let mut subscriptions: Vec<_> = [&name, &manufacturer]
                 .into_iter()
                 .map(|input| {
                     cx.subscribe_in(input, window, |this, _, event, _, cx| {
@@ -124,8 +109,6 @@ impl Fleet {
                 name,
                 model,
                 manufacturer,
-                location,
-                status: ShipStatus::Flyable,
                 pledge: false,
                 suggestions: false,
                 _subscriptions: subscriptions,
@@ -164,7 +147,7 @@ impl Fleet {
         let input_id = form.model.entity_id();
         let original_manufacturer = form.manufacturer.read(cx).value();
         let query = model.clone();
-        let task = cx.background_spawn(async move { vehicles::find(&query) });
+        let task = cx.background_spawn(async move { vehicles::find_by_name(&query) });
         cx.spawn_in(window, async move |view, cx| {
             let Ok(Some(vehicle)) = task.await else {
                 return;
@@ -200,6 +183,9 @@ impl Fleet {
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.looking_up_model || self.data.read(cx).saving || self.data.read(cx).reading {
+            return;
+        }
         let Some(form) = &self.form else { return };
         let Some(account) = self.account.upgrade() else {
             return;
@@ -214,19 +200,39 @@ impl Fleet {
             cx.notify();
             return;
         }
-        let ship = Ship {
+        let mut ship = Ship {
             id: format!("sh_{}", uuid::Uuid::new_v4()),
             name,
             model,
             manufacturer: form.manufacturer.read(cx).value().trim().to_owned(),
             owner_id: Some(member.id.clone()),
-            location: Some(form.location.read(cx).value().trim().to_owned()),
-            status: form.status,
+            category: None,
+            capacity_scu: None,
+            location: None,
+            status: Default::default(),
             pledge: form.pledge,
             created_at: Timestamp::now().to_string(),
         };
-        self.form = None;
-        self.send_draft(ship, cx);
+        self.error = None;
+        self.looking_up_model = true;
+        let model = ship.model.clone();
+        let lookup = cx.background_spawn(async move { vehicles::find_by_name(&model) });
+        cx.spawn(async move |view, cx| {
+            if let Ok(Some(vehicle)) = lookup.await {
+                ship.category = vehicle.category;
+                ship.capacity_scu = vehicle.capacity_scu;
+                if ship.manufacturer.is_empty() && vehicle.manufacturer != "—" {
+                    ship.manufacturer = vehicle.manufacturer;
+                }
+            }
+            let _ = view.update(cx, |this, cx| {
+                this.looking_up_model = false;
+                this.form = None;
+                this.send_draft(ship, cx);
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn send_draft(&mut self, ship: Ship, cx: &mut Context<Self>) {
@@ -290,40 +296,6 @@ impl Fleet {
         cx.notify();
     }
 
-    fn edit_location(&mut self, ship: &Ship, window: &mut Window, cx: &mut Context<Self>) {
-        let original = ship.location.clone().unwrap_or_default();
-        let value = cx.new(|cx| InputState::new(window, cx).default_value(original.clone()));
-        let subscription = cx.subscribe_in(&value, window, |this, emitter, event, _, cx| {
-            if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur)
-                && this
-                    .location_edit
-                    .as_ref()
-                    .is_some_and(|edit| edit.value == *emitter)
-                && let Some(edit) = this.location_edit.take()
-            {
-                let value = edit.value.read(cx).value().to_string();
-                if value != edit.original {
-                    this.change(
-                        ShipChange::Update {
-                            id: edit.id,
-                            patch: ShipPatch::Location(value),
-                        },
-                        cx,
-                    );
-                }
-                cx.notify();
-            }
-        });
-        value.read(cx).focus_handle(cx).focus(window, cx);
-        self.location_edit = Some(LocationEdit {
-            id: ship.id.clone(),
-            value,
-            original,
-            _subscription: subscription,
-        });
-        cx.notify();
-    }
-
     fn confirm_delete(&self, ship: &Ship, window: &mut Window, cx: &mut Context<Self>) {
         let answer = window.prompt(
             PromptLevel::Warning,
@@ -358,8 +330,7 @@ impl Fleet {
                     .gap_2()
                     .child(field("fleet.name", &form.name, busy))
                     .child(field("fleet.model", &form.model, busy))
-                    .child(field("fleet.manufacturer", &form.manufacturer, busy))
-                    .child(field("fleet.location", &form.location, busy)),
+                    .child(field("fleet.manufacturer", &form.manufacturer, busy)),
             )
             .when(form.suggestions, |panel| {
                 panel.child(
@@ -372,6 +343,7 @@ impl Fleet {
                             Button::new(format!("fleet-suggest-{value}"))
                                 .ghost()
                                 .label(value.clone())
+                                .disabled(busy)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.pick(value.clone(), window, cx)
                                 }))
@@ -392,18 +364,6 @@ impl Fleet {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(status_menu(
-                        "fleet-form-status",
-                        form.status,
-                        busy,
-                        cx,
-                        |this, status, cx| {
-                            if let Some(form) = &mut this.form {
-                                form.status = status;
-                                cx.notify();
-                            }
-                        },
-                    ))
                     .child(
                         Checkbox::new("fleet-form-pledge")
                             .label("★ Pledge")
@@ -419,7 +379,11 @@ impl Fleet {
                     .child(
                         Button::new("fleet-submit")
                             .primary()
-                            .label("Enregistrer")
+                            .label(if self.looking_up_model {
+                                "Recherche du modèle…"
+                            } else {
+                                "Enregistrer"
+                            })
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
                     ),
@@ -436,18 +400,23 @@ impl Fleet {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let editable = own && state.is_none();
-        let status = ship.status;
         let id = ship.id.clone();
         let name = if ship.name.is_empty() {
             ship.model.clone()
         } else {
             ship.name.clone()
         };
-        let location = ship.location.as_deref().unwrap_or_default();
+        let category = ship.category.as_deref().unwrap_or("—");
+        let capacity = ship
+            .capacity_scu
+            .map_or_else(|| "—".into(), |scu| scu.to_string());
         let pledge = ship.pledge;
-        let display_ship = ship.clone();
+        let row_ship = ship.clone();
+        let button_ship = ship.clone();
         row()
             .id(format!("fleet-row-{id}"))
+            .cursor_pointer()
+            .on_click(move |_, window, cx| ship_detail::open(&row_ship, window, cx))
             .child(
                 cell(1.2).child(
                     Button::new("fleet-open-details")
@@ -456,50 +425,16 @@ impl Fleet {
                         .label(name.clone())
                         .accessibility_label(format!("Fiche vaisseau · {name}"))
                         .on_click(move |_, window, cx| {
-                            ship_detail::open(&display_ship, window, cx)
+                            cx.stop_propagation();
+                            ship_detail::open(&button_ship, window, cx);
                         }),
                 ),
             )
             .child(text_cell(1.2, &ship.model))
             .child(text_cell(1.1, &ship.manufacturer))
             .child(text_cell(1.0, owner))
-            .child(cell(1.1).child(
-                if let Some(edit) = self.location_edit.as_ref().filter(|edit| edit.id == id) {
-                    Input::new(&edit.value)
-                        .w_full()
-                        .accessibility_id("fleet.edit-location")
-                        .into_any_element()
-                } else if editable {
-                    let ship = ship.clone();
-                    Button::new("fleet-edit-location")
-                        .ghost()
-                        .w_full()
-                        .label(if location.is_empty() { "—" } else { location }.to_owned())
-                        .accessibility_label("Modifier la localisation")
-                        .disabled(busy)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.edit_location(&ship, window, cx)
-                        }))
-                        .into_any_element()
-                } else {
-                    muted(location.to_owned()).into_any_element()
-                },
-            ))
-            .child(cell(1.15).child(if editable {
-                let id = id.clone();
-                status_menu("fleet-status", status, busy, cx, move |this, status, cx| {
-                    this.change(
-                        ShipChange::Update {
-                            id: id.clone(),
-                            patch: ShipPatch::Status(status),
-                        },
-                        cx,
-                    );
-                })
-                .into_any_element()
-            } else {
-                muted(status.label()).into_any_element()
-            }))
+            .child(text_cell(1.1, &capacity))
+            .child(text_cell(1.15, category))
             .child(cell(0.7).child(if editable {
                 Button::new("fleet-pledge")
                     .ghost()
@@ -508,10 +443,11 @@ impl Fleet {
                     .toggled(pledge)
                     .disabled(busy)
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
                         this.change(
-                            ShipChange::Update {
+                            ShipChange::SetPledge {
                                 id: id.clone(),
-                                patch: ShipPatch::Pledge(!pledge),
+                                pledge: !pledge,
                             },
                             cx,
                         )
@@ -520,35 +456,46 @@ impl Fleet {
             } else {
                 muted(if pledge { "★ Pledge" } else { "—" }).into_any_element()
             }))
-            .child(cell(1.05).child(if let Some(draft) = state {
-                if let Some(error) = &draft.error {
-                    let ship = draft.ship.clone();
-                    Button::new("fleet-retry")
-                        .ghost()
-                        .label("Réessayer")
-                        .tooltip(error.clone())
-                        .disabled(busy)
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.send_draft(ship.clone(), cx)),
-                        )
-                        .into_any_element()
-                } else {
-                    muted("Enregistrement…").into_any_element()
-                }
-            } else if editable {
-                let ship = ship.clone();
-                Button::new("fleet-delete")
-                    .danger()
-                    .label("Suppr.")
-                    .accessibility_label("Supprimer le vaisseau")
-                    .disabled(busy)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.confirm_delete(&ship, window, cx)
-                    }))
-                    .into_any_element()
-            } else {
-                div().into_any_element()
-            }))
+            .child(
+                cell(1.05)
+                    .self_stretch()
+                    .flex()
+                    .items_center()
+                    .cursor_default()
+                    .id("fleet-actions")
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(if let Some(draft) = state {
+                        if let Some(error) = &draft.error {
+                            let ship = draft.ship.clone();
+                            Button::new("fleet-retry")
+                                .ghost()
+                                .label("Réessayer")
+                                .tooltip(error.clone())
+                                .disabled(busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.send_draft(ship.clone(), cx);
+                                }))
+                                .into_any_element()
+                        } else {
+                            muted("Enregistrement…").into_any_element()
+                        }
+                    } else if editable {
+                        let ship = ship.clone();
+                        Button::new("fleet-delete")
+                            .danger()
+                            .label("Suppr.")
+                            .accessibility_label("Supprimer le vaisseau")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.confirm_delete(&ship, window, cx)
+                            }))
+                            .into_any_element()
+                    } else {
+                        div().into_any_element()
+                    }),
+            )
     }
 }
 
@@ -571,7 +518,7 @@ impl Render for Fleet {
             .as_ref()
             .and_then(|account| account.read(cx).member());
         let my_id = me.map(|member| member.id.as_str());
-        let busy = data.reading || data.saving;
+        let busy = data.reading || data.saving || self.looking_up_model;
         let mut rows: Vec<_> = self
             .drafts
             .iter()
@@ -605,8 +552,8 @@ impl Render for Fleet {
                 1 => Key::text(ship.model.as_str()),
                 2 => Key::text(ship.manufacturer.as_str()),
                 3 => Key::text(owner),
-                4 => Key::text(ship.location.as_deref().unwrap_or_default()),
-                5 => Key::text(ship.status.label()),
+                4 => ship.capacity_scu.map_or(Key::Missing, Key::float),
+                5 => Key::text(ship.category.as_deref().unwrap_or_default()),
                 6 => Key::integer(u8::from(ship.pledge)),
                 _ => unreachable!(),
             },
@@ -632,6 +579,7 @@ impl Render for Fleet {
                             } else {
                                 "+ Déclarer un vaisseau"
                             })
+                            .disabled(self.looking_up_model)
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.toggle_form(window, cx)),
                             ),
@@ -667,8 +615,8 @@ impl Render for Fleet {
                                     (1.2, "Modèle"),
                                     (1.1, "Constructeur"),
                                     (1.0, "Propriétaire"),
-                                    (1.1, "Localisation"),
-                                    (1.15, "Statut"),
+                                    (1.1, "Capacité (SCU)"),
+                                    (1.15, "Catégorie"),
                                     (0.7, "Pledge"),
                                     (1.05, "Actions"),
                                 ]
@@ -737,36 +685,4 @@ fn cell(width: f32) -> Div {
 
 fn text_cell(width: f32, text: &str) -> Div {
     cell(width).truncate().child(text.to_owned())
-}
-
-fn status_menu(
-    id: &'static str,
-    status: ShipStatus,
-    busy: bool,
-    cx: &Context<Fleet>,
-    change: impl Fn(&mut Fleet, ShipStatus, &mut Context<Fleet>) + Clone + 'static,
-) -> impl IntoElement {
-    let view = cx.weak_entity();
-    Button::new(id)
-        .ghost()
-        .label(status.label())
-        .dropdown_caret(true)
-        .accessibility_label(format!("Statut du vaisseau · {}", status.label()))
-        .disabled(busy)
-        .dropdown_menu(move |mut menu, _, _| {
-            for choice in ShipStatus::ALL {
-                let view = view.clone();
-                let change = change.clone();
-                menu = menu.item(
-                    PopupMenuItem::new(choice.label())
-                        .checked(choice == status)
-                        .on_click(move |_, _, cx| {
-                            if choice != status {
-                                let _ = view.update(cx, |this, cx| change(this, choice, cx));
-                            }
-                        }),
-                );
-            }
-            menu
-        })
 }

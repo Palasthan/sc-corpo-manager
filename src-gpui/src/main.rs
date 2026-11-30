@@ -1,0 +1,601 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod backend;
+mod blueprint_detail;
+mod blueprint_import;
+mod blueprint_wiki;
+mod blueprints;
+mod connection;
+mod corporation;
+mod dashboard;
+mod diagnostics;
+mod economy;
+mod expense_queue;
+mod expenses;
+mod fleet;
+mod hangar;
+mod market;
+mod members;
+#[cfg(all(test, windows))]
+mod navigation_test;
+mod news;
+mod news_api;
+mod planning;
+mod refinery;
+mod refinery_data;
+mod salvage;
+mod salvage_data;
+mod ship_detail;
+mod starfield;
+mod stock;
+mod stock_data;
+mod theme;
+mod tricount;
+mod vehicles;
+mod wiki;
+
+use gpui_kit::{
+    component::{
+        WindowExt,
+        button::{Button, ButtonVariants},
+        input::{InputEvent, InputState},
+        theme::{Theme, ThemeMode},
+    },
+    prelude::FluentBuilder,
+    *,
+};
+
+use crate::{
+    blueprints::Catalog,
+    connection::Connection,
+    corporation::{Corporation, View},
+    economy::Economy,
+    fleet::Fleet,
+    news::News,
+    planning::Planning,
+    refinery::Refinery,
+    salvage::Salvage,
+    starfield::Starfield,
+    stock::Stock,
+    theme::{BACKGROUND, HEADING, MUTED, TEXT, card, heading},
+    tricount::Tricount,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Hangar,
+    Dashboard,
+    Members,
+    Fleet,
+    Planning,
+    Tricount,
+    Refinery,
+    Economy,
+    Stock,
+    News,
+    Salvage,
+    Blueprints,
+    Settings,
+}
+
+impl Page {
+    const DOCK: [(Self, &'static str, &'static str); 13] = [
+        (Self::Hangar, "Mon hangar", "⌂"),
+        (Self::Dashboard, "Tableau de bord", "◈"),
+        (Self::Members, "Membres", "◉"),
+        (Self::Fleet, "Flotte", "▲"),
+        (Self::Planning, "Planning", "▦"),
+        (Self::Tricount, "Tricount", "¤"),
+        (Self::Refinery, "Fonderie", "⚒"),
+        (Self::Economy, "Économie", "⇄"),
+        (Self::Stock, "Stockage", "▤"),
+        (Self::News, "News", "✧"),
+        (Self::Salvage, "Salvage", "♻"),
+        (Self::Blueprints, "Blueprints", "⌬"),
+        (Self::Settings, "Paramètres", "⚙"),
+    ];
+
+    fn title(self) -> &'static str {
+        Self::DOCK
+            .iter()
+            .find(|(page, _, _)| *page == self)
+            .unwrap()
+            .1
+    }
+
+    fn has_sheet(self) -> bool {
+        matches!(
+            self,
+            Self::Planning
+                | Self::Fleet
+                | Self::News
+                | Self::Blueprints
+                | Self::Stock
+                | Self::Salvage
+        )
+    }
+}
+
+struct Shell {
+    page: Page,
+    focused: FocusHandle,
+    hovered: Option<usize>,
+    account: Entity<Connection>,
+    corporation: Option<Entity<Corporation>>,
+    fleet: Option<Entity<Fleet>>,
+    news: Option<Entity<News>>,
+    tricount: Option<Entity<Tricount>>,
+    refinery: Option<Entity<Refinery>>,
+    economy: Option<Entity<Economy>>,
+    stock: Option<Entity<Stock>>,
+    salvage: Option<Entity<Salvage>>,
+    hangar_member: Option<String>,
+    planning: Option<Entity<Planning>>,
+    members_search: Entity<InputState>,
+    catalog: Option<Entity<Catalog>>,
+    starfield: Starfield,
+}
+
+impl Shell {
+    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focused = cx.focus_handle();
+        focused.focus(window, cx);
+        let account = cx.new(|cx| Connection::new(window, cx));
+        cx.observe_in(&account, window, |shell, _, window, cx| {
+            shell.sync_account(window, cx);
+        })
+        .detach();
+        account.update(cx, |account, cx| account.restore(window, cx));
+        let members_search =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Rechercher un nom ou un handle…"));
+        cx.subscribe(&members_search, |_, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        })
+        .detach();
+        Self {
+            page: Page::Dashboard,
+            focused,
+            hovered: None,
+            account,
+            corporation: None,
+            fleet: None,
+            news: None,
+            tricount: None,
+            refinery: None,
+            economy: None,
+            stock: None,
+            salvage: None,
+            hangar_member: None,
+            planning: None,
+            members_search,
+            catalog: None,
+            starfield: Starfield::new(),
+        }
+    }
+
+    fn sync_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let api = self.account.read(cx).api().cloned();
+        if let Some(api) = api {
+            let same_session = self
+                .corporation
+                .as_ref()
+                .is_some_and(|data| data.read(cx).belongs_to(&api));
+            if !same_session {
+                self.page = Page::Dashboard;
+                self.news = None;
+                self.tricount = None;
+                self.refinery = None;
+                self.economy = None;
+                self.stock = None;
+                self.salvage = None;
+                self.hangar_member = None;
+                self.members_search
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                let account = self.account.downgrade();
+                let catalog = cx.new(|cx| Catalog::new(api.clone(), account.clone(), window, cx));
+                cx.observe(&catalog, |_, _, cx| cx.notify()).detach();
+                self.catalog = Some(catalog);
+                let data = cx.new(|_| Corporation::new(api, account.clone()));
+                self.planning = Some(cx.new(|cx| Planning::new(data.clone(), account.clone(), cx)));
+                self.fleet = Some(cx.new(|cx| Fleet::new(data.clone(), account, cx)));
+                cx.observe(&data, |_, _, cx| cx.notify()).detach();
+                data.update(cx, |data, cx| data.visit(Some(View::Dashboard), cx));
+                self.corporation = Some(data);
+            }
+        } else {
+            if self.page.has_sheet() && self.corporation.is_some() {
+                window.close_sheet(cx);
+            }
+            self.corporation = None;
+            self.fleet = None;
+            self.news = None;
+            self.tricount = None;
+            self.refinery = None;
+            self.economy = None;
+            self.stock = None;
+            self.salvage = None;
+            self.hangar_member = None;
+            self.planning = None;
+            self.catalog = None;
+        }
+        cx.notify();
+    }
+
+    fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if page == self.page {
+            return;
+        }
+        if self.page.has_sheet() {
+            window.close_sheet(cx);
+        }
+        if page == Page::Members {
+            self.members_search
+                .update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.page = page;
+        if page == Page::Tricount
+            && self.tricount.is_none()
+            && let Some(data) = &self.corporation
+        {
+            let account = self.account.read(cx);
+            if let Some(member) = account.member() {
+                let endpoint = account.endpoint().to_owned();
+                let member_id = member.id.clone();
+                let data = data.clone();
+                self.tricount =
+                    Some(cx.new(|cx| Tricount::new(data, &endpoint, member_id, window, cx)));
+            }
+        }
+        self.news = if page == Page::News {
+            let news = cx.new(|cx| News::new(window, cx));
+            news.update(cx, |news, cx| news.open(cx));
+            Some(news)
+        } else {
+            None
+        };
+        self.refinery = if page == Page::Refinery
+            && let Some(data) = &self.corporation
+            && let Some(member) = self.account.read(cx).member()
+        {
+            let account = self.account.read(cx);
+            let endpoint = account.endpoint().to_owned();
+            let accent = account.accent().color();
+            let (member_id, owner) = (member.id.clone(), member.handle.clone());
+            let refinery = cx.new(|cx| {
+                Refinery::new(
+                    data.clone(),
+                    &endpoint,
+                    &member_id,
+                    owner,
+                    accent,
+                    window,
+                    cx,
+                )
+            });
+            refinery.update(cx, |refinery, cx| refinery.load_catalog(cx));
+            Some(refinery)
+        } else {
+            None
+        };
+        if page == Page::Economy {
+            let economy = self
+                .economy
+                .get_or_insert_with(|| cx.new(|cx| Economy::new(window, cx)));
+            economy.update(cx, |this, cx| this.open(window, cx));
+        }
+        if let Some(data) = &self.corporation
+            && let Some(member) = self.account.read(cx).member().cloned()
+        {
+            let account = self.account.read(cx);
+            let endpoint = account.endpoint().to_owned();
+            if page == Page::Stock && self.stock.is_none() {
+                let member = member.clone();
+                let stock = cx.new(|cx| Stock::new(data.clone(), &endpoint, member, window, cx));
+                stock.update(cx, |stock, cx| stock.load_catalog(cx));
+                self.stock = Some(stock);
+            }
+            if page == Page::Salvage && self.salvage.is_none() {
+                let member_id = member.id.clone();
+                self.salvage =
+                    Some(cx.new(|cx| Salvage::new(data.clone(), &endpoint, &member_id, cx)));
+            }
+        }
+        if matches!(page, Page::Blueprints | Page::Hangar)
+            && let Some(catalog) = &self.catalog
+        {
+            catalog.update(cx, |catalog, cx| catalog.load(false, window, cx));
+        }
+        if let Some(data) = &self.corporation {
+            let view = match page {
+                Page::Dashboard => Some(View::Dashboard),
+                Page::Members => Some(View::Members),
+                Page::Fleet => Some(View::Fleet),
+                Page::Tricount => Some(View::Tricount),
+                Page::Refinery => Some(View::Refinery),
+                Page::Hangar => Some(View::Hangar),
+                Page::Stock => Some(View::Stock),
+                Page::Salvage => Some(View::Salvage),
+                Page::Planning => Some(View::Planning),
+                _ => None,
+            };
+            data.update(cx, |data, cx| data.visit(view, cx));
+        }
+        cx.notify();
+    }
+
+    fn dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let accent = self.account.read(cx).accent().color();
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_3()
+            .py_2()
+            .rounded(px(24.0))
+            .border_1()
+            .border_color(rgba(0xaadcff4d))
+            .bg(rgba(0x101c37e6))
+            .shadow_lg()
+            .children(
+                Page::DOCK
+                    .iter()
+                    .enumerate()
+                    .map(|(index, &(page, label, icon))| {
+                        let active = self.page == page;
+                        let distance = self.hovered.map(|hovered| hovered.abs_diff(index));
+                        let icon_size = match distance {
+                            Some(0) => 29.0,
+                            Some(1) => 23.0,
+                            _ => 19.0,
+                        };
+                        div()
+                            .id(("dock-hover", index))
+                            .on_hover(cx.listener(move |this, entered, _, cx| {
+                                if *entered {
+                                    this.hovered = Some(index);
+                                } else if this.hovered == Some(index) {
+                                    this.hovered = None;
+                                }
+                                cx.notify();
+                            }))
+                            .child(
+                                Button::new(("dock", index))
+                                    .ghost()
+                                    .accessibility_label(label)
+                                    .tooltip(label)
+                                    .h(px(57.0))
+                                    .px(px(8.0))
+                                    .rounded(px(15.0))
+                                    .when(active, |button| button.bg(rgba((accent << 8) | 0x29)))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.navigate(page, window, cx);
+                                    }))
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .justify_center()
+                                            .min_w(px(28.0))
+                                            .h_full()
+                                            .gap(px(1.0))
+                                            .text_color(rgb(if active { HEADING } else { TEXT }))
+                                            .child(
+                                                div()
+                                                    .h(px(29.0))
+                                                    .line_height(px(29.0))
+                                                    .text_size(px(icon_size))
+                                                    .font_family("Segoe UI Symbol")
+                                                    .child(icon),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .child(label.to_uppercase()),
+                                            )
+                                            .when(active, |item| {
+                                                item.child(
+                                                    div()
+                                                        .absolute()
+                                                        .bottom(px(2.0))
+                                                        .w(px(16.0))
+                                                        .h(px(2.0))
+                                                        .rounded_full()
+                                                        .bg(rgb(accent)),
+                                                )
+                                            }),
+                                    ),
+                            )
+                    }),
+            )
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let member = self.account.read(cx).member();
+        div()
+            .track_focus(&self.focused)
+            .on_key_down(|event, window, cx| {
+                if event.keystroke.key.eq_ignore_ascii_case("f11") {
+                    window.toggle_fullscreen();
+                    cx.stop_propagation();
+                }
+            })
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .font_family("Rajdhani")
+            .text_color(rgb(TEXT))
+            .bg(rgb(BACKGROUND))
+            .child(self.starfield.render(window))
+            .when(member.is_none(), |root| {
+                root.child(div().relative().size_full().child(self.account.clone()))
+            })
+            .when_some(member.cloned(), |root, member| {
+                root.child(self.workspace(member, cx)).child(
+                    div()
+                        .absolute()
+                        .bottom(px(18.0))
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(self.dock(cx)),
+                )
+            })
+    }
+}
+
+impl Shell {
+    fn workspace(&self, member: backend::Member, cx: &mut Context<Self>) -> impl IntoElement {
+        let display_name = member.display_name.clone();
+        let handle = member.handle.clone();
+        let content = match self.page {
+            Page::Hangar => self.hangar(&member, cx),
+            Page::Dashboard => self.dashboard(&display_name, cx).into_any_element(),
+            Page::Members => self.members(cx).into_any_element(),
+            Page::News => self.news.as_ref().map_or_else(
+                || {
+                    card()
+                        .child("Chargement des actualités…")
+                        .into_any_element()
+                },
+                |news| news.clone().into_any_element(),
+            ),
+            Page::Tricount => self.tricount.as_ref().map_or_else(
+                || card().child("Chargement du Tricount…").into_any_element(),
+                |tricount| tricount.clone().into_any_element(),
+            ),
+            Page::Refinery => self.refinery.as_ref().map_or_else(
+                || {
+                    card()
+                        .child("Chargement de la fonderie…")
+                        .into_any_element()
+                },
+                |refinery| refinery.clone().into_any_element(),
+            ),
+            Page::Economy => self.economy.as_ref().map_or_else(
+                || card().child("Chargement de l’économie…").into_any_element(),
+                |economy| economy.clone().into_any_element(),
+            ),
+            Page::Stock => self.stock.as_ref().map_or_else(
+                || card().child("Chargement du stockage…").into_any_element(),
+                |stock| stock.clone().into_any_element(),
+            ),
+            Page::Salvage => self.salvage.as_ref().map_or_else(
+                || card().child("Chargement du salvage…").into_any_element(),
+                |salvage| salvage.clone().into_any_element(),
+            ),
+            Page::Fleet => self.fleet.as_ref().map_or_else(
+                || card().child("Chargement de la flotte…").into_any_element(),
+                |fleet| fleet.clone().into_any_element(),
+            ),
+            Page::Planning => self.planning.as_ref().map_or_else(
+                || card().child("Chargement du planning…").into_any_element(),
+                |planning| planning.clone().into_any_element(),
+            ),
+            Page::Blueprints => self.catalog.as_ref().map_or_else(
+                || card().child("Chargement de Blueprints…").into_any_element(),
+                |catalog| catalog.clone().into_any_element(),
+            ),
+            Page::Settings => self.account.clone().into_any_element(),
+        };
+        div()
+            .relative()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .mx_auto()
+            .size_full()
+            .max_w(px(1200.0))
+            .px(px(36.0))
+            .pt(px(30.0))
+            .pb(px(110.0))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_3()
+                    .child(heading(self.page.title()).text_size(px(30.0)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_color(rgb(MUTED)).child(display_name))
+                            .child(
+                                Button::new("sign-out")
+                                    .ghost()
+                                    .accessibility_label("Déconnexion")
+                                    .tooltip(format!("Connecté : {handle} · Déconnexion"))
+                                    .label("⏻")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.account.update(cx, |account, cx| {
+                                            account.sign_out(window, cx);
+                                        });
+                                    })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w(px(72.0))
+                    .h(px(2.0))
+                    .bg(rgb(self.account.read(cx).accent().color())),
+            )
+            .child(content)
+    }
+}
+
+fn main() {
+    #[cfg(windows)]
+    {
+        let mut arguments = std::env::args_os().skip(1);
+        if arguments.next().as_deref() == Some(std::ffi::OsStr::new("--rsi-viewer")) {
+            if let Some(address) = arguments
+                .next()
+                .and_then(|address| address.into_string().ok())
+            {
+                ship_detail::run_rsi_viewer(&address);
+            }
+            return;
+        }
+    }
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(|cx| {
+            gpui_kit::init(cx);
+            Theme::change(ThemeMode::Dark, None, cx);
+            if let Err(error) = theme::load_fonts(cx) {
+                eprintln!("Impossible de charger les polices de Corpo Manager. {error}");
+            }
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1280.0), px(800.0)),
+                    cx,
+                ))),
+                window_min_size: Some(size(px(960.0), px(600.0))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Corpo Manager".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
+                cx.new(|cx| Shell::new(window, cx))
+            })
+            .expect("Impossible d’ouvrir la fenêtre de Corpo Manager");
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+        });
+}

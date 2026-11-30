@@ -1,51 +1,39 @@
-const IMPORT_TAB = "Imports";
 const CATALOG_TAB = "Blueprints";
 const HEADERS = ["Catégorie", "Recette", "Nombre de détenteurs", "Détenteurs"];
 const LEGACY_HEADERS = ["Recette", "Variante", ...HEADERS.slice(2)];
-const IMPORT_HEADERS = ["Inventaire JSON", "Importer", "Résultat"];
 const FIRST_RECIPE = 5;
-const FIRST_IMPORT = 4;
+const MAX_INVENTORY_LENGTH = 49000;
 const UNCLASSIFIED = "Non classée";
 const BLUEPRINTS_URL = "https://api.star-citizen.wiki/api/blueprints?page%5Bsize%5D=200";
 const COMPONENT_CLASSES = ["civilian", "competition", "industrial", "military", "stealth"];
 const GRADED_COMPONENT_TYPES = new Set(["Cooler", "PowerPlant", "QuantumDrive", "Radar", "Shield"]);
 
 function onOpen() {
-  SpreadsheetApp.getUi().createMenu("OrgaBlueprint")
-    .addItem("Importer la ligne sélectionnée", "importSelectedInventory")
+  SpreadsheetApp.getUi().createMenu("Corpo Manager")
     .addItem("Dédoublonner les détenteurs", "repairCatalogHolders")
     .addItem("Normaliser les noms depuis le Wiki", "normalizeCatalogRecipeNames")
     .addSeparator()
-    .addItem("Configurer les onglets", "setupOrgaBlueprint")
+    .addItem("Configurer le catalogue Blueprints", "setupBlueprintCatalog")
     .addToUi();
 }
 
-function setupOrgaBlueprint() {
-  const book = SpreadsheetApp.getActiveSpreadsheet();
+function setupBlueprintCatalog() {
+  const book = openCorpoSpreadsheet();
   const lock = LockService.getScriptLock();
   lock.waitLock(5000);
   try {
     const existingCatalog = book.getSheetByName(CATALOG_TAB);
-    const existingImports = book.getSheetByName(IMPORT_TAB);
     const legacyCatalog = hasHeaders(existingCatalog, 4, LEGACY_HEADERS);
-    if (!legacyCatalog) assertCompatible(existingCatalog, 4, HEADERS);
-    assertCompatible(existingImports, 3, IMPORT_HEADERS);
+    if (existingCatalog?.getLastRow() && !legacyCatalog && !hasHeaders(existingCatalog, 4, HEADERS)) {
+      throw new Error("L’onglet Blueprints contient déjà des données dans un autre format.");
+    }
     const catalog = existingCatalog || book.insertSheet(CATALOG_TAB);
-    const imports = existingImports || book.insertSheet(IMPORT_TAB);
     if (catalog.getLastRow() === 0) setupCatalog(catalog);
     if (legacyCatalog) migrateCatalog(catalog);
-    if (imports.getLastRow() === 0) setupImports(imports);
     SpreadsheetApp.flush();
-    book.toast("Colle un inventaire JSON dans Imports.");
+    book.toast("Catalogue Blueprints configuré.");
   } finally {
     lock.releaseLock();
-  }
-}
-
-function assertCompatible(sheet, headerRow, headers) {
-  if (!sheet || sheet.getLastRow() === 0) return;
-  if (!hasHeaders(sheet, headerRow, headers)) {
-    throw new Error("L’onglet " + sheet.getName() + " contient déjà des données dans un autre format.");
   }
 }
 
@@ -77,7 +65,7 @@ function migrateCatalog(sheet) {
   const categories = oldRows.some(([name]) => name !== "") ? fetchCategories() : new Map();
   const migrated = oldRows.map(([name, variant, count, holders]) => {
     if (name === "" && variant === "" && count === "" && holders === "") return ["", "", "", ""];
-    const recipe = legacyName(name, variant);
+    const recipe = recipeNameWithVariant(name, variant);
     const category = categories.get(recipeKey(recipe)) || "";
     return [category, recipe, count, holders];
   });
@@ -158,7 +146,7 @@ function normalizeRecipeRows(rows, reference) {
 
 function normalizeCatalogRecipeNames() {
   const reference = fetchBlueprintReference();
-  const book = openOrgaSpreadsheet();
+  const book = openCorpoSpreadsheet();
   const lock = LockService.getScriptLock();
   lock.waitLock(5000);
   try {
@@ -175,60 +163,10 @@ function normalizeCatalogRecipeNames() {
   }
 }
 
-function setupImports(sheet) {
-  sheet.setHiddenGridlines(true).setTabColor("#4d769d");
-  sheet.setFrozenRows(3);
-  sheet.setColumnWidth(1, 520).setColumnWidth(2, 100).setColumnWidth(3, 430);
-  sheet.setRowHeight(1, 44).setRowHeight(2, 28).setRowHeight(3, 33);
-  sheet.getRange("A1:C1").merge().setValue("Importer un inventaire")
-    .setBackground("#102139").setFontColor("#ffffff").setFontSize(22).setFontWeight("bold").setVerticalAlignment("middle");
-  sheet.getRange("A2:C2").merge().setValue("Colle le JSON sur une ligne libre, puis coche Importer sur cette ligne.")
-    .setBackground("#d9efed").setFontColor("#154c54").setVerticalAlignment("middle");
-  sheet.getRange("A3:C3").setValues([IMPORT_HEADERS]).setBackground("#17676e").setFontColor("#ffffff").setFontWeight("bold");
-  sheet.getRange("A4:A").setNumberFormat("@").setWrapStrategy(SpreadsheetApp.WrapStrategy.CLIP);
-  sheet.getRange("B4:B").insertCheckboxes().setHorizontalAlignment("center");
-  sheet.getRange("C4:C").setFontColor("#154c54").setWrap(true);
-}
-
-function onEdit(event) {
-  const cell = event.range;
-  if (cell.getNumRows() !== 1 || cell.getNumColumns() !== 1 || event.value !== "TRUE") {
-    return;
-  }
-
-  const sheet = cell.getSheet();
-  const sheetName = sheet.getName();
-  const row = cell.getRow();
-  const col = cell.getColumn();
-
-  if (sheetName === IMPORT_TAB && row >= FIRST_IMPORT && col === 2) {
-    runImport(sheet, row);
-  } else if (sheetName === "Salvage Tracker" && row >= 9 && row <= 30 && col === 1) {
-    clearSalvageRow(sheet, row);
-  }
-}
-
-function clearSalvageRow(sheet, row) {
-  // Efface uniquement les colonnes de saisie pour préserver les formules (G, J, O, Q:U)
-  sheet.getRangeList([
-    `B${row}:F${row}`,
-    `H${row}:I${row}`,
-    `K${row}:N${row}`,
-    `P${row}`
-  ]).clearContent();
-
-  // Décoche automatiquement la case
-  sheet.getRange(row, 1).setValue(false);
-}
-
-
-function importSelectedInventory() {
-  const range = SpreadsheetApp.getActiveRange();
-  if (!range || range.getSheet().getName() !== IMPORT_TAB || range.getRow() < FIRST_IMPORT || range.getNumRows() !== 1) {
-    SpreadsheetApp.getUi().alert("Sélectionne une ligne de l’onglet Imports.");
-    return;
-  }
-  runImport(range.getSheet(), range.getRow());
+function getBlueprintCatalog(book) {
+  const catalog = book.getSheetByName(CATALOG_TAB);
+  if (!hasHeaders(catalog, 4, HEADERS)) throw new Error("Le catalogue Blueprints reste à configurer.");
+  return catalog;
 }
 
 function readCatalogRows(catalog) {
@@ -237,12 +175,11 @@ function readCatalogRows(catalog) {
 }
 
 function repairCatalogHolders() {
-  const book = SpreadsheetApp.getActiveSpreadsheet();
+  const book = openCorpoSpreadsheet();
   const lock = LockService.getScriptLock();
   lock.waitLock(5000);
   try {
-    const catalog = book.getSheetByName(CATALOG_TAB);
-    if (!hasHeaders(catalog, 4, HEADERS)) throw new Error("Lance OrgaBlueprint → Configurer les onglets.");
+    const catalog = getBlueprintCatalog(book);
     const existing = readCatalogRows(catalog);
     const result = mergeInventory(existing, {recipes: new Map()});
     if (result.changed) writeCatalog(catalog, existing.length, result.rows);
@@ -251,40 +188,6 @@ function repairCatalogHolders() {
   } finally {
     lock.releaseLock();
   }
-}
-
-function runImport(inbox, row) {
-  const lock = LockService.getScriptLock();
-  const state = inbox.getRange(row, 2, 1, 2);
-  if (!lock.tryLock(3500)) {
-    state.setValues([[false, "Import déjà en cours. Réessaie dans quelques secondes."]]);
-    return;
-  }
-  try {
-    const catalog = inbox.getParent().getSheetByName(CATALOG_TAB);
-    if (!hasHeaders(catalog, 4, HEADERS) || !hasHeaders(inbox, 3, IMPORT_HEADERS)) {
-      throw new Error("Lance OrgaBlueprint → Configurer les onglets.");
-    }
-    const cell = inbox.getRange(row, 1);
-    if (cell.getFormula()) throw new Error("Colle le JSON en texte brut dans la colonne A.");
-    const batch = parseInventory(cell.getValue());
-    const result = applyInventory(catalog, batch);
-    state.setValues([[false, result.added + " possession(s) ajoutée(s) · " + result.existing +
-      " déjà présente(s) · Détenteurs vérifiés."]]);
-    SpreadsheetApp.flush();
-  } catch (error) {
-    state.setValues([[false, "Import refusé · " + error.message]]);
-    SpreadsheetApp.flush();
-  } finally {
-    lock.releaseLock();
-  }
-}
-
-function applyInventory(catalog, batch) {
-  const existing = readCatalogRows(catalog);
-  const result = mergeInventory(existing, batch);
-  if (result.changed) writeCatalog(catalog, existing.length, result.rows);
-  return result;
 }
 
 function cleanText(value, maximum, required) {
@@ -304,37 +207,50 @@ function recipeKey(name) {
   return recipeName(name.normalize("NFC")).trim().replace(/\s+/gu, " ").toLowerCase();
 }
 
-function legacyName(name, variant) {
+function recipeNameWithVariant(name, variant) {
   const recipe = cleanText(recipeName(cleanText(name, 240, true)), 240, true);
   const suffix = cleanText(variant ?? "", 120, false);
   return suffix ? recipe + " " + suffix : recipe;
 }
 
-function parseInventory(raw) {
-  if (typeof raw !== "string" || !raw.trim() || raw.length > 49000) {
-    throw new Error("Colle un inventaire JSON d’une seule cellule.");
+function readBlueprintInventory(player, version, blueprints) {
+  if (version !== 2 || !Array.isArray(blueprints) || !blueprints.length) {
+    throw new Error("Format d’inventaire Blueprints invalide.");
   }
-  let decoded;
-  try {
-    decoded = JSON.parse(raw);
-  } catch (_) {
-    throw new Error("JSON invalide ou incomplet.");
+  if (JSON.stringify({version, player, blueprints}).length > MAX_INVENTORY_LENGTH) {
+    throw new Error("Inventaire Blueprints trop volumineux.");
   }
-  if (!decoded || ![1, 2].includes(decoded.version) || !Array.isArray(decoded.blueprints) || !decoded.blueprints.length) {
-    throw new Error("Ce JSON ne correspond pas à un inventaire OrgaBlueprint.");
-  }
+  player = cleanText(player, 100, true);
+  if (player.includes(",")) throw new Error("Le pseudo ne peut pas contenir de virgule.");
   const recipes = new Map();
-  for (const entry of decoded.blueprints) {
+  for (const entry of blueprints) {
     if (!entry || typeof entry !== "object") throw new Error("Recette invalide.");
-    const name = decoded.version === 1 ? legacyName(entry.name, entry.variant) :
-      cleanText(recipeName(cleanText(entry.name, 240, true)), 240, true);
-    const category = decoded.version === 2 ? cleanText(entry.category ?? "", 120, false) : "";
+    const name = cleanText(recipeName(cleanText(entry.name, 240, true)), 240, true);
+    const category = cleanText(entry.category ?? "", 120, false);
     const key = recipeKey(name);
     if (!recipes.has(key) || (category && !recipes.get(key).category)) recipes.set(key, {name, category});
   }
-  const player = cleanText(decoded.player, 100, true);
-  if (player.includes(",")) throw new Error("Le pseudo ne peut pas contenir de virgule.");
   return {player, recipes};
+}
+
+function persistBlueprintInventory(book, player, version, blueprints) {
+  let batch;
+  try {
+    batch = readBlueprintInventory(player, version, blueprints);
+  } catch (error) {
+    return {ok: false, message: error.message, error: error.message};
+  }
+  const catalog = getBlueprintCatalog(book);
+  const existing = readCatalogRows(catalog);
+  const result = mergeInventory(existing, batch);
+  if (result.changed) writeCatalog(catalog, existing.length, result.rows);
+  return {ok: true, added: result.added, existing: result.existing, player: batch.player};
+}
+
+function verifyBlueprintImportSetup() {
+  const rows = readCatalogRows(getBlueprintCatalog(openCorpoSpreadsheet()));
+  mergeInventory(rows, {recipes: new Map()});
+  console.log("Accès au catalogue vérifié. Lignes lues : " + rows.length);
 }
 
 function mergeInventory(existing, batch) {
@@ -415,45 +331,3 @@ function sheetText(value) {
   // Preserve an original apostrophe and prevent formula interpretation.
   return /^[=']/u.test(value) ? "'" + value : value;
 }
-
-function GET_REFINERIES() {
-  const url = "https://api.uexcorp.uk/2.0/space_stations";
-  const response = UrlFetchApp.fetch(url);
-  const json = JSON.parse(response.getContentText());
-
-  return json.data
-    .filter(s =>
-      Number(s.has_refinery) === 1 &&
-      Number(s.is_available_live) === 1
-    )
-    .sort((a, b) => a.name.localeCompare(b.name))
-    .map(s => [
-      s.name,
-      s.star_system_name,
-      s.planet_name
-    ]);
-}
-
-function updateRefineriesList() {
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet = ss.getSheetByName("Raffineries");
-  if (!sheet) return;
-
-  // Appelle votre fonction existante GET_REFINERIES()
-  const data = GET_REFINERIES();
-  if (!data || data.length === 0) return;
-
-  // Normalise en tableau 2D pour setValues
-  const rows = Array.isArray(data[0]) ? data : data.map(item => [item]);
-  const numCols = rows[0].length;
-
-  // Efface l'ancien contenu (à partir de A2 sur toutes les colonnes concernées)
-  const lastRow = Math.max(sheet.getLastRow(), 2);
-  const lastCol = Math.max(sheet.getLastColumn(), numCols);
-  sheet.getRange(2, 1, lastRow - 1, lastCol).clearContent();
-
-  // Écrit la nouvelle liste avec le bon nombre de colonnes
-  sheet.getRange(2, 1, rows.length, numCols).setValues(rows);
-}
-
-

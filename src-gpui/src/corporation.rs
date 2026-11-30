@@ -1,0 +1,1418 @@
+use std::{
+    collections::HashMap,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use gpui_kit::*;
+use icu_collator::{Collator, options::CollatorOptions};
+use icu_locale::locale;
+use jiff::{Timestamp, tz::TimeZone};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+
+use crate::{
+    backend::{ApiError, Authenticated, Member, MemberStatus},
+    connection::Connection,
+    expenses::{Expense, ExpenseChange, ExpenseLedger, ExpenseUpdate, Receipt},
+    refinery_data::{RefineryChange, RefineryJob},
+    salvage_data::{SalvageChange, SalvageSession},
+    stock_data::{StockChange, StockLot, sort_stock},
+};
+
+const TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Dashboard,
+    Members,
+    Planning,
+    Fleet,
+    Tricount,
+    Refinery,
+    Hangar,
+    Salvage,
+    Stock,
+}
+
+pub struct Corporation {
+    api: Arc<Authenticated>,
+    account: WeakEntity<Connection>,
+    target: Option<View>,
+    pub members: Option<Snapshot<Member>>,
+    pub ships: Option<Snapshot<Ship>>,
+    pub operations: Option<Snapshot<Operation>>,
+    pub participants: Option<Snapshot<Participant>>,
+    pub tricount: Option<TricountSnapshot>,
+    pub refinery: Option<Snapshot<RefineryJob>>,
+    pub salvage: Option<Snapshot<SalvageSession>>,
+    pub stock: Option<Snapshot<StockLot>>,
+    pub reading: bool,
+    pub saving: bool,
+    pub error: Option<String>,
+}
+
+impl Corporation {
+    pub fn new(api: Arc<Authenticated>, account: WeakEntity<Connection>) -> Self {
+        Self {
+            api,
+            account,
+            target: None,
+            members: None,
+            ships: None,
+            operations: None,
+            participants: None,
+            tricount: None,
+            refinery: None,
+            salvage: None,
+            stock: None,
+            reading: false,
+            saving: false,
+            error: None,
+        }
+    }
+
+    pub fn belongs_to(&self, api: &Arc<Authenticated>) -> bool {
+        Arc::ptr_eq(api, &self.api)
+    }
+
+    pub fn visit(&mut self, target: Option<View>, cx: &mut Context<Self>) {
+        if self.target != target {
+            self.target = target;
+            self.error = None;
+            self.load(false, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn load(&mut self, force: bool, cx: &mut Context<Self>) {
+        let Some(target) = self.target else { return };
+        if self.reading || self.saving {
+            return;
+        }
+        let tables: Vec<_> = target
+            .tables()
+            .iter()
+            .copied()
+            .filter(|table| force || !self.fresh(*table))
+            .collect();
+        if tables.is_empty() {
+            self.api.diagnostics().cache_hit();
+            return;
+        }
+        self.reading = true;
+        self.error = None;
+        let api = self.api.clone();
+        let started = Instant::now();
+        let request = cx.background_spawn(async move { read_tables(&api, &tables) });
+        cx.spawn(async move |data, cx| {
+            let result = request.await;
+            let _ = data.update(cx, |this, cx| {
+                this.reading = false;
+                this.api
+                    .diagnostics()
+                    .load(target.label(), started.elapsed());
+                match result {
+                    Ok(tables) => {
+                        for table in tables {
+                            this.store(table);
+                        }
+                    }
+                    Err(ApiError::InvalidToken) => {
+                        this.reject_token(cx);
+                        return;
+                    }
+                    Err(error) if this.target == Some(target) => this.error = Some(error.message()),
+                    Err(_) => {}
+                }
+                if this.target != Some(target) {
+                    this.load(false, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn set_status(&mut self, status: MemberStatus, cx: &mut Context<Self>) {
+        if self.reading || self.saving {
+            return;
+        }
+        let Some(account) = self.account.upgrade() else {
+            return;
+        };
+        let account = account.read(cx);
+        let Some(member) = account.member() else {
+            return;
+        };
+        if !account.api().is_some_and(|api| Arc::ptr_eq(api, &self.api)) {
+            return;
+        }
+        self.saving = true;
+        self.error = None;
+        let api = self.api.clone();
+        let id = member.id.clone();
+        let request = cx.background_spawn(async move { api.update_member_status(&id, status) });
+        cx.spawn(async move |data, cx| {
+            let result = request.await;
+            let _ = data.update(cx, |this, cx| {
+                this.saving = false;
+                match result {
+                    Ok(member) => {
+                        if let Some(snapshot) = &mut this.members {
+                            if let Some(previous) =
+                                snapshot.rows.iter_mut().find(|row| row.id == member.id)
+                            {
+                                *previous = member.clone();
+                            }
+                            snapshot.expires = Instant::now();
+                        }
+                        let _ = this.account.update(cx, |account, cx| {
+                            account.apply_profile(&this.api, member, cx)
+                        });
+                        this.load(false, cx);
+                    }
+                    Err(ApiError::InvalidToken) => {
+                        this.reject_token(cx);
+                        return;
+                    }
+                    Err(error) => {
+                        if this.target == Some(View::Members) {
+                            this.error = Some(error.message());
+                        } else {
+                            this.load(false, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn change_operation(
+        &mut self,
+        change: OperationChange,
+        on_saved: impl FnOnce(&mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.reading || self.saving {
+            return;
+        }
+        let Some(account) = self.account.upgrade() else {
+            return;
+        };
+        let account = account.read(cx);
+        let Some(member) = account.member() else {
+            return;
+        };
+        if !account.api().is_some_and(|api| Arc::ptr_eq(api, &self.api)) {
+            return;
+        }
+        if let Some((id, needs_owner)) = change.operation(&member.id) {
+            let operations = self
+                .operations
+                .as_ref()
+                .map(|snapshot| snapshot.rows.as_slice())
+                .unwrap_or_default();
+            let allowed = operations.iter().any(|operation| {
+                operation.id == id
+                    && (!needs_owner || operation.created_by.as_deref() == Some(member.id.as_str()))
+            });
+            if !allowed {
+                self.error =
+                    Some("Cette action n’est plus disponible pour cette opération.".into());
+                cx.notify();
+                return;
+            }
+        }
+        let member_id = member.id.clone();
+        let api = self.api.clone();
+        let refresh_operations = matches!(change.table(), Table::Operations);
+        let deleted = match &change {
+            OperationChange::Delete { id } => Some(id.clone()),
+            _ => None,
+        };
+        self.saving = true;
+        self.error = None;
+        let request = cx.background_spawn(async move { change.send(&api, &member_id) });
+        cx.spawn(async move |data, cx| {
+            let result = request.await;
+            let _ = data.update(cx, |this, cx| {
+                this.saving = false;
+                match result {
+                    Ok(()) => {
+                        if refresh_operations {
+                            if let Some(operations) = &mut this.operations {
+                                if let Some(id) = &deleted {
+                                    operations.rows.retain(|operation| &operation.id != id);
+                                }
+                                operations.expires = Instant::now();
+                            }
+                        } else if let Some(participants) = &mut this.participants {
+                            participants.expires = Instant::now();
+                        }
+                        on_saved(cx);
+                        this.load(false, cx);
+                    }
+                    Err(ApiError::InvalidToken) => {
+                        this.reject_token(cx);
+                        return;
+                    }
+                    Err(error) => {
+                        if this.target == Some(View::Planning) {
+                            this.error = Some(error.message());
+                        } else {
+                            this.load(false, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn reject_token(&self, cx: &mut Context<Self>) {
+        let _ = self
+            .account
+            .update(cx, |account, cx| account.reject_token(&self.api, cx));
+    }
+
+    pub fn change_ship(
+        &mut self,
+        change: ShipChange,
+        on_finished: impl FnOnce(Result<(), String>, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(account) = self.account.upgrade() else {
+            return;
+        };
+        let account = account.read(cx);
+        let Some(member) = account.member() else {
+            return;
+        };
+        if !account.api().is_some_and(|api| Arc::ptr_eq(api, &self.api)) {
+            return;
+        }
+        if self.saving || self.reading {
+            on_finished(
+                Err("Une autre opération est en cours. Réessaie dans un instant.".into()),
+                cx,
+            );
+            return;
+        }
+        let id = change.id().to_owned();
+        let previous = self
+            .ships
+            .as_ref()
+            .and_then(|table| table.rows.iter().find(|ship| ship.id == id));
+        let permitted = match &change {
+            ShipChange::Create(ship) => ship.owner_id.as_deref() == Some(member.id.as_str()),
+            _ => previous.is_some_and(|ship| ship.owner_id.as_deref() == Some(member.id.as_str())),
+        };
+        if !permitted {
+            on_finished(
+                Err("Seul le propriétaire peut modifier ce vaisseau.".into()),
+                cx,
+            );
+            return;
+        }
+        let previous = previous.cloned();
+        let api = self.api.clone();
+        self.saving = true;
+        self.error = None;
+        let request = cx.background_spawn(async move { change.send(&api, previous) });
+        cx.spawn(async move |data, cx| {
+            let result = request.await;
+            let _ = data.update(cx, |this, cx| {
+                this.saving = false;
+                match result {
+                    Ok(saved) => {
+                        if let Some(snapshot) = &mut this.ships {
+                            snapshot.rows.retain(|ship| ship.id != id);
+                            if let Some(ship) = saved {
+                                snapshot.rows.push(ship);
+                                let collator = french_collator();
+                                snapshot
+                                    .rows
+                                    .sort_by(|a, b| collator.compare(&a.model, &b.model));
+                            }
+                        }
+                        on_finished(Ok(()), cx);
+                        this.load(false, cx);
+                    }
+                    Err(ApiError::InvalidToken) => {
+                        this.reject_token(cx);
+                        return;
+                    }
+                    Err(error) => {
+                        on_finished(Err(error.message()), cx);
+                        if this.target != Some(View::Fleet) {
+                            this.load(false, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn change_expense(
+        &mut self,
+        change: ExpenseChange,
+        on_finished: impl FnOnce(Result<(), String>, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.account.upgrade().is_some_and(|account| {
+            account
+                .read(cx)
+                .api()
+                .is_some_and(|api| Arc::ptr_eq(api, &self.api))
+        });
+        if !active {
+            return;
+        }
+        if self.reading || self.saving {
+            on_finished(
+                Err("Une autre opération est en cours. Réessaie dans un instant.".into()),
+                cx,
+            );
+            return;
+        }
+        let receiving = matches!(&change, ExpenseChange::Receive { .. });
+        let api = self.api.clone();
+        self.saving = true;
+        self.error = None;
+        let request = cx.background_spawn(async move { change.send(&api) });
+        cx.spawn(async move |data, cx| {
+            let result = request.await;
+            let _ = data.update(cx, |this, cx| {
+                this.saving = false;
+                match result {
+                    Ok(update) => {
+                        if let Some(snapshot) = &mut this.tricount {
+                            let entries = &mut snapshot.entries;
+                            match update {
+                                ExpenseUpdate::Created(expense) => {
+                                    entries.rows.retain(|entry| entry.id != expense.id);
+                                    entries.rows.push(expense);
+                                    sort_expenses(&mut entries.rows);
+                                }
+                                ExpenseUpdate::Deleted(id) => {
+                                    entries.rows.retain(|entry| entry.id != id)
+                                }
+                                ExpenseUpdate::Received(receipt) => {
+                                    if !snapshot
+                                        .receipts
+                                        .iter()
+                                        .any(|previous| previous.id == receipt.id)
+                                    {
+                                        snapshot.receipts.insert(0, receipt);
+                                    }
+                                }
+                            }
+                            snapshot.revision = None;
+                            entries.expires = Instant::now();
+                        }
+                        on_finished(Ok(()), cx);
+                        this.load(false, cx);
+                    }
+                    Err(ApiError::InvalidToken) => {
+                        this.reject_token(cx);
+                        return;
+                    }
+                    Err(error) => {
+                        on_finished(Err(error.message()), cx);
+                        if receiving {
+                            if let Some(snapshot) = &mut this.tricount {
+                                snapshot.entries.expires = Instant::now();
+                                snapshot.revision = None;
+                            }
+                        }
+                        if receiving || this.target != Some(View::Tricount) {
+                            this.load(false, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub fn change_refinery(
+        &mut self,
+        change: RefineryChange,
+        on_finished: impl FnOnce(Result<(), String>, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let id = change.id().to_owned();
+        self.change_rows(
+            View::Refinery,
+            move |api| change.send(api),
+            move |this, saved| {
+                if let Some(snapshot) = &mut this.refinery {
+                    snapshot.rows.retain(|job| job.id != id);
+                    snapshot.rows.extend(saved);
+                    sort_refinery(&mut snapshot.rows);
+                    snapshot.expires = Instant::now();
+                }
+            },
+            on_finished,
+            cx,
+        );
+    }
+
+    pub fn change_salvage(
+        &mut self,
+        change: SalvageChange,
+        on_finished: impl FnOnce(Result<(), String>, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let id = change.id().to_owned();
+        if matches!(&change, SalvageChange::Close { .. })
+            && let Some(snapshot) = &mut self.tricount
+        {
+            snapshot.entries.expires = Instant::now();
+        }
+        self.change_rows(
+            View::Salvage,
+            move |api| change.send(api),
+            move |this, saved| {
+                if let Some(snapshot) = &mut this.salvage {
+                    snapshot.rows.retain(|session| session.id != id);
+                    snapshot.rows.extend(saved);
+                    sort_salvage(&mut snapshot.rows);
+                    snapshot.expires = Instant::now();
+                }
+            },
+            on_finished,
+            cx,
+        );
+    }
+
+    pub fn change_stock(
+        &mut self,
+        change: StockChange,
+        on_finished: impl FnOnce(Result<(), String>, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.change_rows(
+            View::Stock,
+            move |api| change.send(api),
+            |this, update| {
+                if let Some(snapshot) = &mut this.stock {
+                    snapshot.rows.retain(|lot| {
+                        !update.removed.contains(&lot.id)
+                            && !update.rows.iter().any(|updated| updated.id == lot.id)
+                    });
+                    snapshot.rows.extend(update.rows);
+                    sort_stock(&mut snapshot.rows);
+                    snapshot.expires = Instant::now();
+                }
+            },
+            on_finished,
+            cx,
+        );
+    }
+
+    fn change_rows<T: Send + 'static>(
+        &mut self,
+        view: View,
+        send: impl FnOnce(&Authenticated) -> Result<T, ApiError> + Send + 'static,
+        apply: impl FnOnce(&mut Self, T) + 'static,
+        on_finished: impl FnOnce(Result<(), String>, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.account.upgrade().is_some_and(|account| {
+            account
+                .read(cx)
+                .api()
+                .is_some_and(|api| Arc::ptr_eq(api, &self.api))
+        }) {
+            on_finished(Err("La session membre n’est plus disponible.".into()), cx);
+            return;
+        }
+        if self.reading || self.saving {
+            on_finished(Err("Une autre opération est en cours.".into()), cx);
+            return;
+        }
+        let api = self.api.clone();
+        self.saving = true;
+        self.error = None;
+        let request = cx.background_spawn(async move { send(&api) });
+        cx.spawn(async move |data, cx| {
+            let result = request.await;
+            let _ = data.update(cx, |this, cx| {
+                this.saving = false;
+                match result {
+                    Ok(saved) => {
+                        apply(this, saved);
+                        on_finished(Ok(()), cx);
+                        this.load(false, cx);
+                    }
+                    Err(ApiError::InvalidToken) => {
+                        this.reject_token(cx);
+                        on_finished(Err(ApiError::InvalidToken.message()), cx);
+                    }
+                    Err(error) => {
+                        on_finished(Err(error.message()), cx);
+                        if this.target != Some(view) {
+                            this.load(false, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn fresh(&self, table: Table) -> bool {
+        match table {
+            Table::Members => self.members.as_ref().is_some_and(Snapshot::fresh),
+            Table::Ships => self.ships.as_ref().is_some_and(Snapshot::fresh),
+            Table::Operations => self.operations.as_ref().is_some_and(Snapshot::fresh),
+            Table::Participants => self.participants.as_ref().is_some_and(Snapshot::fresh),
+            Table::Expenses => self
+                .tricount
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.entries.fresh()),
+            Table::Refinery => self.refinery.as_ref().is_some_and(Snapshot::fresh),
+            Table::Salvage => self.salvage.as_ref().is_some_and(Snapshot::fresh),
+            Table::Stock => self.stock.as_ref().is_some_and(Snapshot::fresh),
+        }
+    }
+
+    fn store(&mut self, rows: Rows) {
+        match rows {
+            Rows::Members(rows) => self.members = Some(Snapshot::new(rows)),
+            Rows::Ships(rows) => self.ships = Some(Snapshot::new(rows)),
+            Rows::Operations(rows) => self.operations = Some(Snapshot::new(rows)),
+            Rows::Participants(rows) => self.participants = Some(Snapshot::new(rows)),
+            Rows::Expenses(snapshot) => self.tricount = Some(snapshot),
+            Rows::Refinery(rows) => self.refinery = Some(Snapshot::new(rows)),
+            Rows::Salvage(rows) => self.salvage = Some(Snapshot::new(rows)),
+            Rows::Stock(rows) => self.stock = Some(Snapshot::new(rows)),
+        }
+    }
+}
+
+pub struct Snapshot<T> {
+    pub rows: Vec<T>,
+    expires: Instant,
+}
+
+pub struct TricountSnapshot {
+    pub entries: Snapshot<Expense>,
+    pub receipts: Vec<Receipt>,
+    pub revision: Option<String>,
+}
+
+impl<T> Snapshot<T> {
+    fn new(rows: Vec<T>) -> Self {
+        Self {
+            rows,
+            expires: Instant::now() + TTL,
+        }
+    }
+
+    fn fresh(&self) -> bool {
+        Instant::now() < self.expires
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Table {
+    Members,
+    Ships,
+    Operations,
+    Participants,
+    Expenses,
+    Refinery,
+    Salvage,
+    Stock,
+}
+
+impl Table {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Members => "members",
+            Self::Ships => "ships",
+            Self::Operations => "operations",
+            Self::Participants => "participants",
+            Self::Expenses => "expenses",
+            Self::Refinery => "refinery",
+            Self::Salvage => "salvage",
+            Self::Stock => "stock",
+        }
+    }
+
+    fn decode(self, value: Value) -> Result<Rows, ApiError> {
+        fn rows<T: DeserializeOwned>(table: Table, value: Value) -> Result<Vec<T>, ApiError> {
+            serde_json::from_value(value).map_err(|_| {
+                ApiError::Backend(format!(
+                    "Réponse incomplète pour la table {}.",
+                    table.name()
+                ))
+            })
+        }
+        match self {
+            Self::Members => {
+                let mut members: Vec<Member> = rows(self, value)?;
+                let collator = french_collator();
+                members.sort_by(|a, b| collator.compare(&a.display_name, &b.display_name));
+                Ok(Rows::Members(members))
+            }
+            Self::Ships => {
+                let mut ships: Vec<Ship> = rows(self, value)?;
+                let collator = french_collator();
+                ships.sort_by(|a, b| collator.compare(&a.model, &b.model));
+                Ok(Rows::Ships(ships))
+            }
+            Self::Operations => {
+                let mut operations: Vec<Operation> = rows(self, value)?;
+                operations.sort_by_cached_key(|operation| operation.start_time());
+                Ok(Rows::Operations(operations))
+            }
+            Self::Participants => Ok(Rows::Participants(rows(self, value)?)),
+            Self::Refinery => {
+                let mut jobs: Vec<RefineryJob> = rows(self, value)?;
+                sort_refinery(&mut jobs);
+                Ok(Rows::Refinery(jobs))
+            }
+            Self::Salvage => {
+                let mut sessions: Vec<SalvageSession> = rows(self, value)?;
+                sort_salvage(&mut sessions);
+                Ok(Rows::Salvage(sessions))
+            }
+            Self::Stock => {
+                let mut lots: Vec<StockLot> = rows(self, value)?;
+                sort_stock(&mut lots);
+                Ok(Rows::Stock(lots))
+            }
+            Self::Expenses => {
+                let (mut expenses, mut receipts, revision) = match serde_json::from_value(value) {
+                    Ok(ExpenseLedger::Shared {
+                        entries,
+                        receipts,
+                        revision,
+                    }) => (entries, receipts, Some(revision)),
+                    Ok(ExpenseLedger::Legacy(entries)) => (entries, Vec::new(), None),
+                    Err(_) => {
+                        return Err(ApiError::Backend(
+                            "Réponse incomplète pour le Tricount partagé.".into(),
+                        ));
+                    }
+                };
+                sort_expenses(&mut expenses);
+                receipts.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+                Ok(Rows::Expenses(TricountSnapshot {
+                    entries: Snapshot::new(expenses),
+                    receipts,
+                    revision,
+                }))
+            }
+        }
+    }
+}
+
+impl View {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Dashboard => "Tableau de bord",
+            Self::Members => "Membres",
+            Self::Fleet => "Flotte",
+            Self::Planning => "Planning",
+            Self::Tricount => "Tricount",
+            Self::Refinery => "Fonderie",
+            Self::Hangar => "Mon hangar",
+            Self::Stock => "Stockage",
+            Self::Salvage => "Salvage",
+        }
+    }
+
+    fn tables(self) -> &'static [Table] {
+        match self {
+            Self::Members => &[Table::Members],
+            Self::Fleet => &[Table::Ships, Table::Members],
+            Self::Tricount => &[Table::Expenses, Table::Members],
+            Self::Refinery => &[Table::Refinery],
+            Self::Salvage => &[Table::Salvage, Table::Members],
+            Self::Stock => &[Table::Stock],
+            Self::Hangar => &[
+                Table::Members,
+                Table::Ships,
+                Table::Expenses,
+                Table::Operations,
+                Table::Participants,
+                Table::Refinery,
+            ],
+            Self::Planning => &[Table::Members, Table::Operations, Table::Participants],
+            Self::Dashboard => &[
+                Table::Members,
+                Table::Ships,
+                Table::Operations,
+                Table::Participants,
+            ],
+        }
+    }
+}
+
+enum Rows {
+    Members(Vec<Member>),
+    Ships(Vec<Ship>),
+    Operations(Vec<Operation>),
+    Participants(Vec<Participant>),
+    Expenses(TricountSnapshot),
+    Refinery(Vec<RefineryJob>),
+    Salvage(Vec<SalvageSession>),
+    Stock(Vec<StockLot>),
+}
+
+fn sort_refinery(jobs: &mut [RefineryJob]) {
+    jobs.sort_by_cached_key(RefineryJob::deposit);
+}
+
+fn sort_salvage(sessions: &mut [SalvageSession]) {
+    sessions.sort_by(|a, b| b.date.cmp(&a.date));
+}
+
+fn sort_expenses(expenses: &mut [Expense]) {
+    expenses.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+}
+
+fn read_tables(api: &Authenticated, tables: &[Table]) -> Result<Vec<Rows>, ApiError> {
+    let names: Vec<_> = tables.iter().map(|table| table.name()).collect();
+    let mut response = if names.len() > 1 {
+        match api.list_many(&names) {
+            Ok(values) => Some(values),
+            Err(ApiError::UnknownAction) => None,
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    tables
+        .iter()
+        .map(|&table| {
+            let value = match &mut response {
+                Some(values) => values.remove(table.name()).unwrap_or(Value::Null),
+                None => api.list(table.name())?,
+            };
+            table.decode(value)
+        })
+        .collect()
+}
+
+pub fn french_collator() -> icu_collator::CollatorBorrowed<'static> {
+    Collator::try_new(locale!("fr").into(), CollatorOptions::default())
+        .expect("French collation is included in the application")
+}
+
+#[derive(Clone, Deserialize)]
+pub struct Ship {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    pub model: String,
+    #[serde(default)]
+    pub manufacturer: String,
+    pub owner_id: Option<String>,
+    pub location: Option<String>,
+    #[serde(default)]
+    pub status: ShipStatus,
+    #[serde(default)]
+    pub pledge: bool,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ShipStatus {
+    #[default]
+    Flyable,
+    Ingame,
+    Lent,
+    Reclaim,
+    #[serde(other)]
+    Unknown,
+}
+
+impl ShipStatus {
+    pub const ALL: [Self; 4] = [Self::Flyable, Self::Ingame, Self::Lent, Self::Reclaim];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Flyable => "Prêt au vol",
+            Self::Ingame => "En jeu",
+            Self::Lent => "Prêté",
+            Self::Reclaim => "À récupérer",
+            Self::Unknown => "Inconnu",
+        }
+    }
+}
+
+pub enum ShipPatch {
+    Location(String),
+    Status(ShipStatus),
+    Pledge(bool),
+}
+
+pub enum ShipChange {
+    Create(Ship),
+    Update { id: String, patch: ShipPatch },
+    Delete(String),
+}
+
+impl ShipChange {
+    fn id(&self) -> &str {
+        match self {
+            Self::Create(ship) => &ship.id,
+            Self::Update { id, .. } | Self::Delete(id) => id,
+        }
+    }
+
+    fn send(
+        self,
+        api: &Authenticated,
+        mut previous: Option<Ship>,
+    ) -> Result<Option<Ship>, ApiError> {
+        match self {
+            Self::Create(ship) => {
+                let saved = api.save_ship(
+                    &ship.id,
+                    json!({
+                        "name": ship.name, "model": ship.model, "manufacturer": ship.manufacturer,
+                        "owner_id": ship.owner_id, "location": ship.location, "status": ship.status,
+                        "pledge": ship.pledge, "created_at": ship.created_at,
+                    }),
+                    true,
+                )?;
+                Ok(Some(saved.unwrap_or(ship)))
+            }
+            Self::Update { id, patch } => {
+                let data = match patch {
+                    ShipPatch::Location(location) => {
+                        if let Some(ship) = &mut previous {
+                            ship.location = Some(location.clone());
+                        }
+                        json!({ "location": location })
+                    }
+                    ShipPatch::Status(status) => {
+                        if let Some(ship) = &mut previous {
+                            ship.status = status;
+                        }
+                        json!({ "status": status })
+                    }
+                    ShipPatch::Pledge(pledge) => {
+                        if let Some(ship) = &mut previous {
+                            ship.pledge = pledge;
+                        }
+                        json!({ "pledge": pledge })
+                    }
+                };
+                Ok(api.save_ship(&id, data, false)?.or(previous))
+            }
+            Self::Delete(id) => {
+                api.delete("ships", &id)?;
+                Ok(None)
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct Operation {
+    pub id: String,
+    pub title: String,
+    pub location: Option<String>,
+    pub description: Option<String>,
+    pub created_by: Option<String>,
+    start_time: String,
+    pub status: OperationStatus,
+}
+
+impl Operation {
+    pub fn start_time(&self) -> Option<Timestamp> {
+        parse_time(&self.start_time)
+    }
+
+    pub fn upcoming(&self, now: Timestamp) -> bool {
+        self.status != OperationStatus::Cancelled
+            && self.start_time().is_some_and(|start| start >= now)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OperationStatus {
+    Planned,
+    Ongoing,
+    Done,
+    Cancelled,
+}
+
+impl OperationStatus {
+    pub const ALL: [Self; 4] = [Self::Planned, Self::Ongoing, Self::Done, Self::Cancelled];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Planned => "Planifiée",
+            Self::Ongoing => "En cours",
+            Self::Done => "Terminée",
+            Self::Cancelled => "Annulée",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct Participant {
+    pub operation_id: String,
+    #[serde(default)]
+    pub member_id: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub status: ParticipationStatus,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ParticipationStatus {
+    #[default]
+    Registered,
+    Confirmed,
+    Bench,
+}
+
+impl ParticipationStatus {
+    pub const ALL: [Self; 3] = [Self::Registered, Self::Confirmed, Self::Bench];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Registered => "Inscrit",
+            Self::Confirmed => "Confirmé",
+            Self::Bench => "Réserve",
+        }
+    }
+}
+
+pub enum OperationChange {
+    Create {
+        title: String,
+        location: String,
+        description: String,
+        start: Timestamp,
+    },
+    SetStatus {
+        id: String,
+        status: OperationStatus,
+    },
+    Delete {
+        id: String,
+    },
+    SetParticipation {
+        id: String,
+        member: Option<String>,
+        role: String,
+        status: ParticipationStatus,
+    },
+    RemoveParticipation {
+        id: String,
+        member: Option<String>,
+    },
+}
+
+impl OperationChange {
+    fn operation(&self, actor: &str) -> Option<(&str, bool)> {
+        match self {
+            Self::Create { .. } => None,
+            Self::SetStatus { id, .. } | Self::Delete { id } => Some((id, true)),
+            Self::SetParticipation { id, member, .. }
+            | Self::RemoveParticipation { id, member } => {
+                Some((id, member.as_deref().is_some_and(|target| target != actor)))
+            }
+        }
+    }
+
+    fn table(&self) -> Table {
+        match self {
+            Self::Create { .. } | Self::SetStatus { .. } | Self::Delete { .. } => Table::Operations,
+            Self::SetParticipation { .. } | Self::RemoveParticipation { .. } => Table::Participants,
+        }
+    }
+
+    fn send(self, api: &Authenticated, member_id: &str) -> Result<(), ApiError> {
+        let table = self.table().name();
+        match self {
+            Self::Create {
+                title,
+                location,
+                description,
+                start,
+            } => api.upsert(
+                table,
+                None,
+                json!({
+                    "title": title,
+                    "location": location,
+                    "description": description,
+                    "start_time": start.to_string(),
+                    "created_by": member_id,
+                    "status": OperationStatus::Planned,
+                    "created_at": Timestamp::now().to_string(),
+                }),
+            ),
+            Self::SetStatus { id, status } => {
+                api.upsert(table, Some(&id), json!({ "status": status }))
+            }
+            Self::Delete { id } => api.delete(table, &id),
+            Self::SetParticipation {
+                id,
+                member,
+                role,
+                status,
+            } => {
+                let target = member.as_deref().unwrap_or(member_id);
+                api.upsert(
+                    table,
+                    Some(&format!("{id}__{target}")),
+                    json!({
+                        "operation_id": id, "member_id": target, "role": role, "status": status,
+                    }),
+                )
+            }
+            Self::RemoveParticipation { id, member } => {
+                let target = member.as_deref().unwrap_or(member_id);
+                api.delete(table, &format!("{id}__{target}"))
+            }
+        }
+    }
+}
+
+pub fn participant_count(participants: &[Participant], operation: &Operation) -> usize {
+    participants
+        .iter()
+        .filter(|row| row.operation_id == operation.id)
+        .count()
+}
+
+pub fn owner_names(members: &[Member]) -> HashMap<&str, &str> {
+    members
+        .iter()
+        .map(|member| (member.id.as_str(), member.display_name.as_str()))
+        .collect()
+}
+
+pub fn parse_time(input: &str) -> Option<Timestamp> {
+    input
+        .parse()
+        .ok()
+        .or_else(|| {
+            input
+                .parse::<jiff::civil::Date>()
+                .ok()
+                .and_then(|date| TimeZone::UTC.to_timestamp(date.at(0, 0, 0, 0)).ok())
+        })
+        .or_else(|| {
+            input
+                .parse::<jiff::civil::DateTime>()
+                .ok()
+                .and_then(|date| TimeZone::system().to_timestamp(date).ok())
+        })
+}
+
+pub fn local_date(timestamp: Timestamp, with_time: bool) -> String {
+    timestamp
+        .to_zoned_datetime(TimeZone::system())
+        .strftime(if with_time {
+            "%d/%m/%Y %H:%M:%S"
+        } else {
+            "%d/%m/%Y"
+        })
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use jiff::tz::TimeZone;
+    use serde_json::json;
+
+    use super::{
+        Operation, OperationChange, OperationStatus, ParticipationStatus, Rows, Ship, ShipChange,
+        ShipPatch, ShipStatus, Table, View, owner_names, parse_time, participant_count,
+        read_tables,
+    };
+    use crate::backend::tests::fixture;
+    use crate::expenses::{ExpenseChange, ExpenseUpdate};
+
+    #[test]
+    fn dashboard_reads_in_one_batch_and_matches_the_next_operation() {
+        let (api, server) = fixture(vec![json!({
+            "ok": true,
+            "tables": {
+                "members": [
+                    {"id":"two","handle":"Z","display_name":"Zoé","status":"away"},
+                    {"id":"one","handle":"E","display_name":"Élodie","status":"active"},
+                ],
+                "ships": [{"id":"sh-1","model":"Aurora","owner_id":"one","status":"flyable"}],
+                "operations": [
+                    {"id":"past","title":"Past","start_time":"2025-12-31T21:00:00Z","status":"done"},
+                    {"id":"later","title":"Later","start_time":"2026-01-01T23:30:00-02:00","status":"planned"},
+                    {"id":"cancelled","title":"Cancelled","start_time":"2026-01-01T09:00:00Z","status":"cancelled"},
+                    {"id":"next","title":"Next","start_time":"2026-01-02T00:30:00+02:00","status":"planned"},
+                ],
+                "participants": [{"operation_id":"next"}, {"operation_id":"past"}],
+            }
+        })]);
+        let rows = read_tables(&api, View::Dashboard.tables()).ok().unwrap();
+        let [
+            Rows::Members(members),
+            Rows::Ships(ships),
+            Rows::Operations(ops),
+            Rows::Participants(participants),
+        ] = rows.as_slice()
+        else {
+            panic!("Expected every dashboard table");
+        };
+        assert_eq!(members[0].display_name, "Élodie");
+        assert_eq!(
+            owner_names(members)[ships[0].owner_id.as_deref().unwrap()],
+            "Élodie"
+        );
+        let now = parse_time("2026-01-01T00:00:00Z").unwrap();
+        let upcoming: Vec<_> = ops.iter().filter(|op| op.upcoming(now)).collect();
+        assert_eq!(
+            upcoming.iter().map(|op| op.id.as_str()).collect::<Vec<_>>(),
+            ["next", "later"]
+        );
+        assert_eq!(participant_count(participants, upcoming[0]), 1);
+        let requests = server.join().unwrap();
+        assert_eq!(requests[0]["action"], "list_many");
+        assert_eq!(
+            requests[0]["tables"],
+            json!(["members", "ships", "operations", "participants"])
+        );
+    }
+
+    #[test]
+    fn missing_batch_action_falls_back_to_individual_reads() {
+        let (api, server) = fixture(vec![
+            json!({"ok":false,"error":"Action inconnue"}),
+            json!({"ok":true,"items":[]}),
+            json!({"ok":true,"items":[]}),
+        ]);
+        assert!(read_tables(&api, &[Table::Members, Table::Ships]).is_ok());
+        let requests = server.join().unwrap();
+        assert_eq!(requests[0]["action"], "list_many");
+        assert_eq!(requests[1]["action"], "list");
+        assert_eq!(requests[1]["table"], "members");
+        assert_eq!(requests[2]["table"], "ships");
+    }
+
+    #[test]
+    fn tricount_opts_into_receipts_while_accepting_legacy_deployments() {
+        let expense = json!({
+            "id": "fuel", "label": "Carburant", "amount": 1200, "payer_id": "pilot",
+            "participant_ids": ["pilot", "guest:comet"], "created_at": "",
+        });
+        let receipt = json!({
+            "id": "receipt", "from_id": "guest:comet", "to_id": "pilot", "amount": 600, "created_at": "",
+        });
+        let (api, server) = fixture(vec![
+            json!({"ok":true,"tables":{"members":[],"expenses":[expense.clone()]}}),
+            json!({"ok":true,"tables":{"members":[],"expenses":{
+                "entries":[expense],"receipts":[receipt.clone()],"revision":"current"
+            }}}),
+            json!({"ok":true,"item":receipt}),
+        ]);
+        let read = |revision| {
+            let rows = read_tables(&api, View::Tricount.tables()).ok().unwrap();
+            let [Rows::Expenses(snapshot), Rows::Members(_)] = rows.as_slice() else {
+                panic!("Expected a Tricount snapshot and members");
+            };
+            assert_eq!(snapshot.entries.rows[0].units(), 1200);
+            assert_eq!(snapshot.revision.as_deref(), revision);
+            assert_eq!(snapshot.receipts.len(), usize::from(revision.is_some()));
+        };
+        read(None);
+        read(Some("current"));
+        let change = ExpenseChange::Receive {
+            from_id: "guest:comet".into(),
+            to_id: "pilot".into(),
+            amount: 600,
+            revision: "previous".into(),
+        };
+        let Ok(ExpenseUpdate::Received(saved)) = change.send(&api) else {
+            panic!("Expected a saved receipt");
+        };
+        assert_eq!(saved.id, "receipt");
+        let requests = server.join().unwrap();
+        assert_eq!(requests[0]["expenseLedger"], true);
+        assert_eq!(requests[2]["action"], "expense_receive");
+        assert_eq!(requests[2]["from_id"], "guest:comet");
+        assert_eq!(requests[2]["to_id"], "pilot");
+        assert_eq!(requests[2]["amount"], 600);
+        assert_eq!(requests[2]["revision"], "previous");
+    }
+
+    #[test]
+    fn fleet_creation_retry_keeps_the_id_and_the_confirmed_server_row() {
+        let created = json!({
+            "id": "sh-existing", "name": "Nomade", "model": "Nomad", "owner_id": "pilot-1",
+            "manufacturer": "Consolidated Outland", "location": "Hangar", "status": "flyable", "pledge": true,
+        });
+        let mut saved = created.clone();
+        saved["location"] = json!("Orison");
+        let (api, server) = fixture(vec![
+            json!({"ok":true,"item":created}),
+            json!({"ok":true,"item":saved}),
+            json!({"ok":true}),
+            json!({"ok":true}),
+        ]);
+        let ship: Ship = serde_json::from_value(created).unwrap();
+        assert!(matches!(
+            ShipChange::Create(ship.clone()).send(&api, None),
+            Ok(Some(_))
+        ));
+        let confirmed = ShipChange::Create(ship)
+            .send(&api, None)
+            .ok()
+            .flatten()
+            .unwrap();
+        assert_eq!(confirmed.location.as_deref(), Some("Orison"));
+        let updated = ShipChange::Update {
+            id: confirmed.id.clone(),
+            patch: ShipPatch::Status(ShipStatus::Lent),
+        }
+        .send(&api, Some(confirmed))
+        .ok()
+        .flatten()
+        .unwrap();
+        assert!(updated.status == ShipStatus::Lent);
+        assert!(ShipChange::Delete(updated.id).send(&api, None).is_ok());
+        let requests = server.join().unwrap();
+        assert_eq!(requests[0], requests[1]);
+        assert_eq!(requests[0]["createOnly"], true);
+        assert_eq!(requests[0]["id"], "sh-existing");
+        assert!(requests[0]["data"].get("id").is_none());
+        assert_eq!(requests[2]["data"], json!({"status":"lent"}));
+        assert_eq!(requests[3]["action"], "del");
+    }
+
+    #[test]
+    fn operation_writes_keep_the_existing_payload_and_participant_key() {
+        let (api, server) = fixture(vec![json!({"ok":true}); 5]);
+        let start = parse_time("2026-08-01T20:30:00+02:00").unwrap();
+        let changes = [
+            OperationChange::Create {
+                title: "Sortie salvage".into(),
+                location: "Orison".into(),
+                description: "Prévoir un équipage".into(),
+                start,
+            },
+            OperationChange::SetStatus {
+                id: "op-1".into(),
+                status: OperationStatus::Ongoing,
+            },
+            OperationChange::SetParticipation {
+                id: "op-1".into(),
+                member: None,
+                role: "pilote".into(),
+                status: ParticipationStatus::Bench,
+            },
+            OperationChange::RemoveParticipation {
+                id: "op-1".into(),
+                member: None,
+            },
+            OperationChange::Delete { id: "op-1".into() },
+        ];
+        for change in changes {
+            assert!(change.send(&api, "pilot-1").is_ok());
+        }
+        let requests = server.join().unwrap();
+        assert_eq!(requests[0]["table"], "operations");
+        assert_eq!(requests[0]["id"], serde_json::Value::Null);
+        assert_eq!(requests[0]["data"]["created_by"], "pilot-1");
+        assert_eq!(requests[0]["data"]["status"], "planned");
+        assert_eq!(requests[0]["data"]["start_time"], "2026-08-01T18:30:00Z");
+        assert_eq!(requests[1]["data"], json!({ "status": "ongoing" }));
+        assert_eq!(requests[2]["table"], "participants");
+        assert_eq!(requests[2]["id"], "op-1__pilot-1");
+        assert_eq!(
+            requests[2]["data"],
+            json!({
+                "operation_id": "op-1", "member_id": "pilot-1", "role": "pilote", "status": "bench",
+            })
+        );
+        assert_eq!(requests[3]["action"], "del");
+        assert_eq!(requests[3]["id"], "op-1__pilot-1");
+        assert_eq!(requests[4]["table"], "operations");
+        assert_eq!(requests[4]["action"], "del");
+        assert_eq!(requests[4]["id"], "op-1");
+    }
+
+    #[test]
+    fn dashboard_excludes_started_and_cancelled_operations() {
+        let now = parse_time("2026-08-01T20:00:00Z").unwrap();
+        let ongoing: Operation = serde_json::from_value(json!({
+            "id": "op-1", "title": "En cours", "start_time": "2026-08-01T18:30:00Z", "status": "ongoing",
+        })).unwrap();
+        let cancelled: Operation = serde_json::from_value(json!({
+            "id": "op-2", "title": "Annulée", "start_time": "2026-08-01T21:30:00Z", "status": "cancelled",
+        })).unwrap();
+        for operation in [ongoing, cancelled] {
+            assert!(!operation.upcoming(now));
+        }
+    }
+
+    #[test]
+    fn delegated_participation_requires_the_creator_and_targets_the_selected_member() {
+        let (api, server) = fixture(vec![json!({ "ok": true }); 2]);
+        let register = OperationChange::SetParticipation {
+            id: "op-1".into(),
+            member: Some("crew-2".into()),
+            role: String::new(),
+            status: ParticipationStatus::Registered,
+        };
+        assert_eq!(register.operation("creator-1"), Some(("op-1", true)));
+        assert_eq!(register.operation("crew-2"), Some(("op-1", false)));
+        assert!(register.send(&api, "creator-1").is_ok());
+        let remove = OperationChange::RemoveParticipation {
+            id: "op-1".into(),
+            member: Some("crew-2".into()),
+        };
+        assert_eq!(remove.operation("creator-1"), Some(("op-1", true)));
+        assert!(remove.send(&api, "creator-1").is_ok());
+        let requests = server.join().unwrap();
+        assert_eq!(requests[0]["id"], "op-1__crew-2");
+        assert_eq!(requests[0]["data"]["member_id"], "crew-2");
+        assert_eq!(requests[1]["id"], "op-1__crew-2");
+        assert_eq!(requests[1]["action"], "del");
+    }
+
+    #[test]
+    fn local_operation_times_keep_browser_semantics_at_daylight_saving_transitions() {
+        let paris = TimeZone::get("Europe/Paris").unwrap();
+        let cases = [
+            ("2026-03-29T02:30", "2026-03-29T01:30:00Z"),
+            ("2026-10-25T02:30", "2026-10-25T00:30:00Z"),
+        ];
+        for (local, utc) in cases {
+            assert_eq!(
+                paris.to_timestamp(local.parse().unwrap()).unwrap(),
+                parse_time(utc).unwrap()
+            );
+        }
+    }
+}

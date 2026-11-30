@@ -1,0 +1,17 @@
+[package]
+name = "corpo-core"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[build-dependencies]
+flate2 = "1"
+
+[dependencies]
+flate2 = "1"
+regex = "1"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "native-tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+unicode-normalization = "0.1"

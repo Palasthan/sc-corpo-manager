@@ -21,7 +21,7 @@ $bootstrapper = Join-Path $output 'MicrosoftEdgeWebview2Setup.exe'
 Invoke-WebRequest -UseBasicParsing -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile $bootstrapper
 $signature = Get-AuthenticodeSignature -FilePath $bootstrapper
 if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch '(?:^|, )CN=Microsoft Corporation(?:,|$)') {
-    throw 'La signature du programme d’installation WebView2 est invalide.'
+    throw 'La signature du bootstrapper WebView2 est invalide.'
 }
 
 $originalFlags = $env:CARGO_ENCODED_RUSTFLAGS
@@ -35,4 +35,4 @@ finally {
     $env:CARGO_ENCODED_RUSTFLAGS = $originalFlags
 }
 & $iscc "/DAppVersion=$version" "/DPackageDir=$output" (Join-Path $PSScriptRoot 'corpo-manager.iss')
-if ($LASTEXITCODE -ne 0) { throw 'Échec de la compilation de l’installateur.' }
+if ($LASTEXITCODE -ne 0) { throw 'Impossible de compiler le paquet Windows.' }

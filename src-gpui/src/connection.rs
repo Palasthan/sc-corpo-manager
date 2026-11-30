@@ -531,6 +531,7 @@ impl Render for Connection {
                                 }
                                 cx.notify();
                             })),
+                        cx,
                     ),
                 )
                 .child(

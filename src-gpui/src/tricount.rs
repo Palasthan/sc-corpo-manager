@@ -13,6 +13,7 @@ use gpui_kit::{
 };
 use jiff::Timestamp;
 
+use crate::table_sort::{self, Key, Table};
 use crate::{
     backend::Member,
     corporation::{Corporation, local_date, parse_time},
@@ -651,7 +652,7 @@ impl Render for Tricount {
             .filter(|expense| expense.kind == ExpenseKind::Gain)
             .map(|expense| i128::from(expense.units()))
             .sum();
-        let drafts: Vec<_> = self
+        let mut rows: Vec<_> = self
             .drafts
             .iter()
             .filter(|draft| {
@@ -659,7 +660,23 @@ impl Render for Tricount {
                     .iter()
                     .any(|expense| expense.id == draft.expense.id)
             })
+            .map(|draft| (&draft.expense, Some(draft)))
+            .chain(expenses.iter().map(|expense| (expense, None)))
             .collect();
+        table_sort::sort(
+            cx,
+            Table::Expenses,
+            &mut rows,
+            |&(expense, _), column| match column {
+                0 => Key::text(expense.kind.label()),
+                1 => Key::text(expense.label.as_str()),
+                2 => Key::integer(signed_amount(expense)),
+                3 => Key::text(expense_payer(expense, members, &settled_guests)),
+                4 => Key::text(expense_participants(expense, members, &settled_guests)),
+                5 => Key::time(parse_time(&expense.created_at)),
+                _ => unreachable!(),
+            },
+        );
         let empty = if data.reading {
             "Chargement des écritures…"
         } else if data.error.is_some() && snapshot.is_none() {
@@ -824,20 +841,19 @@ impl Render for Tricount {
                                     (0.8, "Date"),
                                     (0.85, "Actions"),
                                 ]
-                                .map(|(width, label)| cell(width).child(label)),
+                                .into_iter()
+                                .enumerate()
+                                .map(|(column, (width, label))| {
+                                    cell(width).child(table_sort::header(cx, Table::Expenses, column, label))
+                                }),
                             ),
                     )
                     .children(
-                        drafts.iter().map(|draft| {
-                            expense_row(&draft.expense, Some(draft), members, &settled_guests, &self.member_id, busy, cx)
+                        rows.iter().map(|(expense, draft)| {
+                            expense_row(expense, *draft, members, &settled_guests, &self.member_id, busy, cx)
                         }),
                     )
-                    .children(
-                        expenses
-                            .iter()
-                            .map(|expense| expense_row(expense, None, members, &settled_guests, &self.member_id, busy, cx)),
-                    )
-                    .when(expenses.is_empty() && drafts.is_empty(), |table| {
+                    .when(rows.is_empty(), |table| {
                         table.child(muted(empty).p_3())
                     }),
             )
@@ -853,6 +869,42 @@ fn participant_is_selected(
         .get(member_id)
         .copied()
         .unwrap_or(payer_id == Some(member_id))
+}
+
+fn signed_amount(expense: &Expense) -> i128 {
+    let amount = i128::from(expense.units());
+    if expense.kind == ExpenseKind::Gain {
+        amount
+    } else {
+        -amount
+    }
+}
+
+fn expense_payer<'a>(
+    expense: &'a Expense,
+    members: &'a [Member],
+    settled_guests: &BTreeSet<&str>,
+) -> &'a str {
+    let id = expense.payer_id.as_str();
+    if settled_guests.contains(id) {
+        "—"
+    } else {
+        name(id, members, expense.guest_names.get(id).map(String::as_str))
+    }
+}
+
+fn expense_participants(
+    expense: &Expense,
+    members: &[Member],
+    settled_guests: &BTreeSet<&str>,
+) -> String {
+    expense
+        .participant_ids
+        .iter()
+        .filter(|id| !settled_guests.contains(id.as_str()))
+        .map(|id| name(id, members, expense.guest_names.get(id).map(String::as_str)))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn expense_row(
@@ -871,20 +923,8 @@ fn expense_row(
     } else {
         ("-", 0xff5d6c)
     };
-    let player =
-        |id: &str| name(id, members, expense.guest_names.get(id).map(String::as_str)).to_owned();
-    let payer = if settled_guests.contains(expense.payer_id.as_str()) {
-        "—".to_owned()
-    } else {
-        player(&expense.payer_id)
-    };
-    let names = expense
-        .participant_ids
-        .iter()
-        .filter(|id| !settled_guests.contains(id.as_str()))
-        .map(|id| player(id))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let payer = expense_payer(expense, members, settled_guests).to_owned();
+    let names = expense_participants(expense, members, settled_guests);
     let (base, remainder) = expense.split();
     let split = if remainder > 0 {
         format!("{} à {}/pers.", auec(base), auec(base + 1))

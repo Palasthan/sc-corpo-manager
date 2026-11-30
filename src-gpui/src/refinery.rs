@@ -16,6 +16,7 @@ use gpui_kit::{
 use jiff::{Timestamp, ZonedDateTime, civil::Weekday, tz::TimeZone};
 use serde::{Deserialize, Serialize};
 
+use crate::table_sort::{self, Key, Table};
 use crate::{
     corporation::{Corporation, local_date},
     dashboard::{data_error, muted},
@@ -530,10 +531,36 @@ impl Render for Refinery {
             .chain(drafts.map(|draft| (&draft.job, Some(draft))))
             .collect();
         running.sort_by_cached_key(|(job, _)| job.end());
-        let done: Vec<_> = jobs
+        let mut done: Vec<_> = jobs
             .iter()
             .filter(|job| job.status == RefineryStatus::Done)
             .collect();
+        table_sort::sort(
+            cx,
+            Table::RefineryDone,
+            &mut done,
+            |job, column| match column {
+                0 => Key::text(material_name(&job.ore_name)),
+                1 => Key::text(material_name(&job.refined_name)),
+                2 => Key::float(job.scu),
+                3 => Key::float(job.output()),
+                4 => Key::time(job.deposit()),
+                5 => Key::time(job.end()),
+                _ => unreachable!(),
+            },
+        );
+        let mut catalog: Vec<_> = self.catalog.iter().collect();
+        table_sort::sort(
+            cx,
+            Table::RefineryCatalog,
+            &mut catalog,
+            |ore, column| match column {
+                0 => Key::text(ore.ore.as_str()),
+                1 => Key::text(ore.refined.as_str()),
+                2 => Key::text(ore.tier.as_str()),
+                _ => unreachable!(),
+            },
+        );
         let now = Timestamp::now();
         let columns = if window.viewport_size().width < px(1050.0) {
             1
@@ -690,9 +717,13 @@ impl Render for Refinery {
                     card()
                         .p_0()
                         .gap_0()
-                        .child(table_header([
-                            "Minerai", "Raffiné", "SCU", "Produit", "Dépôt", "Fin", "Actions",
-                        ]))
+                        .child(table_header(
+                            cx,
+                            Table::RefineryDone,
+                            [
+                                "Minerai", "Raffiné", "SCU", "Produit", "Dépôt", "Fin", "Actions",
+                            ],
+                        ))
                         .children(done.iter().map(|job| {
                             table_row()
                                 .children(
@@ -720,8 +751,12 @@ impl Render for Refinery {
                 card()
                     .p_0()
                     .gap_0()
-                    .child(table_header(["Minerai", "Matériau raffiné", "Rareté"]))
-                    .children(self.catalog.iter().map(|ore| {
+                    .child(table_header(
+                        cx,
+                        Table::RefineryCatalog,
+                        ["Minerai", "Matériau raffiné", "Rareté"],
+                    ))
+                    .children(catalog.into_iter().map(|ore| {
                         table_row().children(
                             [&ore.ore, &ore.refined, &ore.tier]
                                 .map(|value| table_cell().child(value.clone())),
@@ -775,9 +810,15 @@ fn table_cell() -> Div {
     div().min_w_0().flex_1()
 }
 
-fn table_header<const N: usize>(labels: [&str; N]) -> Div {
+fn table_header<const N: usize>(
+    cx: &Context<Refinery>,
+    table: Table,
+    labels: [&'static str; N],
+) -> Div {
     table_row()
         .font_weight(FontWeight::BOLD)
         .text_color(rgb(HEADING))
-        .children(labels.map(|label| table_cell().child(label.to_owned())))
+        .children(labels.into_iter().enumerate().map(|(column, label)| {
+            table_cell().child(table_sort::header(cx, table, column, label))
+        }))
 }

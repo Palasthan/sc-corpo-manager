@@ -15,6 +15,7 @@ logs
 *.local
 HANDOFF.md
 /DEPLOY.md
+*orgablueprint-members.json
 
 # Editor directories and files
 .vscode/*

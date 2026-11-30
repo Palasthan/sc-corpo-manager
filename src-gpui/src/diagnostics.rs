@@ -8,7 +8,9 @@ use gpui_kit::*;
 use serde::Deserialize;
 
 use crate::{
+    connection::Connection,
     dashboard::muted,
+    table_sort::{self, Key, Table},
     theme::{BORDER, HEADING, card, heading},
 };
 
@@ -78,7 +80,7 @@ impl Diagnostics {
             .clear();
     }
 
-    pub fn render(&self, reset: impl IntoElement) -> Div {
+    pub fn render(&self, reset: impl IntoElement, cx: &Context<Connection>) -> Div {
         let events = self
             .0
             .lock()
@@ -113,6 +115,36 @@ impl Diagnostics {
             .child(div().flex().justify_between().items_center().child(heading("Performances du classeur")).child(reset))
             .child(muted(format!("{count} appels Apps Script · {errors} échecs · {hits} lectures servies par le cache")));
         if !requests.is_empty() {
+            let mut rows: Vec<_> = requests
+                .into_iter()
+                .map(|(label, requests)| {
+                    let server: Vec<_> = requests
+                        .iter()
+                        .filter_map(|(_, server)| server.as_ref())
+                        .collect();
+                    let metrics = [
+                        Some(requests.len() as u64),
+                        median(requests.iter().map(|(ms, _)| *ms)),
+                        median(server.iter().map(|timing| timing.script_ms)),
+                        median(server.iter().map(|timing| timing.sheet_read_ms)),
+                        median(server.iter().map(|timing| timing.lock_wait_ms)),
+                        server.last().map(|timing| timing.rows_read as u64),
+                    ];
+                    (label, metrics)
+                })
+                .collect();
+            table_sort::sort(
+                cx,
+                Table::Diagnostics,
+                &mut rows,
+                |(label, metrics), column| {
+                    if column == 0 {
+                        Key::text(label.clone())
+                    } else {
+                        metrics[column - 1].map_or(Key::Missing, Key::integer)
+                    }
+                },
+            );
             panel = panel
                 .child(
                     row()
@@ -122,28 +154,24 @@ impl Diagnostics {
                             [
                                 "Action", "Appels", "HTTP", "Script", "Lecture", "Verrou", "Lignes",
                             ]
-                            .map(cell),
+                            .into_iter()
+                            .enumerate()
+                            .map(|(column, label)| {
+                                cell(table_sort::header(cx, Table::Diagnostics, column, label))
+                            }),
                         ),
                 )
-                .children(requests.into_iter().map(|(label, rows)| {
-                    let server = rows
-                        .iter()
-                        .filter_map(|(_, server)| server.as_ref())
-                        .collect::<Vec<_>>();
-                    row().children(
-                        [
-                            label,
-                            rows.len().to_string(),
-                            median(rows.iter().map(|(ms, _)| *ms)),
-                            median(server.iter().map(|timing| timing.script_ms)),
-                            median(server.iter().map(|timing| timing.sheet_read_ms)),
-                            median(server.iter().map(|timing| timing.lock_wait_ms)),
-                            server
-                                .last()
-                                .map_or("—".into(), |timing| timing.rows_read.to_string()),
-                        ]
-                        .map(cell),
-                    )
+                .children(rows.into_iter().map(|(label, metrics)| {
+                    row()
+                        .child(cell(label))
+                        .children(metrics.into_iter().enumerate().map(|(index, value)| {
+                            let label = if (1..=4).contains(&index) {
+                                duration_label(value)
+                            } else {
+                                value.map_or_else(|| "—".into(), |number| number.to_string())
+                            };
+                            cell(label)
+                        }))
                 }));
         }
         panel.children(loads.into_iter().map(|(page, sample)| {
@@ -153,7 +181,7 @@ impl Diagnostics {
                 .child(page)
                 .child(muted(format!(
                     "{} · {} chargement(s)",
-                    median(sample.iter().copied()),
+                    duration_label(median(sample.iter().copied())),
                     sample.len()
                 )))
         }))
@@ -169,21 +197,25 @@ fn row() -> Div {
         .border_color(rgba(BORDER))
 }
 
-fn cell(label: impl Into<SharedString>) -> Div {
+fn cell(content: impl IntoElement) -> Div {
     div()
         .min_w_0()
         .flex_basis(px(0.0))
         .flex_grow(1.0)
-        .child(label.into())
+        .child(content)
 }
 
-fn median(values: impl Iterator<Item = u64>) -> String {
+fn duration_label(value: Option<u64>) -> String {
+    value.map_or_else(|| "—".into(), |ms| format!("{ms} ms"))
+}
+
+fn median(values: impl Iterator<Item = u64>) -> Option<u64> {
     let mut sample: Vec<_> = values.collect();
     if sample.is_empty() {
-        return "—".into();
+        return None;
     }
     sample.sort_unstable();
     let low = sample[(sample.len() - 1) / 2];
     let high = sample[sample.len() / 2];
-    format!("{} ms", low + (high - low).div_ceil(2))
+    Some(low + (high - low).div_ceil(2))
 }

@@ -13,6 +13,7 @@ use gpui_kit::{
 };
 use jiff::Timestamp;
 
+use crate::table_sort::{self, Key, Table};
 use crate::{
     backend::Member,
     corporation::{Corporation, local_date, parse_time},
@@ -729,7 +730,23 @@ impl Render for Stock {
                 lots.insert(0, draft.lot.clone());
             }
         }
-        let filtered = self.filtered(&lots, cx);
+        let mut filtered = self.filtered(&lots, cx);
+        if self.tab == Tab::Table {
+            table_sort::sort(
+                cx,
+                Table::Stock,
+                &mut filtered,
+                |lot, column| match column {
+                    0 => Key::text(lot.owner.as_str()),
+                    1 => Key::text(material_name(&lot.name)),
+                    2 => Key::text(lot.location.as_str()),
+                    3 => lot.quality.map_or(Key::Missing, Key::float),
+                    4 => Key::integer(thousandths(lot.scu)),
+                    5 => Key::time(parse_time(&lot.deposited_at)),
+                    _ => unreachable!(),
+                },
+            );
+        }
         let owners = choices(&lots, |row| &row.owner);
         let locations = choices(&lots, |row| &row.location);
         let movable = filtered
@@ -943,7 +960,11 @@ impl Render for Stock {
                                         "Dernier dépôt",
                                         "Actions",
                                     ]
-                                    .map(|label| table_cell().child(label)),
+                                    .into_iter()
+                                    .enumerate()
+                                    .map(|(column, label)| {
+                                        table_cell().child(table_sort::header(cx, Table::Stock, column, label))
+                                    }),
                                 ),
                         )
                         .children(filtered.iter().map(|lot| {

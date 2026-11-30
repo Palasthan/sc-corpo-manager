@@ -4,6 +4,7 @@ use std::{
     sync::Arc,
 };
 
+use crate::table_sort::{self, Key, Table};
 use crate::{
     backend::{ApiError, Authenticated, SharedBlueprint},
     blueprint_detail,
@@ -275,7 +276,7 @@ impl Catalog {
             .selected_value()
             .map(|value| value.as_ref());
         let category = category.filter(|value| *value != ALL_CATEGORIES);
-        self.filtered = self
+        let mut filtered: Vec<_> = self
             .rows
             .iter()
             .enumerate()
@@ -286,6 +287,26 @@ impl Catalog {
                 (matches_category && matches_query).then_some(index)
             })
             .collect();
+        table_sort::sort(
+            cx,
+            Table::CorpoBlueprints,
+            &mut filtered,
+            |&index, column| {
+                let row = &self.rows[index];
+                match column {
+                    0 => Key::text(row.categorie.as_str()),
+                    1 => Key::text(row.recette.as_str()),
+                    2 => row
+                        .nb
+                        .trim()
+                        .parse::<u64>()
+                        .map_or(Key::Missing, Key::integer),
+                    3 => Key::text(row.detenteurs.as_str()),
+                    _ => unreachable!(),
+                }
+            },
+        );
+        self.filtered = filtered.into();
         if !self.filtered.is_empty() {
             self.scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
@@ -294,10 +315,16 @@ impl Catalog {
 
     fn select_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
         self.tab = tab;
-        if tab == Tab::Wiki && self.wiki.total.is_none() && self.wiki.error.is_none() {
-            self.load_wiki(cx);
+        if tab == Tab::Wiki {
+            self.load_wiki_first_page(cx);
         }
         cx.notify();
+    }
+
+    pub(super) fn load_wiki_first_page(&mut self, cx: &mut Context<Self>) {
+        if self.wiki.next_page == Some(1) {
+            self.load_wiki(cx);
+        }
     }
 
     fn load_wiki(&mut self, cx: &mut Context<Self>) {
@@ -314,7 +341,7 @@ impl Catalog {
                 match result {
                     Ok(result) => {
                         this.wiki.rows.extend(result.rows);
-                        this.wiki.total = Some(result.total);
+                        this.wiki.total = result.total.or(this.wiki.total);
                         this.wiki.next_page = result.has_next.then(|| page + 1);
                         this.filter_wiki(cx);
                     }
@@ -348,7 +375,28 @@ impl Catalog {
             })
             .collect::<Vec<_>>();
         matches.sort_unstable();
-        self.wiki.filtered = matches.into_iter().map(|(_, _, index)| index).collect();
+        let mut filtered: Vec<_> = matches.into_iter().map(|(_, _, index)| index).collect();
+        table_sort::sort(
+            cx,
+            Table::WikiBlueprints,
+            &mut filtered,
+            |&index, column| {
+                let row = &self.wiki.rows[index];
+                match column {
+                    0 => Key::text(row.name.as_str()),
+                    1 => Key::text(row.category.as_deref().unwrap_or_default()),
+                    2 => Key::duration(row.craft_time.as_deref()),
+                    3 => Key::integer(row.ingredient_count as i128),
+                    4 => Key::text(
+                        self.holders_by_name
+                            .get(&blueprint_wiki::normalized(&row.name))
+                            .map_or("", String::as_str),
+                    ),
+                    _ => unreachable!(),
+                }
+            },
+        );
+        self.wiki.filtered = filtered.into();
         if !self.wiki.filtered.is_empty() {
             self.wiki.scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
@@ -360,6 +408,11 @@ impl Catalog {
     fn shared_catalog(&self, cx: &Context<Self>) -> impl IntoElement {
         let filtered = self.filtered.clone();
         let catalog = cx.entity();
+        let wiki_total = match self.wiki.total {
+            Some(total) => format!("/ {total}"),
+            None if self.wiki.loading => "/ …".into(),
+            None => "/ —".into(),
+        };
         let results = match filtered.len() {
             0 if self.loading => "Chargement du catalogue…".to_owned(),
             0 if self.error.is_some() => "Catalogue indisponible.".to_owned(),
@@ -386,15 +439,32 @@ impl Catalog {
             .child(
                 div().flex().gap_3().children(
                     [
-                        ("Recettes recensées", self.rows.len().to_string()),
-                        ("Possessions déclarées", self.possessions.to_string()),
-                        ("Catégories", self.category_count.to_string()),
+                        (
+                            "Recettes recensées",
+                            self.rows.len().to_string(),
+                            Some(wiki_total),
+                        ),
+                        ("Possessions déclarées", self.possessions.to_string(), None),
+                        ("Catégories", self.category_count.to_string(), None),
                     ]
-                    .map(|(label, value)| {
+                    .map(|(label, value, total)| {
                         card()
                             .flex_1()
                             .gap_1()
-                            .child(heading(value).text_size(px(23.0)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap_2()
+                                    .child(heading(value).text_size(px(23.0)))
+                                    .when_some(total, |row, total| {
+                                        row.child(
+                                            heading(total)
+                                                .text_size(px(15.0))
+                                                .text_color(rgb(MUTED)),
+                                        )
+                                    }),
+                            )
                             .child(div().text_color(rgb(MUTED)).child(label))
                     }),
                 ),
@@ -434,9 +504,14 @@ impl Catalog {
                     .min_h_0()
                     .overflow_hidden()
                     .child(
-                        row_columns("Catégorie", "Recette", "Nb", "Détenteurs")
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(HEADING)),
+                        row_columns(table_sort::headers_with(
+                            cx,
+                            Table::CorpoBlueprints,
+                            ["Catégorie", "Recette", "Nb", "Détenteurs"],
+                            Self::filter,
+                        ))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(HEADING)),
                     )
                     .when(!self.filtered.is_empty(), |table| {
                         table.child(
@@ -448,12 +523,12 @@ impl Catalog {
                                         let row = &catalog.rows[index];
                                         detail_row(
                                             ("blueprint-corpo", index),
-                                            row_columns(
-                                                &row.categorie,
-                                                &row.recette,
-                                                &row.nb,
-                                                &row.detenteurs,
-                                            ),
+                                            row_columns([
+                                                row.categorie.clone(),
+                                                row.recette.clone(),
+                                                row.nb.clone(),
+                                                row.detenteurs.clone(),
+                                            ]),
                                             row.recette.clone(),
                                             None,
                                             row.detenteurs.clone(),
@@ -526,13 +601,18 @@ impl Catalog {
                     .min_h_0()
                     .overflow_hidden()
                     .child(
-                        wiki_columns(
-                            "Blueprint",
-                            "Type",
-                            "Craft",
-                            "Ingrédients",
-                            "Détenteurs (corpo)",
-                        )
+                        wiki_columns(table_sort::headers_with(
+                            cx,
+                            Table::WikiBlueprints,
+                            [
+                                "Blueprint",
+                                "Type",
+                                "Craft",
+                                "Ingrédients",
+                                "Détenteurs (corpo)",
+                            ],
+                            Self::filter_wiki,
+                        ))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(HEADING)),
                     )
@@ -561,17 +641,24 @@ impl Catalog {
                                             };
                                             detail_row(
                                                 ("blueprint-wiki", index),
-                                                wiki_columns(
-                                                    &name,
-                                                    row.category.as_deref().unwrap_or("—"),
-                                                    row.craft_time.as_deref().unwrap_or("—"),
-                                                    &row.ingredient_count.to_string(),
+                                                wiki_columns([
+                                                    name,
+                                                    row.category
+                                                        .as_deref()
+                                                        .unwrap_or("—")
+                                                        .to_owned(),
+                                                    row.craft_time
+                                                        .as_deref()
+                                                        .unwrap_or("—")
+                                                        .to_owned(),
+                                                    row.ingredient_count.to_string(),
                                                     if holders.is_empty() {
                                                         "—"
                                                     } else {
                                                         holders
-                                                    },
-                                                ),
+                                                    }
+                                                    .to_owned(),
+                                                ]),
                                                 row.name.clone(),
                                                 Some(row.id),
                                                 holders.to_owned(),
@@ -673,9 +760,10 @@ impl Render for Catalog {
                                 .ghost()
                                 .label("Actualiser")
                                 .disabled(self.loading)
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.load(true, window, cx)),
-                                ),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.load(true, window, cx);
+                                    this.load_wiki_first_page(cx);
+                                })),
                         )
                     }),
             )
@@ -706,39 +794,27 @@ fn detail_row(
     )
 }
 
-fn wiki_columns(name: &str, category: &str, craft: &str, ingredients: &str, holders: &str) -> Div {
+fn wiki_columns([name, category, craft, ingredients, holders]: [impl IntoElement; 5]) -> Div {
     row()
-        .child(div().flex_1().min_w_0().truncate().child(name.to_owned()))
-        .child(div().w(px(122.0)).truncate().child(category.to_owned()))
-        .child(div().w(px(86.0)).truncate().child(craft.to_owned()))
-        .child(div().w(px(78.0)).truncate().child(ingredients.to_owned()))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child(holders.to_owned()),
-        )
+        .child(div().flex_1().min_w_0().truncate().child(name))
+        .child(div().w(px(122.0)).truncate().child(category))
+        .child(div().w(px(86.0)).truncate().child(craft))
+        .child(div().w(px(78.0)).truncate().child(ingredients))
+        .child(div().flex_1().min_w_0().truncate().child(holders))
 }
 
-fn row_columns(category: &str, recipe: &str, count: &str, holders: &str) -> Div {
+fn row_columns([category, recipe, count, holders]: [impl IntoElement; 4]) -> Div {
     row()
         .child(
             div()
                 .w(px(154.0))
                 .flex_shrink_0()
                 .truncate()
-                .child(category.to_owned()),
+                .child(category),
         )
-        .child(div().flex_1().min_w_0().truncate().child(recipe.to_owned()))
-        .child(div().w(px(45.0)).flex_shrink_0().child(count.to_owned()))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .truncate()
-                .child(holders.to_owned()),
-        )
+        .child(div().flex_1().min_w_0().truncate().child(recipe))
+        .child(div().w(px(45.0)).flex_shrink_0().child(count))
+        .child(div().flex_1().min_w_0().truncate().child(holders))
 }
 
 fn row() -> Div {

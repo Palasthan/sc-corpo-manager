@@ -11,6 +11,7 @@ use gpui_kit::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::table_sort::{self, Key, Table};
 use crate::{
     dashboard::{data_error, muted},
     expenses::auec,
@@ -328,11 +329,22 @@ impl Render for Economy {
             .flat_map(|prices| &prices.mining)
             .collect();
         mining.sort_by(|a, b| hourly(b).total_cmp(&hourly(a)));
+        let best_mining = mining.first().map(|row| hourly(row));
+        table_sort::sort(cx, Table::Mining, &mut mining, |ore, column| match column {
+            0 => Key::text(ore.ore.ore.as_str()),
+            1 => Key::text(ore.ore.refined.as_str()),
+            2 => Key::text(ore.terminal.as_str()),
+            3 => Key::float(ore.sell_price),
+            4 => Key::float(sale(ore)),
+            5 => Key::float(hourly(ore)),
+            6 => Key::float(sale(ore) * cargo),
+            _ => unreachable!(),
+        });
         let routes = self
             .prices
             .as_ref()
             .map_or(&[][..], |prices| prices.routes.as_slice());
-        let filtered: Vec<_> = routes
+        let mut filtered: Vec<_> = routes
             .iter()
             .filter(|route| {
                 material_name(&route.name).to_lowercase().contains(query)
@@ -341,6 +353,22 @@ impl Render for Economy {
                     || route.to.terminal_name.to_lowercase().contains(query)
             })
             .collect();
+        table_sort::sort(
+            cx,
+            Table::Routes,
+            &mut filtered,
+            |route, column| match column {
+                0 => Key::text(material_name(&route.name)),
+                1 => Key::text(terminal_label(&route.from)),
+                2 => Key::float(route.from.price_sell),
+                3 => Key::text(terminal_label(&route.to)),
+                4 => Key::float(route.to.price_buy),
+                5 => Key::float(route.profit),
+                6 => Key::float(route.margin),
+                7 => Key::float(route.profit * cargo),
+                _ => unreachable!(),
+            },
+        );
         let suggestions: Vec<_> = self
             .names
             .iter()
@@ -456,9 +484,7 @@ impl Render for Economy {
                     .gap_3()
                     .child(stat(
                         "Meilleur minage",
-                        mining
-                            .first()
-                            .map(|row| format!("{}/h", money(hourly(row)))),
+                        best_mining.map(|value| format!("{}/h", money(value))),
                     ))
                     .child(stat(
                         "Meilleure route",
@@ -477,6 +503,8 @@ impl Render for Economy {
                     .p_0()
                     .gap_0()
                     .child(header(
+                        cx,
+                        Table::Mining,
                         [
                             "Minerai",
                             "Raffiné",
@@ -528,6 +556,8 @@ impl Render for Economy {
                     .p_0()
                     .gap_0()
                     .child(header(
+                        cx,
+                        Table::Routes,
                         [
                             "Marchandise",
                             "Acheter à",
@@ -617,17 +647,28 @@ fn row() -> Div {
         .border_color(rgba(BORDER))
 }
 
-fn cell(value: impl Into<SharedString>) -> Div {
+fn cell(content: impl IntoElement) -> Div {
     div()
         .flex_basis(px(0.0))
         .flex_grow(1.0)
         .min_w_0()
-        .child(value.into())
+        .child(content)
 }
 
-fn header<const N: usize>(labels: [&'static str; N], extra: Option<&'static str>) -> Div {
+fn header<const N: usize>(
+    cx: &Context<Economy>,
+    table: Table,
+    labels: [&'static str; N],
+    extra: Option<&'static str>,
+) -> Div {
     row()
         .font_weight(FontWeight::BOLD)
         .text_color(rgb(HEADING))
-        .children(labels.into_iter().chain(extra).map(cell))
+        .children(
+            labels
+                .into_iter()
+                .chain(extra)
+                .enumerate()
+                .map(|(column, label)| cell(table_sort::header(cx, table, column, label))),
+        )
 }

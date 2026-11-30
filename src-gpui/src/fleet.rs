@@ -13,6 +13,7 @@ use gpui_kit::{
 };
 use jiff::Timestamp;
 
+use crate::table_sort::{self, Key, Table};
 use crate::{
     connection::Connection,
     corporation::{Corporation, Ship, ShipChange, ShipPatch, ShipStatus, owner_names},
@@ -571,6 +572,45 @@ impl Render for Fleet {
             .and_then(|account| account.read(cx).member());
         let my_id = me.map(|member| member.id.as_str());
         let busy = data.reading || data.saving;
+        let mut rows: Vec<_> = self
+            .drafts
+            .iter()
+            .map(|draft| {
+                (
+                    &draft.ship,
+                    Some(draft),
+                    me.map_or("—", |me| me.display_name.as_str()),
+                )
+            })
+            .chain(ships.iter().map(|ship| {
+                let owner = ship
+                    .owner_id
+                    .as_deref()
+                    .and_then(|id| names.get(id))
+                    .copied()
+                    .unwrap_or("—");
+                (ship, None, owner)
+            }))
+            .collect();
+        table_sort::sort(
+            cx,
+            Table::Fleet,
+            &mut rows,
+            |&(ship, _, owner), column| match column {
+                0 => Key::text(if ship.name.is_empty() {
+                    ship.model.as_str()
+                } else {
+                    ship.name.as_str()
+                }),
+                1 => Key::text(ship.model.as_str()),
+                2 => Key::text(ship.manufacturer.as_str()),
+                3 => Key::text(owner),
+                4 => Key::text(ship.location.as_deref().unwrap_or_default()),
+                5 => Key::text(ship.status.label()),
+                6 => Key::integer(u8::from(ship.pledge)),
+                _ => unreachable!(),
+            },
+        );
         div()
             .id("fleet-scroll")
             .flex()
@@ -632,31 +672,24 @@ impl Render for Fleet {
                                     (0.7, "Pledge"),
                                     (1.05, "Actions"),
                                 ]
-                                .map(|(width, label)| text_cell(width, label)),
+                                .into_iter()
+                                .enumerate()
+                                .map(|(column, (width, label))| {
+                                    cell(width).child(table_sort::header(
+                                        cx,
+                                        Table::Fleet,
+                                        column,
+                                        label,
+                                    ))
+                                }),
                             ),
                     )
-                    .children(self.drafts.iter().map(|draft| {
-                        self.ship_row(
-                            &draft.ship,
-                            Some(draft),
-                            me.map_or("—", |me| me.display_name.as_str()),
-                            false,
-                            busy,
-                            cx,
-                        )
-                    }))
-                    .children(ships.iter().map(|ship| {
-                        let owner = ship
-                            .owner_id
-                            .as_deref()
-                            .and_then(|id| names.get(id))
-                            .copied()
-                            .unwrap_or("—");
+                    .children(rows.into_iter().map(|(ship, draft, owner)| {
                         self.ship_row(
                             ship,
-                            None,
+                            draft,
                             owner,
-                            my_id.is_some() && ship.owner_id.as_deref() == my_id,
+                            draft.is_none() && my_id.is_some() && ship.owner_id.as_deref() == my_id,
                             busy,
                             cx,
                         )

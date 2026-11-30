@@ -14,6 +14,7 @@ use gpui_kit::{
 };
 use jiff::{Timestamp, ZonedDateTime, civil::Weekday};
 
+use crate::table_sort::{self, Key, Table};
 use crate::{
     backend::Member,
     corporation::Corporation,
@@ -331,6 +332,25 @@ impl Render for Salvage {
             .filter(|(session, _)| self.filter.is_none_or(|status| status == session.status))
             .collect();
         rows.sort_by(|(a, _), (b, _)| b.date.cmp(&a.date));
+        table_sort::sort(
+            cx,
+            Table::Salvage,
+            &mut rows,
+            |(session, _), column| match column {
+                0 => session.day().map_or(Key::Missing, Key::Day),
+                1 => Key::text(session.crew.join(", ")),
+                2 => Key::float(session.rmc_scu),
+                3 => Key::float(session.cm_scu),
+                4 => Key::text(session.cm_type.label()),
+                5 => Key::float(session.refined()),
+                6 => Key::float(session.gross()),
+                7 => Key::float(-session.costs),
+                8 => Key::float(session.net()),
+                9 => Key::float(session.share()),
+                10 => Key::text(session.status.label()),
+                _ => unreachable!(),
+            },
+        );
         let busy = data.reading || data.saving;
         let view = cx.weak_entity();
         let filters = std::iter::once((None, "Tous les statuts".to_owned()))
@@ -469,7 +489,16 @@ impl Render for Salvage {
                                         ]
                                         .into_iter()
                                         .enumerate()
-                                        .map(|(index, label)| cell(index).child(label)),
+                                        .map(
+                                            |(index, label)| {
+                                                cell(index).child(table_sort::header(
+                                                    cx,
+                                                    Table::Salvage,
+                                                    index,
+                                                    label,
+                                                ))
+                                            },
+                                        ),
                                     ),
                             )
                             .children(

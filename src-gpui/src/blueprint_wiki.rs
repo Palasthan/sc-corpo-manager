@@ -20,7 +20,7 @@ pub(super) struct Entry {
 
 pub(super) struct Page {
     pub rows: Vec<Entry>,
-    pub total: usize,
+    pub total: Option<usize>,
     pub has_next: bool,
 }
 
@@ -87,7 +87,7 @@ pub(super) fn page(number: usize) -> Result<Page, String> {
         .collect();
     Ok(Page {
         rows,
-        total: usize_field(&response["meta"]["total"]).unwrap_or(data.len()),
+        total: usize_field(&response["meta"]["total"]),
         has_next: usize_field(&response["meta"]["last_page"]).map_or_else(
             || response["links"]["next"].is_string(),
             |last| number < last,

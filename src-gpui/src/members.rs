@@ -9,6 +9,7 @@ use gpui_kit::{
     *,
 };
 
+use crate::table_sort::{self, Key, Table};
 use crate::{
     Shell,
     backend::{Member, MemberStatus},
@@ -33,7 +34,7 @@ impl Shell {
             .members
             .as_ref()
             .map(|snapshot| snapshot.rows.as_slice());
-        let filtered = members
+        let mut filtered = members
             .unwrap_or_default()
             .iter()
             .filter(|member| {
@@ -42,6 +43,19 @@ impl Shell {
                     || member.handle.to_lowercase().contains(&query)
             })
             .collect::<Vec<_>>();
+        table_sort::sort(
+            cx,
+            Table::Members,
+            &mut filtered,
+            |member, column| match column {
+                0 => Key::text(member.display_name.as_str()),
+                1 => Key::text(member.handle.as_str()),
+                2 => Key::text(member.rank.as_str()),
+                3 => Key::text(member.status.label()),
+                4 => Key::time(parse_time(&member.joined_at)),
+                _ => unreachable!(),
+            },
+        );
         let pending = data.reading || data.saving;
         let empty_message = if data.reading {
             "Chargement des membres…"
@@ -101,11 +115,36 @@ impl Shell {
                         row()
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(HEADING))
-                            .child(name_cell("Membre"))
-                            .child(name_cell("Handle RSI"))
-                            .child(rank_cell("Grade"))
-                            .child(status_cell().child("Statut"))
-                            .child(date_cell().child("Depuis")),
+                            .child(name_cell(table_sort::header(
+                                cx,
+                                Table::Members,
+                                0,
+                                "Membre",
+                            )))
+                            .child(name_cell(table_sort::header(
+                                cx,
+                                Table::Members,
+                                1,
+                                "Handle RSI",
+                            )))
+                            .child(rank_cell(table_sort::header(
+                                cx,
+                                Table::Members,
+                                2,
+                                "Grade",
+                            )))
+                            .child(status_cell().child(table_sort::header(
+                                cx,
+                                Table::Members,
+                                3,
+                                "Statut",
+                            )))
+                            .child(date_cell().child(table_sort::header(
+                                cx,
+                                Table::Members,
+                                4,
+                                "Depuis",
+                            ))),
                     )
                     .child(
                         div()
@@ -216,16 +255,12 @@ fn row() -> Div {
         .border_color(rgba(BORDER))
 }
 
-fn name_cell(text: impl Into<SharedString>) -> Div {
-    div().flex_1().min_w_0().truncate().child(text.into())
+fn name_cell(content: impl IntoElement) -> Div {
+    div().flex_1().min_w_0().truncate().child(content)
 }
 
-fn rank_cell(text: impl Into<SharedString>) -> Div {
-    div()
-        .w(px(145.0))
-        .flex_shrink_0()
-        .truncate()
-        .child(text.into())
+fn rank_cell(content: impl IntoElement) -> Div {
+    div().w(px(145.0)).flex_shrink_0().truncate().child(content)
 }
 
 fn status_cell() -> Div {

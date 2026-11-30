@@ -31,6 +31,7 @@ mod ship_detail;
 mod starfield;
 mod stock;
 mod stock_data;
+mod table_sort;
 mod theme;
 mod tricount;
 #[cfg(windows)]
@@ -195,6 +196,7 @@ impl Shell {
                 .as_ref()
                 .is_some_and(|data| data.read(cx).belongs_to(&api));
             if !same_session {
+                table_sort::reset(cx);
                 self.page = Page::Dashboard;
                 self.news = None;
                 self.tricount = None;
@@ -317,7 +319,12 @@ impl Shell {
         if matches!(page, Page::Blueprints | Page::Hangar)
             && let Some(catalog) = &self.catalog
         {
-            catalog.update(cx, |catalog, cx| catalog.load(false, window, cx));
+            catalog.update(cx, |catalog, cx| {
+                catalog.load(false, window, cx);
+                if page == Page::Blueprints {
+                    catalog.load_wiki_first_page(cx);
+                }
+            });
         }
         if let Some(data) = &self.corporation {
             let view = match page {

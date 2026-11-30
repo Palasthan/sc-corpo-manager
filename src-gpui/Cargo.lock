@@ -1246,6 +1246,7 @@ dependencies = [
  "image",
  "jiff",
  "lb-wry",
+ "rand 0.9.5",
  "reqwest",
  "rfd",
  "serde",

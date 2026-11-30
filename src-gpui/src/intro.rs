@@ -2,12 +2,14 @@ use std::{fs, io, time::Duration};
 
 use gpui_kit::*;
 use gpui_webview::WebView;
+use rand::seq::IndexedRandom;
 use reqwest::Url;
 use tempfile::TempDir;
 
 use crate::Shell;
 
-const VIDEO: &[u8] = include_bytes!("../assets/intro.mp4");
+include!(concat!(env!("OUT_DIR"), "/intro_videos.rs"));
+
 const PLAYBACK_DEADLINE: Duration = Duration::from_secs(20);
 const FINISHED_URL: &str = "https://corpo-intro.invalid/finished";
 
@@ -35,7 +37,8 @@ pub(crate) struct Intro {
 
 impl Intro {
     pub(crate) fn start(window: &mut Window, cx: &mut Context<Shell>) -> Option<Self> {
-        match Self::open(window, cx) {
+        let video = VIDEOS.choose(&mut rand::rng())?;
+        match Self::open(video, window, cx) {
             Ok(intro) => Some(intro),
             Err(error) => {
                 eprintln!("Impossible de lancer la vidéo d’introduction. {error}");
@@ -44,11 +47,11 @@ impl Intro {
         }
     }
 
-    fn open(window: &mut Window, cx: &mut Context<Shell>) -> Result<Self> {
+    fn open(video: &[u8], window: &mut Window, cx: &mut Context<Shell>) -> Result<Self> {
         let files = tempfile::Builder::new().prefix("corpo-intro-").tempdir()?;
         let page = files.path().join("index.html");
         fs::write(&page, PLAYER)?;
-        fs::write(files.path().join("intro.mp4"), VIDEO)?;
+        fs::write(files.path().join("intro.mp4"), video)?;
         let url = Url::from_file_path(page)
             .map_err(|_| io::Error::other("L’adresse du lecteur d’introduction est invalide."))?;
 

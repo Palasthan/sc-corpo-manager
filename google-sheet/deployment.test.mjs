@@ -8,17 +8,21 @@ const legacyToken = 'a'.repeat(32);
 const secondToken = 'b'.repeat(32);
 const rotatedToken = 'c'.repeat(32);
 
-function deployment() {
+function deployment(initialRows = []) {
   const headers = ['Catégorie', 'Recette', 'Nombre de détenteurs', 'Détenteurs'];
   const cells = [
     ['table', 'id', 'json'],
     ['users', 'u_aurore', JSON.stringify({ username: 'Aurore', passwordHash: 'unused', role: 'admin' })],
     ['ships', 'ship_aurora', JSON.stringify({ owner_id: 'u_aurore', model: 'Aurora' })],
+    ...initialRows,
   ];
   let catalogRows = [];
   let catalogWrites = 0;
   let locked = false;
   let corpoReads = 0;
+  let corpoWrites = 0;
+  const sheetReads = [];
+  const menu = [];
   const catalog = {
     getLastRow: () => 4 + catalogRows.length,
     getMaxRows: () => 20,
@@ -41,13 +45,15 @@ function deployment() {
   };
   const corpo = {
     getDataRange: () => ({ getValues: () => { corpoReads++; return cells; } }),
-    appendRow(row) { assert.equal(locked, true); cells.push(row); },
+    appendRow(row) { assert.equal(locked, true); cells.push(row); corpoWrites++; },
     deleteRow(row) { assert.equal(locked, true); cells.splice(row - 1, 1); },
     getRange(row, _column, count) {
       return {
+        getValues: () => cells.slice(row - 1, row - 1 + count).map((values) => values.slice()),
         setValues(values) {
           assert.equal(locked, true);
           cells.splice(row - 1, count, ...values);
+          corpoWrites++;
         },
         clearContent() { cells.splice(row - 1, count); },
       };
@@ -58,6 +64,7 @@ function deployment() {
     ['ORGABLUEPRINT_MEMBERS', JSON.stringify({ [legacyToken]: 'Aurore', [secondToken]: 'Boreal' })],
   ]);
   const context = createContext({
+    BigInt: undefined,
     ContentService: { createTextOutput: (text) => ({ setMimeType: () => JSON.parse(text) }), MimeType: { JSON: 'json' } },
     PropertiesService: { getScriptProperties: () => ({
       getProperty: (key) => settings.get(key),
@@ -65,9 +72,25 @@ function deployment() {
     }) },
     SpreadsheetApp: {
       WrapStrategy: { CLIP: 'clip' },
+      getUi: () => ({
+        createMenu(name) {
+          menu.push(name);
+          return {
+            addItem(_label, handler) { menu.push(handler); return this; },
+            addSeparator() { return this; },
+            addToUi() {},
+          };
+        },
+      }),
       openById(id) {
         assert.equal(id, 'test-sheet');
-        return { getSheetByName: (name) => ({ Blueprints: catalog, corpo })[name] };
+        return {
+          getSheetByName(name) {
+            sheetReads.push(name);
+            return { Blueprints: catalog, corpo }[name];
+          },
+          toast() {},
+        };
       },
       flush() { assert.equal(locked, true); },
     },
@@ -83,18 +106,29 @@ function deployment() {
       Charset: { UTF_8: 'utf8' },
       computeDigest: (algorithm, value) => [...createHash(algorithm).update(value).digest()],
       getUuid: randomUUID,
+      formatDate(date, timeZone, format) {
+        assert.equal(format, 'dd/MM/yyyy');
+        return new Intl.DateTimeFormat('en-GB', { timeZone, day: '2-digit', month: '2-digit', year: 'numeric' }).format(date);
+      },
     },
   });
-  for (const name of ['Code.gs', 'BlueprintCatalog.gs', 'ImportBlueprints.gs']) {
+  for (const name of ['Code.gs', 'BlueprintCatalog.gs', 'CorpoConfig.gs']) {
     runInContext(readFileSync(new URL(name, import.meta.url), 'utf8'), context, { filename: name });
   }
   return {
     post: (body) => context.doPost({ postData: { contents: JSON.stringify(body) } }),
     writes: () => catalogWrites,
     corpoReads: () => corpoReads,
+    corpoWrites: () => corpoWrites,
     setTokens: (tokens) => settings.set('ORGABLUEPRINT_MEMBERS', JSON.stringify(tokens)),
     storedTokens: () => JSON.parse(settings.get('ORGABLUEPRINT_MEMBERS')),
     migrateTokens: () => context.migrateMemberTokensToHashes(),
+    catalogAdministration() {
+      context.onOpen();
+      context.setupBlueprintCatalog();
+      context.verifyBlueprintImportSetup();
+      return { menu, sheetReads };
+    },
     normalizeRecipes: (rows, wikiBlueprints) => {
       context.UrlFetchApp = { fetch: () => ({
         getContentText: () => JSON.stringify({ data: wikiBlueprints, links: { next: null } }),
@@ -104,20 +138,35 @@ function deployment() {
   };
 }
 
-test('the common deployment imports once and lists the same possessions for a Corpo session', () => {
+test('Corpo Manager imports authenticated inventories once and shares the catalog across sessions', () => {
   const { post, writes } = deployment();
   const payload = { version: 2, blueprints: [{ name: 'Surveyor', category: 'Radar' }], player: 'Ignored' };
-  assert.equal(post({ ...payload, token: 'z'.repeat(32) }).code, 'invalid_token');
-  assert.deepEqual(post({ ...payload, token: legacyToken }), { ok: true, added: 1, existing: 0, player: 'Aurore' });
-  assert.equal(post({ ...payload, token: legacyToken }).added, 0);
+  const request = { action: 'blueprints_import', ...payload };
+  assert.equal(post({ ...payload, token: legacyToken }).error, 'Action inconnue');
+  assert.equal(post({ ...request, token: 'z'.repeat(32) }).code, 'invalid_token');
+  assert.equal(post({ ...request, token: legacyToken, version: 1 }).ok, false);
+  assert.equal(post({ ...request, token: legacyToken, blueprints: [] }).ok, false);
+  assert.equal(post({ ...request, token: legacyToken, blueprints: Array(3000).fill(payload.blueprints[0]) }).ok, false);
+  assert.equal(writes(), 0);
+  assert.deepEqual(post({ ...request, token: legacyToken }), { ok: true, added: 1, existing: 0, player: 'Aurore' });
+  assert.equal(post({ ...request, token: legacyToken }).added, 0);
   assert.equal(writes(), 1);
   assert.equal(post({ action: 'blueprints_list', token: legacyToken }).ok, true);
   assert.deepEqual(post({ action: 'blueprints_list', token: secondToken }).blueprints,
     [{ name: 'Surveyor', category: 'Radar', count: 1, holders: 'Aurore' }]);
-  assert.equal(post({ action: 'blueprints_import', ...payload, token: secondToken }).player, 'Boreal');
-  assert.equal(post({ action: 'blueprints_import', ...payload, token: secondToken }).added, 0);
+  assert.equal(post({ ...request, token: secondToken }).player, 'Boreal');
+  assert.equal(post({ ...request, token: secondToken }).added, 0);
   assert.equal(post({ action: 'blueprints_list', token: secondToken }).blueprints[0].count, 2);
   assert.equal(writes(), 2);
+});
+
+test('catalog administration only opens the sheet used by Corpo Manager', () => {
+  const { catalogAdministration } = deployment();
+  const result = catalogAdministration();
+  assert.deepEqual(result.menu, [
+    'Corpo Manager', 'repairCatalogHolders', 'normalizeCatalogRecipeNames', 'setupBlueprintCatalog',
+  ]);
+  assert.deepEqual(result.sheetReads, ['Blueprints', 'Blueprints']);
 });
 
 test('batched reads read the sheet once and retrying a fleet write keeps one row', () => {
@@ -163,6 +212,252 @@ test('retrying a creation in Tricount, Refinery or Salvage preserves the existin
   }
 });
 
+test('refinery status updates preserve deposit details and cannot recreate a deleted job', () => {
+  const { post } = deployment();
+  const token = legacyToken;
+  const id = 'ref_gold';
+  const data = { status: 'running', scu: 12.5, ore_name: 'Gold (Ore)', owner: 'Aurore' };
+  assert.equal(post({ action: 'upsert', token, table: 'refinery', id, data }).ok, true);
+  const change = { action: 'refinery_status', token, id };
+  assert.equal(post({ ...change, status: 'unknown' }).ok, false);
+  assert.deepEqual(post({ ...change, status: 'done' }).item, { ...data, status: 'done', id });
+  assert.deepEqual(post({ ...change, status: 'running' }).item, { ...data, id });
+  assert.equal(post({ action: 'del', token, table: 'refinery', id }).ok, true);
+  assert.equal(post({ ...change, status: 'done' }).item, null);
+  assert.deepEqual(post({ action: 'list', token, table: 'refinery' }).items, []);
+});
+
+test('salvage edits retain the creation date and cannot recreate deleted sessions', () => {
+  const { post } = deployment();
+  const token = legacyToken;
+  const id = 'sv_session';
+  const original = { created_at: '2026-11-01', rmc_scu: 12, status: 'En cours', crew: ['Aurore'] };
+  assert.equal(post({ action: 'upsert', table: 'salvage', token, id, data: original }).ok, true);
+  const update = { action: 'salvage_update', token, id };
+  assert.equal(post({ ...update, data: { status: 'unknown' } }).ok, false);
+  assert.equal(post({ ...update, data: { status: 'Clôturé' } }).ok, false);
+  const { revision, ...edited } = post({ ...update, data: { status: 'En cours de raffinage', created_at: 'forged' } }).item;
+  assert.match(revision, /^[0-9a-f]{64}$/);
+  assert.deepEqual(edited, { ...original, id, status: 'En cours de raffinage' });
+  assert.equal(post({ action: 'del', table: 'salvage', token, id }).ok, true);
+  assert.equal(post({ ...update, data: { status: 'En cours' } }).item, null);
+  assert.deepEqual(post({ action: 'list', table: 'salvage', token }).items, []);
+});
+
+test('salvage closure freezes one gain, including external crew, under the session revision', () => {
+  const { post, corpoWrites } = deployment([
+    ['salvage', 'sv_historical', JSON.stringify({ status: 'Clôturé', crew: ['Aurore'] })],
+  ]);
+  const token = legacyToken;
+  const id = 'sv_close';
+  const create = { action: 'upsert', table: 'salvage', token, id };
+  const update = { action: 'salvage_update', token, id };
+  const list = (table) => post({ action: 'list', token, table }).items;
+  const ledger = () => post({ action: 'list', token, table: 'expenses', expenseLedger: true }).items;
+  const sellerId = post({ action: 'me', token }).member.id;
+  const outsiderId = post({ action: 'me', token: secondToken }).member.id;
+  const initial = {
+    date: '2026-11-25', created_at: '2026-11-30T23:30:00Z', status: 'En cours',
+    rmc_scu: 12.5, cm_scu: 20.05, cm_type: 'Construction Pieces', price_rmc: 100, price_cm: 150, costs: 50,
+    crew: ['Aurore', 'Comet-X'], crew_ids: { 'Comet-X': 'guest:comet-x' },
+  };
+  assert.equal(post({ ...create, data: { ...initial, status: 'Clôturé' } }).ok, false);
+  assert.equal(post({ ...create, data: { ...initial, crew_ids: { 'Comet-X': outsiderId } } }).ok, false);
+  const started = post({ ...create, data: initial });
+  assert.equal(started.ok, true);
+  const close = { action: 'salvage_close', token, id, revision: started.item.revision, sellerId };
+  assert.equal(post({ ...close, token: secondToken }).ok, false);
+  assert.equal(post({ ...close, sellerId: outsiderId }).ok, false);
+  assert.equal(post({ ...close, sellerId: 'guest:comet-x' }).ok, false);
+  assert.equal(post({ ...update, token: secondToken, data: { status: 'Prêt pour vente' } }).ok, false);
+  assert.equal(post({ ...create, token: secondToken, data: { crew: ['Boreal'], status: 'Prêt pour vente' } }).ok, false);
+  assert.equal(post({ ...create, token: secondToken, data: { crew: ['Boreal'] } }).ok, false);
+  const loss = post({ ...update, data: { costs: 2000 } }).item;
+  assert.equal(post({ ...close, revision: loss.revision }).ok, false);
+  const huge = post({ ...update, data: { costs: 0, price_rmc: Number.MAX_SAFE_INTEGER } }).item;
+  assert.equal(post({ ...close, revision: huge.revision }).ok, false);
+  const current = post({ ...update, data: { costs: 50, price_rmc: 100, status: 'Vente incomplète' } }).item;
+  assert.equal(post(close).ok, false);
+  assert.deepEqual(list('expenses'), []);
+  const writesBeforeClose = corpoWrites();
+  const completed = post({ ...close, revision: current.revision });
+  assert.equal(completed.ok, true);
+  assert.equal(completed.item.status, 'Clôturé');
+  assert.equal(completed.item.seller, 'Aurore');
+  assert.deepEqual(post(close), completed);
+  assert.equal(corpoWrites(), writesBeforeClose + 1);
+  assert.deepEqual(post({ ...create, createOnly: true, data: initial }).item, completed.item);
+  assert.equal(post({ ...update, data: { status: 'En vol' } }).ok, false);
+  assert.equal(post({ ...create, data: { costs: 0 } }).ok, false);
+  assert.equal(post({ action: 'del', token, table: 'salvage', id }).ok, false);
+  assert.equal(post({ action: 'del', token, table: 'salvage', id: 'sv_historical' }).ok, false);
+
+  const [gain] = list('expenses');
+  assert.match(gain.id, /^salvage_gain_[0-9a-f]{64}$/);
+  assert.deepEqual(gain, {
+    id: gain.id, label: 'Session salvage du 01/12/2026', type: 'gain', amount: 1802,
+    payer_id: sellerId, participant_ids: [sellerId, 'guest:comet-x'],
+    guest_names: { 'guest:comet-x': 'Comet-X' }, created_at: completed.item.closed_at,
+  });
+  assert.deepEqual(ledger().entries, [gain]);
+  assert.equal(post({ action: 'del', token, table: 'expenses', id: gain.id }).ok, false);
+  assert.equal(post({ action: 'upsert', token, table: 'expenses', id: gain.id, data: { amount: 10 } }).ok, false);
+  const receipt = post({
+    action: 'expense_receive', token, from_id: sellerId, to_id: 'guest:comet-x',
+    amount: 901, revision: ledger().revision,
+  });
+  assert.equal(receipt.ok, true);
+  assert.equal(ledger().receipts.length, 1);
+  assert.deepEqual(list('expenses'), [gain]);
+
+  const invalidDate = post({ ...create, id: 'sv_invalid_date', data: { ...initial, created_at: '2026-02-31' } }).item;
+  const rejected = post({ ...close, id: invalidDate.id, revision: invalidDate.revision });
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.error, /date d’enregistrement/);
+  assert.deepEqual(list('expenses'), [gain]);
+});
+
+test('only the authenticated declarant can delete or change a shared expense or gain', () => {
+  const { post } = deployment();
+  const creatorId = post({ action: 'me', token: legacyToken }).member.id;
+  const payerId = post({ action: 'me', token: secondToken }).member.id;
+  for (const type of ['depense', 'gain']) {
+    const id = 'exp_' + type;
+    const request = {
+      action: 'upsert', table: 'expenses', token: legacyToken, id, createOnly: true,
+      data: { type, label: 'Carburant', amount: 20, payer_id: payerId, participant_ids: [payerId],
+        created_by: payerId },
+    };
+    const saved = post(request).item;
+    assert.equal(saved.created_by, creatorId);
+    assert.equal(saved.payer_id, payerId);
+    assert.deepEqual(post({ ...request, data: { ...request.data, amount: 999 } }).item, saved);
+
+    assert.equal(post({ ...request, token: secondToken }).error, 'Accès refusé');
+    assert.equal(post({ ...request, token: secondToken, createOnly: false }).error, 'Accès refusé');
+    const remove = { action: 'del', table: 'expenses', id };
+    assert.equal(post({ ...remove, token: secondToken }).error, 'Accès refusé');
+
+    const updated = post({ ...request, createOnly: false, data: { amount: 25, created_by: payerId } }).item;
+    assert.equal(updated.created_by, creatorId);
+    assert.equal(updated.amount, 25);
+    const ledger = post({ action: 'list', table: 'expenses', token: secondToken, expenseLedger: true }).items;
+    assert.deepEqual(ledger.entries.find((entry) => entry.id === id), updated);
+    assert.equal(post({ ...remove, token: secondToken }).error, 'Accès refusé');
+    assert.equal(post({ ...remove, token: legacyToken }).ok, true);
+    assert.equal(post({ ...remove, token: legacyToken }).ok, true);
+  }
+  assert.deepEqual(post({ action: 'list', table: 'expenses', token: legacyToken }).items, []);
+});
+
+test('legacy expenses without a declarant stay readable and cannot be claimed or deleted', () => {
+  const previous = { label: 'Ancien contrat', amount: 40, payer_id: 'u_aurore', participant_ids: ['guest:orbit'] };
+  const id = 'exp_legacy';
+  const { post } = deployment([['expenses', id, JSON.stringify(previous)]]);
+  const token = legacyToken;
+  const request = {
+    action: 'upsert', table: 'expenses', token, id,
+    data: { created_by: 'u_aurore', type: 'gain', amount: 1 },
+  };
+  assert.equal(post(request).error, 'Accès refusé');
+  assert.deepEqual(post({ ...request, createOnly: true }).item, { ...previous, id });
+  assert.equal(post({ action: 'del', table: 'expenses', token, id }).error, 'Accès refusé');
+  assert.deepEqual(post({ action: 'list', table: 'expenses', token }).items, [{ ...previous, id }]);
+});
+
+test('Tricount receipts are shared, require the current beneficiary, and are safe to retry', () => {
+  const { post } = deployment();
+  const ledger = (token) => post({ action: 'list_many', token, tables: ['members', 'expenses'], expenseLedger: true }).tables.expenses;
+  const boreal = post({ action: 'me', token: secondToken }).member.id;
+  const entry = {
+    label: 'Carburant', amount: 10.5, payer_id: 'u_aurore',
+    participant_ids: ['u_aurore', boreal, 'guest:comet'], guest_names: { 'guest:comet': 'Comet' },
+  };
+  const save = (id, data) => post({ action: 'upsert', token: legacyToken, table: 'expenses', id, data });
+  assert.equal(save('exp_fuel', entry).ok, true);
+  const initial = ledger(legacyToken);
+  assert.deepEqual(initial.entries, [{ ...entry, id: 'exp_fuel', created_by: 'u_aurore' }]);
+  assert.deepEqual(initial.receipts, []);
+  const receive = (token, body) => post({ action: 'expense_receive', token, ...body });
+  const request = { revision: initial.revision, from_id: boreal, to_id: 'u_aurore', amount: 4 };
+  assert.equal(receive(secondToken, request).code, 'expense_recipient');
+  assert.equal(receive(legacyToken, { ...request, amount: 3 }).code, 'expense_changed');
+  assert.equal(receive(legacyToken, { ...request, amount: 4.5 }).ok, false);
+  assert.equal(receive(legacyToken, { ...request, from_id: 'guest:comet' }).code, 'expense_changed');
+  const saved = receive(legacyToken, request);
+  assert.equal(saved.ok, true);
+  assert.equal(saved.item.to_id, 'u_aurore');
+  assert.equal(saved.item.from_id, boreal);
+  assert.equal(saved.item.amount, 4);
+  assert.equal(receive(legacyToken, request).item.id, saved.item.id);
+  const after = ledger(secondToken);
+  assert.deepEqual(after.receipts, [saved.item]);
+  assert.notEqual(after.revision, initial.revision);
+  assert.equal(receive(secondToken, { ...request, from_id: 'guest:comet', amount: 3, revision: after.revision }).code, 'expense_recipient');
+  assert.equal(receive(legacyToken, { ...request, from_id: 'guest:comet', amount: 3 }).code, 'expense_changed');
+  assert.equal(receive(legacyToken, { ...request, from_id: 'guest:comet', amount: 3, revision: after.revision }).ok, true);
+  assert.equal(ledger(legacyToken).receipts.length, 2);
+  assert.equal(receive(legacyToken, { ...request, revision: ledger(legacyToken).revision }).code, 'expense_changed');
+  assert.deepEqual(post({ action: 'list', token: secondToken, table: 'expenses' }).items, initial.entries);
+  assert.equal(post({ action: 'del', token: legacyToken, table: 'expense_receipts', id: saved.item.id }).ok, false);
+  assert.equal(post({ action: 'upsert', token: secondToken, table: 'expense_receipts', id: 'spoof', data: saved.item }).ok, false);
+});
+
+test('Tricount lets the member who paid confirm a transfer to a guest', () => {
+  const { post } = deployment();
+  const ledger = () => post({ action: 'list', token: legacyToken, table: 'expenses', expenseLedger: true }).items;
+  const data = { label: 'Contrat', type: 'gain', amount: 120, payer_id: 'u_aurore', participant_ids: ['guest:orbit'] };
+  assert.equal(post({ action: 'upsert', token: legacyToken, table: 'expenses', id: 'exp_contract', data }).ok, true);
+  const request = {
+    action: 'expense_receive', revision: ledger().revision,
+    from_id: 'u_aurore', to_id: 'guest:orbit', amount: 120,
+  };
+  assert.equal(post({ ...request, token: secondToken }).code, 'expense_recipient');
+  const saved = post({ ...request, token: legacyToken });
+  assert.equal(saved.ok, true);
+  assert.equal(post({ ...request, token: legacyToken }).item.id, saved.item.id);
+  assert.equal(post({ ...request, token: secondToken }).code, 'expense_recipient');
+  assert.deepEqual(ledger().receipts, [saved.item]);
+});
+
+test('Tricount lets any connected member confirm a transfer between two guests once', () => {
+  const { post } = deployment();
+  const ledger = (token) => post({ action: 'list', token, table: 'expenses', expenseLedger: true }).items;
+  for (const [type, guest] of [['depense', 'guest:comet'], ['gain', 'guest:orbit']]) {
+    const data = { label: type, type, amount: 40, payer_id: 'u_aurore', participant_ids: [guest] };
+    assert.equal(post({ action: 'upsert', token: legacyToken, table: 'expenses', id: 'exp_' + type, data }).ok, true);
+  }
+  const request = {
+    action: 'expense_receive', revision: ledger(legacyToken).revision,
+    from_id: 'guest:comet', to_id: 'guest:orbit', amount: 40,
+  };
+  assert.equal(post(request).code, 'invalid_token');
+  assert.equal(post({ ...request, token: secondToken, amount: 39 }).code, 'expense_changed');
+  const saved = post({ ...request, token: secondToken });
+  assert.equal(saved.ok, true);
+  assert.equal(post({ ...request, token: legacyToken }).item.id, saved.item.id);
+  assert.deepEqual(ledger(legacyToken).receipts, [saved.item]);
+  assert.equal(post({ ...request, revision: ledger(legacyToken).revision, token: legacyToken }).code, 'expense_changed');
+});
+
+test('Tricount preserves the last aUEC across settlements above the safe integer limit', () => {
+  const { post } = deployment();
+  const token = legacyToken;
+  const max = Number.MAX_SAFE_INTEGER;
+  const ledger = () => post({ action: 'list', token, table: 'expenses', expenseLedger: true }).items;
+  for (const [id, amount] of [['exp_big', max], ['exp_small', 2]]) {
+    const data = { label: 'Carburant', amount, payer_id: 'u_aurore', participant_ids: ['guest:comet'] };
+    assert.equal(post({ action: 'upsert', token, table: 'expenses', id, data }).ok, true);
+  }
+  const receive = (amount) => post({
+    action: 'expense_receive', token, revision: ledger().revision, from_id: 'guest:comet', to_id: 'u_aurore', amount,
+  });
+  assert.equal(receive(max).ok, true);
+  assert.equal(receive(1).code, 'expense_changed');
+  assert.equal(receive(2).ok, true);
+  assert.deepEqual(ledger().receipts.map((receipt) => receipt.amount), [max, 2]);
+});
+
 test('stock deposits merge per authenticated owner, retain thousandths, and survive retries', () => {
   const { post, corpoReads } = deployment();
   const deposit = (token, requestId, extra = {}) => post({
@@ -188,20 +483,56 @@ test('stock deposits merge per authenticated owner, retain thousandths, and surv
   assert.equal(deposit(legacyToken, third, { quality: 246 }).item.scu, 0.123);
   assert.equal(deposit(legacyToken, fourth, { scu: 0.0001 }).ok, false);
   assert.equal(post({ action: 'list', token: legacyToken, table: 'stock' }).items.length, 3);
+  assert.equal(post({ action: 'upsert', token: legacyToken, table: 'stock', id: merged.item.id,
+    data: { scu: 0 } }).error, 'Action inconnue');
   assert.equal(post({ action: 'del', token: secondToken, table: 'stock', id: merged.item.id }).ok, false);
   assert.equal(post({ action: 'del', token: legacyToken, table: 'stock', id: merged.item.id }).ok, true);
   assert.equal(deposit(legacyToken, first).item, null);
   assert.equal(post({ action: 'list', token: legacyToken, table: 'stock' }).items.length, 2);
 });
 
-test('migration replaces plaintext tokens and both clients authenticate against SHA-256', () => {
+test('stock edits and moves merge quantities and preserve the replay receipts of both lots', () => {
+  const { post } = deployment();
+  const deposits = ['018ee8fa-12f1-4317-a711-4a6cfa213001', '018ee8fa-12f1-4317-a711-4a6cfa213002'];
+  const deposit = (index, location) => post({
+    action: 'stock_deposit', token: legacyToken, requestId: 'st_' + deposits[index],
+    data: { commodity_uuid: 'gold', name: 'Gold', location, quality: 245, scu: 1.125 },
+  }).item;
+  const source = deposit(0, 'Orison');
+  const target = deposit(1, 'Area18');
+  const move = { action: 'stock_move', ids: [source.id], location: ' AREA18 ' };
+  assert.equal(post({ ...move, token: secondToken }).ok, false);
+  const moved = post({ ...move, token: legacyToken });
+  assert.equal(moved.ok, true);
+  assert.equal(moved.item.rows[0].id, target.id);
+  assert.equal(moved.item.rows[0].scu, 2.25);
+  assert.deepEqual(moved.item.removed, [source.id]);
+  assert.deepEqual(post({ ...move, token: legacyToken }).item, { rows: [], removed: [source.id] });
+  assert.equal(deposit(0, 'Orison').id, target.id);
+  assert.equal(deposit(1, 'Area18').scu, 2.25);
+
+  const entry = moved.item.rows[0];
+  const edit = {
+    action: 'stock_edit', token: legacyToken, id: entry.id, expectedDeposit: entry.deposited_at,
+    data: { ...entry, note: 'Transféré', scu: 2.35 },
+  };
+  const edited = post(edit);
+  assert.equal(edited.ok, true);
+  assert.equal(edited.item.rows[0].scu, 2.35);
+  assert.equal(post(edit).item.rows[0].scu, 2.35);
+  assert.equal(post({ ...edit, expectedDeposit: 'ancien', data: { ...edit.data, scu: 1 } }).code, 'stock_changed');
+  assert.equal(deposit(0, 'Orison').scu, 2.35);
+  assert.equal(post({ action: 'list', table: 'stock', token: legacyToken }).items.length, 1);
+});
+
+test('migration replaces plaintext tokens and both members authenticate against SHA-256', () => {
   const { post, migrateTokens, storedTokens, setTokens } = deployment();
   const digest = (token) => 'sha256:' + createHash('sha256').update(token).digest('hex');
   assert.equal(migrateTokens(), 2);
   assert.deepEqual(storedTokens(), { version: 1, hashes: { [digest(legacyToken)]: 'Aurore', [digest(secondToken)]: 'Boreal' } });
   assert.equal(migrateTokens(), 0);
   assert.equal(post({ action: 'me', token: legacyToken }).member.handle, 'Aurore');
-  assert.equal(post({ token: secondToken, version: 2, blueprints: [{ name: 'Surveyor', category: 'Radar' }] }).player, 'Boreal');
+  assert.equal(post({ action: 'blueprints_import', token: secondToken, version: 2, blueprints: [{ name: 'Surveyor', category: 'Radar' }] }).player, 'Boreal');
   assert.equal(post({ action: 'me', token: digest(legacyToken) }).code, 'invalid_token');
   setTokens({ version: 1, hashes: { [digest(rotatedToken)]: 'Aurore' } });
   assert.equal(post({ action: 'me', token: legacyToken }).code, 'invalid_token');

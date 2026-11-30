@@ -154,7 +154,7 @@ impl Connection {
         cx.notify();
     }
 
-    fn focus_token(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_token(&self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.preferences.endpoint.is_empty() {
             self.token_input.read(cx).focus_handle(cx).focus(window, cx);
         }

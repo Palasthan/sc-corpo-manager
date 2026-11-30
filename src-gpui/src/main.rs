@@ -14,6 +14,8 @@ mod expense_queue;
 mod expenses;
 mod fleet;
 mod hangar;
+#[cfg(windows)]
+mod intro;
 mod market;
 mod members;
 #[cfg(all(test, windows))]
@@ -117,6 +119,8 @@ impl Page {
 }
 
 struct Shell {
+    #[cfg(windows)]
+    intro: Option<intro::Intro>,
     page: Page,
     focused: FocusHandle,
     hovered: Option<usize>,
@@ -155,6 +159,8 @@ impl Shell {
         })
         .detach();
         Self {
+            #[cfg(windows)]
+            intro: None,
             page: Page::Dashboard,
             focused,
             hovered: None,
@@ -417,6 +423,14 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(windows)]
+        if let Some(intro) = &self.intro {
+            return div()
+                .size_full()
+                .bg(rgb(0x000000))
+                .child(intro.view.clone())
+                .into_any_element();
+        }
         let member = self.account.read(cx).member();
         div()
             .track_focus(&self.focused)
@@ -447,6 +461,7 @@ impl Render for Shell {
                         .child(self.dock(cx)),
                 )
             })
+            .into_any_element()
     }
 }
 
@@ -565,6 +580,9 @@ fn main() {
             }
             return;
         }
+        // The native WebView2 child needs GPUI's non-composited Windows renderer.
+        // SAFETY: main has not started GPUI or spawned any threads.
+        unsafe { std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "true") };
     }
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -588,7 +606,15 @@ fn main() {
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| Shell::new(window, cx))
+                cx.new(|cx| {
+                    #[allow(unused_mut)]
+                    let mut shell = Shell::new(window, cx);
+                    #[cfg(windows)]
+                    {
+                        shell.intro = intro::Intro::start(window, cx);
+                    }
+                    shell
+                })
             })
             .expect("Impossible d’ouvrir la fenêtre de Corpo Manager");
             cx.on_window_closed(|cx, _| {

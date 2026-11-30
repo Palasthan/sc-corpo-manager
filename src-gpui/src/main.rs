@@ -33,6 +33,8 @@ mod stock;
 mod stock_data;
 mod theme;
 mod tricount;
+#[cfg(windows)]
+mod updates;
 mod vehicles;
 mod wiki;
 
@@ -121,6 +123,8 @@ impl Page {
 struct Shell {
     #[cfg(windows)]
     intro: Option<intro::Intro>,
+    #[cfg(windows)]
+    update: updates::State,
     page: Page,
     focused: FocusHandle,
     hovered: Option<usize>,
@@ -161,6 +165,8 @@ impl Shell {
         Self {
             #[cfg(windows)]
             intro: None,
+            #[cfg(windows)]
+            update: updates::State::Idle,
             page: Page::Dashboard,
             focused,
             hovered: None,
@@ -431,8 +437,22 @@ impl Render for Shell {
                 .child(intro.view.clone())
                 .into_any_element();
         }
-        let member = self.account.read(cx).member();
-        div()
+        let member = self.account.read(cx).member().cloned();
+        #[cfg(windows)]
+        if matches!(self.update, updates::State::Installing) {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(BACKGROUND))
+                .text_color(rgb(TEXT))
+                .child("Mise à jour prête. Fin des opérations en cours…")
+                .into_any_element();
+        }
+        #[cfg(windows)]
+        let update_panel = self.update_panel(member.is_none() || self.page == Page::Settings, cx);
+        let root = div()
             .track_focus(&self.focused)
             .on_key_down(|event, window, cx| {
                 if event.keystroke.key.eq_ignore_ascii_case("f11") {
@@ -450,7 +470,7 @@ impl Render for Shell {
             .when(member.is_none(), |root| {
                 root.child(div().relative().size_full().child(self.account.clone()))
             })
-            .when_some(member.cloned(), |root, member| {
+            .when_some(member, |root, member| {
                 root.child(self.workspace(member, cx)).child(
                     div()
                         .absolute()
@@ -460,8 +480,10 @@ impl Render for Shell {
                         .justify_center()
                         .child(self.dock(cx)),
                 )
-            })
-            .into_any_element()
+            });
+        #[cfg(windows)]
+        let root = root.children(update_panel);
+        root.into_any_element()
     }
 }
 
@@ -612,6 +634,11 @@ fn main() {
                     #[cfg(windows)]
                     {
                         shell.intro = intro::Intro::start(window, cx);
+                        if updates::enabled() {
+                            cx.background_spawn(async { updates::clean_downloads() })
+                                .detach();
+                            shell.check_for_update(false, cx);
+                        }
                     }
                     shell
                 })

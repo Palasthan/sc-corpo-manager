@@ -237,8 +237,12 @@ impl BlueprintImport {
         self.error = None;
         self.progress = Some("Envoi de la sélection au classeur…".into());
         let api = self.api.clone();
+        #[cfg(windows)]
+        let pending_write = crate::updates::PendingWrite::new();
         let task = cx.background_spawn(async move { api.import_blueprints(payload) });
         cx.spawn(async move |view, cx| {
+            #[cfg(windows)]
+            let _pending_write = pending_write;
             let result = task.await;
             let _ = view.update(cx, |this, cx| {
                 this.busy = false;

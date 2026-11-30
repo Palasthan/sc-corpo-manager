@@ -1,0 +1,76 @@
+name: Windows release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    env:
+      CORPO_UPDATE_PUBLIC_KEY: ${{ vars.CORPO_UPDATE_PUBLIC_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure MSVC x64
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'Visual Studio with MSVC not found.' }
+          Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          foreach ($name in @('INCLUDE', 'LIB', 'LIBPATH')) {
+            "$name=$([Environment]::GetEnvironmentVariable($name))" >> $env:GITHUB_ENV
+          }
+          $env:PATH -split ';' | Where-Object { $_ } | Select-Object -Unique | ForEach-Object { $_ >> $env:GITHUB_PATH }
+          "GPUI_FXC_PATH=$((Get-Command fxc.exe -ErrorAction Stop).Source)" >> $env:GITHUB_ENV
+          rustup default stable-x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Test
+        shell: pwsh
+        run: |
+          cargo test --locked --manifest-path src-gpui/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --manifest-path src-core/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node --test google-sheet/deployment.test.mjs
+          exit $LASTEXITCODE
+      - name: Build installer
+        shell: pwsh
+        run: ./packaging/build-installer.ps1
+      - name: Upload installer for signing
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: src-gpui/target/distribution/CorpoManager-*-windows-x64-setup.exe
+          if-no-files-found: error
+
+  draft:
+    runs-on: windows-2025
+    needs: build
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-installer
+          path: dist
+      - name: Sign update metadata
+        shell: pwsh
+        env:
+          CORPO_UPDATE_PUBLIC_KEY: ${{ vars.CORPO_UPDATE_PUBLIC_KEY }}
+          CORPO_UPDATE_PRIVATE_KEY: ${{ secrets.CORPO_UPDATE_PRIVATE_KEY }}
+        run: node packaging/sign-update.mjs $env:GITHUB_REF_NAME.Substring(1) dist
+      - name: Create draft release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = $env:GITHUB_REF_NAME.Substring(1)
+          gh release create $env:GITHUB_REF_NAME --draft --verify-tag --generate-notes --title "Corpo Manager $version" `
+            "dist/CorpoManager-$version-windows-x64-setup.exe" dist/corpo-manager-update.json dist/corpo-manager-update.sig dist/SHA256SUMS.txt

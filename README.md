@@ -91,6 +91,19 @@ Connecte-toi avec ton jeton membre. Les réglages de connexion et la couleur d�
 mémorisés dans `%LOCALAPPDATA%\CorpoManagerGPUI\preferences.json`. Un jeton déjà mémorisé
 pour la même URL peut être restauré.
 
+## Installer et mettre à jour Corpo Manager
+
+Sur Windows x64, télécharge et lance le fichier `CorpoManager-…-windows-x64-setup.exe`
+depuis [GitHub Releases](https://github.com/Palasthan/sc-corpo-manager/releases/latest).
+L’application s’installe pour ton compte Windows et apparaît dans le menu Démarrer.
+Au premier lancement, configure l’URL Apps Script communiquée au groupe et saisis ton jeton membre.
+
+Quand **Mettre à jour** apparaît, clique dessus. Corpo Manager télécharge et vérifie
+l’installateur, termine les écritures en cours, puis se ferme pour appliquer la mise à jour.
+Il redémarre avec tes réglages et ton jeton. Pour relancer une vérification, ouvre **Paramètres**.
+Si l’installation échoue, ferme les autres instances de Corpo Manager, y compris les
+fenêtres 3D RSI, et relance l’installateur de la dernière release.
+
 ## Utilisation
 
 Le dock donne accès aux treize onglets. **F11** bascule le plein écran.

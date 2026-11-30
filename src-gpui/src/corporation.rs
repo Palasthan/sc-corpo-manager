@@ -153,8 +153,12 @@ impl Corporation {
         self.error = None;
         let api = self.api.clone();
         let id = member.id.clone();
+        #[cfg(windows)]
+        let pending_write = crate::updates::PendingWrite::new();
         let request = cx.background_spawn(async move { api.update_member_status(&id, status) });
         cx.spawn(async move |data, cx| {
+            #[cfg(windows)]
+            let _pending_write = pending_write;
             let result = request.await;
             let _ = data.update(cx, |this, cx| {
                 this.saving = false;
@@ -237,8 +241,12 @@ impl Corporation {
         };
         self.saving = true;
         self.error = None;
+        #[cfg(windows)]
+        let pending_write = crate::updates::PendingWrite::new();
         let request = cx.background_spawn(async move { change.send(&api, &member_id) });
         cx.spawn(async move |data, cx| {
+            #[cfg(windows)]
+            let _pending_write = pending_write;
             let result = request.await;
             let _ = data.update(cx, |this, cx| {
                 this.saving = false;
@@ -325,8 +333,12 @@ impl Corporation {
         let api = self.api.clone();
         self.saving = true;
         self.error = None;
+        #[cfg(windows)]
+        let pending_write = crate::updates::PendingWrite::new();
         let request = cx.background_spawn(async move { change.send(&api, previous) });
         cx.spawn(async move |data, cx| {
+            #[cfg(windows)]
+            let _pending_write = pending_write;
             let result = request.await;
             let _ = data.update(cx, |this, cx| {
                 this.saving = false;
@@ -389,8 +401,12 @@ impl Corporation {
         let api = self.api.clone();
         self.saving = true;
         self.error = None;
+        #[cfg(windows)]
+        let pending_write = crate::updates::PendingWrite::new();
         let request = cx.background_spawn(async move { change.send(&api) });
         cx.spawn(async move |data, cx| {
+            #[cfg(windows)]
+            let _pending_write = pending_write;
             let result = request.await;
             let _ = data.update(cx, |this, cx| {
                 this.saving = false;
@@ -547,8 +563,12 @@ impl Corporation {
         let api = self.api.clone();
         self.saving = true;
         self.error = None;
+        #[cfg(windows)]
+        let pending_write = crate::updates::PendingWrite::new();
         let request = cx.background_spawn(async move { send(&api) });
         cx.spawn(async move |data, cx| {
+            #[cfg(windows)]
+            let _pending_write = pending_write;
             let result = request.await;
             let _ = data.update(cx, |this, cx| {
                 this.saving = false;

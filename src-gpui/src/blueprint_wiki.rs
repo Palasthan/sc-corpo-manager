@@ -97,23 +97,21 @@ pub(super) fn page(number: usize) -> Result<Page, String> {
 
 pub(super) fn recipe(name: &str, recipe_id: Option<Uuid>) -> Result<Option<Recipe>, String> {
     let client = wiki_client()?;
-    let recipe_id = match recipe_id {
-        Some(id) => id,
-        None => match find_recipe(&client, name)? {
-            Some(id) => id,
+    let url = match recipe_id {
+        Some(id) => api_url(&format!("/api/blueprints/{id}")),
+        None => match find_recipe(name, |url| get(&client, url))? {
+            Some(url) => url,
             None => return Ok(None),
         },
     };
-    let url = api_url(&format!("/api/blueprints/{recipe_id}"));
     let mut with_missions = url.clone();
     with_missions
         .query_pairs_mut()
         .append_pair("include", "unlocking_missions");
     let response: Value = get(&client, with_missions).or_else(|_| get(&client, url))?;
     let data = &response["data"];
-    let Some(output_name) = string(&data["output_name"]) else {
-        return Ok(None);
-    };
+    let output_name = string(&data["output_name"])
+        .ok_or("Le Wiki Star Citizen a renvoyé une fiche de fabrication incomplète.")?;
     let (image, ingredients) = thread::scope(|scope| {
         let image_task = scope.spawn(|| {
             id(&data["output_item_uuid"])
@@ -153,14 +151,17 @@ pub(super) fn recipe(name: &str, recipe_id: Option<Uuid>) -> Result<Option<Recip
     }))
 }
 
-fn find_recipe(client: &Client, name: &str) -> Result<Option<Uuid>, String> {
+fn find_recipe(
+    name: &str,
+    mut request: impl FnMut(Url) -> Result<Value, String>,
+) -> Result<Option<Url>, String> {
+    let name = name.trim();
     let mut url = api_url("/api/blueprints");
     url.query_pairs_mut()
         .append_pair("filter[output_name]", name)
         .append_pair("page[size]", "10");
     let target = normalized(name);
-    let direct = get::<Value>(client, url);
-    if let Ok(response) = &direct
+    if let Ok(response) = request(url)
         && let Some(id) = rows(&response["data"]).iter().find_map(|row| {
             let result = row["output_name"].as_str()?;
             (normalized(result) == target)
@@ -168,29 +169,44 @@ fn find_recipe(client: &Client, name: &str) -> Result<Option<Uuid>, String> {
                 .flatten()
         })
     {
-        return Ok(Some(id));
+        return Ok(Some(api_url(&format!("/api/blueprints/{id}"))));
     }
-    let response = match search(client, name) {
-        Ok(response) => response,
-        Err(_) if direct.is_ok() => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    Ok(rows(&response["data"])
+    let response = request(search_url(name))?;
+    let groups = response["data"]
+        .as_array()
+        .ok_or("Le Wiki Star Citizen a renvoyé une réponse de recherche illisible.")?;
+    Ok(groups
         .iter()
         .filter(|group| group["type"] == "blueprints")
         .flat_map(|group| rows(&group["results"]))
         .find_map(|row| {
             let result = row["name"].as_str()?;
             (normalized(result) == target)
-                .then(|| linked_id(&row["api_url"], "/api/blueprints/"))
+                .then(|| recipe_url(&row["api_url"]))
                 .flatten()
         }))
 }
 
 fn search(client: &Client, name: &str) -> Result<Value, String> {
+    get(client, search_url(name))
+}
+
+fn search_url(name: &str) -> Url {
     let mut url = api_url("/api/search");
     url.query_pairs_mut().append_pair("filter[query]", name);
-    get(client, url)
+    url
+}
+
+fn recipe_url(value: &Value) -> Option<Url> {
+    let url = wiki_link(value.as_str()?)?;
+    let identifier = url.path().strip_prefix("/api/blueprints/")?;
+    let detail = api_url(url.path());
+    (url.origin() == detail.origin()
+        && !identifier.is_empty()
+        && identifier
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')))
+    .then_some(detail)
 }
 
 fn ingredient(client: &Client, row: &Value) -> Ingredient {
@@ -304,4 +320,49 @@ pub(super) fn normalized(name: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn resolves_the_exact_blueprint_search_result_with_a_slug() {
+        let mut paths = Vec::new();
+        let url = find_recipe(" Surveyor ", |url| {
+            paths.push(url.path().to_owned());
+            match url.path() {
+                "/api/blueprints" => Ok(json!({"data": [{"output_name": "Omnisky III Cannon"}]})),
+                "/api/search" => Ok(json!({"data": [
+                    {"type": "items", "results": [{"name": "Surveyor", "api_url": "https://api.star-citizen.wiki/api/items/surveyor"}]},
+                    {"type": "blueprints", "results": [
+                        {"name": "Surveyor-Lite", "api_url": "https://api.star-citizen.wiki/api/blueprints/surveyor-lite"},
+                        {"name": "Surveyor", "api_url": "https://api.star-citizen.wiki/api/blueprints/surveyor"}
+                    ]}
+                ]})),
+                path => panic!("Requête inattendue vers {path}"),
+            }
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(paths, ["/api/blueprints", "/api/search"]);
+        assert_eq!(url, api_url("/api/blueprints/surveyor"));
+        assert!(recipe_url(&json!("https://starcitizen.tools/api/blueprints/surveyor")).is_none());
+    }
+
+    #[test]
+    fn reports_a_search_failure_separately_from_an_empty_result() {
+        assert_eq!(
+            find_recipe("Surveyor", |url| match url.path() {
+                "/api/blueprints" => Ok(json!({"data": []})),
+                _ => Err("HTTP 503".into()),
+            }),
+            Err("HTTP 503".into())
+        );
+        assert_eq!(
+            find_recipe("Surveyor", |_| Ok(json!({"data": []}))),
+            Ok(None)
+        );
+    }
 }

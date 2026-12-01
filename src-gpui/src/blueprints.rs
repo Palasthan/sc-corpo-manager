@@ -10,6 +10,7 @@ use crate::{
     blueprint_detail,
     blueprint_import::{BlueprintImport, Imported},
     blueprint_wiki,
+    blueprint_wishlist::Wishlist,
     connection::Connection,
     dashboard::{data_error, muted},
     theme::{BORDER, HEADING, MUTED, TEXT, card, heading},
@@ -40,6 +41,7 @@ struct Recipe {
 enum Tab {
     Corporation,
     Wiki,
+    Wishlist,
     Import,
 }
 
@@ -51,8 +53,81 @@ struct WikiCatalog {
     error: Option<String>,
     only_owned: bool,
     filtered: Rc<[usize]>,
-    query: Entity<InputState>,
     scroll: UniformListScrollHandle,
+}
+
+impl WikiCatalog {
+    fn new() -> Self {
+        Self {
+            rows: Vec::new(),
+            total: None,
+            next_page: Some(1),
+            loading: false,
+            error: None,
+            only_owned: false,
+            filtered: Rc::from([]),
+            scroll: UniformListScrollHandle::new(),
+        }
+    }
+
+    fn begin_page(&mut self) -> Option<usize> {
+        let page = self.next_page.filter(|_| !self.loading)?;
+        self.loading = true;
+        self.error = None;
+        Some(page)
+    }
+
+    fn finish_page(&mut self, page: usize, result: Result<blueprint_wiki::Page, String>) {
+        self.loading = false;
+        match result {
+            Ok(result) => {
+                self.rows.extend(result.rows);
+                self.total = result.total.or(self.total);
+                self.next_page = result.has_next.then(|| page + 1);
+            }
+            Err(error) => self.error = Some(error),
+        }
+    }
+
+    fn should_search_more(&self, searching: bool) -> bool {
+        searching && self.next_page.is_some() && self.error.is_none() && !self.loading
+    }
+
+    fn empty_status(&self, searching: bool) -> &'static str {
+        if searching && self.error.is_some() {
+            "Recherche interrompue."
+        } else if searching && self.next_page.is_some() {
+            "Recherche dans le catalogue Wiki…"
+        } else if self.loading {
+            "Chargement du catalogue Wiki…"
+        } else if self.error.is_some() {
+            "Catalogue Wiki indisponible."
+        } else if self.next_page.is_some() {
+            "Aucun résultat dans les pages chargées."
+        } else {
+            "Aucun résultat."
+        }
+    }
+
+    fn matches(
+        &self,
+        query: &str,
+        holders_by_name: &BTreeMap<String, String>,
+    ) -> Vec<(bool, String, usize)> {
+        let query = query.trim().to_lowercase();
+        self.rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                let owned = holders_by_name.contains_key(&blueprint_wiki::normalized(&row.name));
+                let name = row.name.to_lowercase();
+                let category = row.category.as_deref().unwrap_or_default().to_lowercase();
+                let matches = (!self.only_owned || owned)
+                    && (name.contains(&query) || category.contains(&query));
+                matches.then_some((!owned, name, index))
+            })
+            .collect()
+    }
 }
 
 pub struct Catalog {
@@ -73,7 +148,9 @@ pub struct Catalog {
     scroll: UniformListScrollHandle,
     holders_by_name: BTreeMap<String, String>,
     wiki: WikiCatalog,
-    _subscriptions: [Subscription; 4],
+    wiki_query: Entity<InputState>,
+    wishlist: Entity<Wishlist>,
+    _subscriptions: [Subscription; 5],
 }
 
 impl Catalog {
@@ -108,6 +185,7 @@ impl Catalog {
         let wiki_search_subscription = cx.subscribe(&wiki_query, |this, _, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.filter_wiki(cx);
+                this.continue_wiki_search(cx);
             }
         });
         let import = cx.new(|cx| BlueprintImport::new(api.clone(), account.clone(), window, cx));
@@ -115,6 +193,9 @@ impl Catalog {
             cx.subscribe_in(&import, window, |this, _, _: &Imported, window, cx| {
                 this.load(true, window, cx);
             });
+        let catalog = cx.weak_entity();
+        let wishlist = cx.new(|_| Wishlist::new(api.clone(), account.clone(), catalog));
+        let wishlist_subscription = cx.observe(&wishlist, |_, _, cx| cx.notify());
         Self {
             api,
             account,
@@ -132,22 +213,15 @@ impl Catalog {
             categories,
             scroll: UniformListScrollHandle::new(),
             holders_by_name: BTreeMap::new(),
-            wiki: WikiCatalog {
-                rows: Vec::new(),
-                total: None,
-                next_page: Some(1),
-                loading: false,
-                error: None,
-                only_owned: false,
-                filtered: Rc::from([]),
-                query: wiki_query,
-                scroll: UniformListScrollHandle::new(),
-            },
+            wiki: WikiCatalog::new(),
+            wiki_query,
+            wishlist,
             _subscriptions: [
                 search_subscription,
                 select_subscription,
                 wiki_search_subscription,
                 import_subscription,
+                wishlist_subscription,
             ],
         }
     }
@@ -174,6 +248,12 @@ impl Catalog {
 
     pub(super) fn load_error(&self) -> Option<&str> {
         self.error.as_deref()
+    }
+
+    pub(super) fn holders_for(&self, name: &str) -> &str {
+        self.holders_by_name
+            .get(&blueprint_wiki::normalized(name))
+            .map_or("", String::as_str)
     }
 
     pub fn load(&mut self, refresh: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -314,9 +394,15 @@ impl Catalog {
     }
 
     fn select_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        let changed = self.tab != tab;
         self.tab = tab;
         if tab == Tab::Wiki {
             self.load_wiki_first_page(cx);
+        }
+        if matches!(tab, Tab::Wiki | Tab::Wishlist) {
+            self.wishlist.update(cx, |wishlist, cx| {
+                wishlist.load(changed && tab == Tab::Wishlist, cx)
+            });
         }
         cx.notify();
     }
@@ -328,52 +414,41 @@ impl Catalog {
     }
 
     fn load_wiki(&mut self, cx: &mut Context<Self>) {
-        let Some(page) = self.wiki.next_page.filter(|_| !self.wiki.loading) else {
+        let Some(page) = self.wiki.begin_page() else {
             return;
         };
-        self.wiki.loading = true;
-        self.wiki.error = None;
         let request = cx.background_spawn(async move { blueprint_wiki::page(page) });
         cx.spawn(async move |view, cx| {
             let result = request.await;
             let _ = view.update(cx, |this, cx| {
-                this.wiki.loading = false;
-                match result {
-                    Ok(result) => {
-                        this.wiki.rows.extend(result.rows);
-                        this.wiki.total = result.total.or(this.wiki.total);
-                        this.wiki.next_page = result.has_next.then(|| page + 1);
-                        this.filter_wiki(cx);
-                    }
-                    Err(error) => {
-                        this.wiki.error = Some(error);
-                        cx.notify();
-                    }
+                let succeeded = result.is_ok();
+                this.wiki.finish_page(page, result);
+                if succeeded {
+                    this.update_wiki_filter(false, cx);
+                    this.continue_wiki_search(cx);
                 }
+                cx.notify();
             });
         })
         .detach();
         cx.notify();
     }
 
+    fn continue_wiki_search(&mut self, cx: &mut Context<Self>) {
+        let searching = !self.wiki_query.read(cx).value().trim().is_empty();
+        if self.wiki.should_search_more(searching) {
+            self.load_wiki(cx);
+        }
+    }
+
     fn filter_wiki(&mut self, cx: &mut Context<Self>) {
-        let query = self.wiki.query.read(cx).value().trim().to_lowercase();
-        let mut matches = self
-            .wiki
-            .rows
-            .iter()
-            .enumerate()
-            .filter_map(|(index, row)| {
-                let owned = self
-                    .holders_by_name
-                    .contains_key(&blueprint_wiki::normalized(&row.name));
-                let name = row.name.to_lowercase();
-                let category = row.category.as_deref().unwrap_or_default().to_lowercase();
-                let matches = (!self.wiki.only_owned || owned)
-                    && (name.contains(&query) || category.contains(&query));
-                matches.then_some((!owned, name, index))
-            })
-            .collect::<Vec<_>>();
+        self.update_wiki_filter(true, cx);
+        cx.notify();
+    }
+
+    fn update_wiki_filter(&mut self, reset_scroll: bool, cx: &mut Context<Self>) {
+        let query = self.wiki_query.read(cx).value();
+        let mut matches = self.wiki.matches(&query, &self.holders_by_name);
         matches.sort_unstable();
         let mut filtered: Vec<_> = matches.into_iter().map(|(_, _, index)| index).collect();
         table_sort::sort(
@@ -396,11 +471,10 @@ impl Catalog {
                 }
             },
         );
-        self.wiki.filtered = filtered.into();
-        if !self.wiki.filtered.is_empty() {
+        if !filtered.is_empty() && (reset_scroll || self.wiki.filtered.is_empty()) {
             self.wiki.scroll.scroll_to_item(0, ScrollStrategy::Top);
         }
-        cx.notify();
+        self.wiki.filtered = filtered.into();
     }
 }
 
@@ -536,6 +610,7 @@ impl Catalog {
                                     })
                                     .collect()
                             })
+                            .w_full()
                             .flex_1()
                             .min_h_0()
                             .track_scroll(&self.scroll),
@@ -544,19 +619,20 @@ impl Catalog {
             )
     }
 
-    fn wiki_catalog(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn wiki_catalog(&self, accent: u32, cx: &Context<Self>) -> impl IntoElement {
         let wiki = &self.wiki;
+        let searching = !self.wiki_query.read(cx).value().trim().is_empty();
+        let show_load_button = wiki.next_page.is_some() && (!searching || wiki.error.is_some());
         let filtered = wiki.filtered.clone();
         let catalog = cx.entity();
         let total = wiki
             .total
             .map_or_else(|| "…".to_owned(), |total| total.to_string());
-        let status = if wiki.loading {
-            "Chargement du catalogue Wiki…"
-        } else if wiki.error.is_some() {
-            "Catalogue Wiki indisponible."
+        let status = wiki.empty_status(searching);
+        let progress = if searching && wiki.loading {
+            format!("Recherche en cours · {} / {total} chargés", wiki.rows.len())
         } else {
-            "Aucun résultat."
+            format!("{} / {total} chargés", wiki.rows.len())
         };
         div()
             .flex()
@@ -572,7 +648,7 @@ impl Catalog {
                     .gap_3()
                     .child(
                         div().flex_1().min_w(px(195.0)).child(
-                            Input::new(&wiki.query)
+                            Input::new(&self.wiki_query)
                                 .w_full()
                                 .accessibility_id("blueprints.wiki.search"),
                         ),
@@ -586,13 +662,14 @@ impl Catalog {
                                 this.filter_wiki(cx);
                             })),
                     )
-                    .child(muted(format!("{} / {total} chargés", wiki.rows.len()))),
+                    .child(muted(progress)),
             )
             .children(
                 wiki.error
                     .iter()
                     .map(|message| data_error("blueprints-wiki-error", message.clone())),
             )
+            .children(self.wishlist.read(cx).feedback(&self.wishlist))
             .child(
                 card()
                     .p_0()
@@ -601,18 +678,21 @@ impl Catalog {
                     .min_h_0()
                     .overflow_hidden()
                     .child(
-                        wiki_columns(table_sort::headers_with(
-                            cx,
-                            Table::WikiBlueprints,
-                            [
-                                "Blueprint",
-                                "Type",
-                                "Craft",
-                                "Ingrédients",
-                                "Détenteurs (corpo)",
-                            ],
-                            Self::filter_wiki,
-                        ))
+                        action_row(
+                            wiki_columns(table_sort::headers_with(
+                                cx,
+                                Table::WikiBlueprints,
+                                [
+                                    "Blueprint",
+                                    "Type",
+                                    "Craft",
+                                    "Ingrédients",
+                                    "Détenteurs (corpo)",
+                                ],
+                                Self::filter_wiki,
+                            )),
+                            "",
+                        )
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(HEADING)),
                     )
@@ -639,41 +719,50 @@ impl Catalog {
                                             } else {
                                                 row.name.clone()
                                             };
-                                            detail_row(
-                                                ("blueprint-wiki", index),
-                                                wiki_columns([
-                                                    name,
-                                                    row.category
-                                                        .as_deref()
-                                                        .unwrap_or("—")
+                                            action_row(
+                                                detail_row(
+                                                    ("blueprint-wiki", index),
+                                                    wiki_columns([
+                                                        name,
+                                                        row.category
+                                                            .as_deref()
+                                                            .unwrap_or("—")
+                                                            .to_owned(),
+                                                        row.craft_time
+                                                            .as_deref()
+                                                            .unwrap_or("—")
+                                                            .to_owned(),
+                                                        row.ingredient_count.to_string(),
+                                                        if holders.is_empty() {
+                                                            "—"
+                                                        } else {
+                                                            holders
+                                                        }
                                                         .to_owned(),
-                                                    row.craft_time
-                                                        .as_deref()
-                                                        .unwrap_or("—")
-                                                        .to_owned(),
-                                                    row.ingredient_count.to_string(),
-                                                    if holders.is_empty() {
-                                                        "—"
-                                                    } else {
-                                                        holders
-                                                    }
-                                                    .to_owned(),
-                                                ]),
-                                                row.name.clone(),
-                                                Some(row.id),
-                                                holders.to_owned(),
+                                                    ]),
+                                                    row.name.clone(),
+                                                    Some(row.id),
+                                                    holders.to_owned(),
+                                                ),
+                                                Wishlist::need_button(
+                                                    &catalog.wishlist,
+                                                    row,
+                                                    accent,
+                                                    cx,
+                                                ),
                                             )
                                         })
                                         .collect()
                                 },
                             )
+                            .w_full()
                             .flex_1()
                             .min_h_0()
                             .track_scroll(&wiki.scroll),
                         )
                     }),
             )
-            .when(wiki.next_page.is_some(), |page| {
+            .when(show_load_button, |page| {
                 page.child(
                     Button::new("blueprints-wiki-load")
                         .ghost()
@@ -714,6 +803,7 @@ impl Render for Catalog {
                         [
                             (Tab::Corporation, "blueprints-catalog", "Blueprints corpo"),
                             (Tab::Wiki, "blueprints-wiki", "Tous les blueprints (Wiki)"),
+                            (Tab::Wishlist, "blueprints-wishlist", "Wishlist"),
                             (Tab::Import, "blueprints-import", "Importer depuis le jeu"),
                         ]
                         .map(|(tab, id, label)| {
@@ -769,20 +859,21 @@ impl Render for Catalog {
             )
             .child(match self.tab {
                 Tab::Corporation => self.shared_catalog(cx).into_any_element(),
-                Tab::Wiki => self.wiki_catalog(cx).into_any_element(),
+                Tab::Wiki => self.wiki_catalog(accent, cx).into_any_element(),
+                Tab::Wishlist => self.wishlist.clone().into_any_element(),
                 Tab::Import => self.import.clone().into_any_element(),
             })
     }
 }
 
-fn detail_row(
+pub(super) fn detail_row(
     key: impl Into<ElementId>,
     columns: Div,
     name: String,
     id: Option<uuid::Uuid>,
     holders: String,
 ) -> Div {
-    div().child(
+    div().w_full().min_w_0().child(
         Button::new(key)
             .ghost()
             .w_full()
@@ -797,10 +888,43 @@ fn detail_row(
 fn wiki_columns([name, category, craft, ingredients, holders]: [impl IntoElement; 5]) -> Div {
     row()
         .child(div().flex_1().min_w_0().truncate().child(name))
-        .child(div().w(px(122.0)).truncate().child(category))
-        .child(div().w(px(86.0)).truncate().child(craft))
-        .child(div().w(px(78.0)).truncate().child(ingredients))
+        .child(
+            div()
+                .w(px(122.0))
+                .flex_shrink_0()
+                .truncate()
+                .child(category),
+        )
+        .child(div().w(px(86.0)).flex_shrink_0().truncate().child(craft))
+        .child(
+            div()
+                .w(px(78.0))
+                .flex_shrink_0()
+                .truncate()
+                .child(ingredients),
+        )
         .child(div().flex_1().min_w_0().truncate().child(holders))
+}
+
+pub(super) fn action_row(details: Div, action: impl IntoElement) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .child(details.flex_1().min_w_0())
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .items_center()
+                .w(px(112.0))
+                .h(px(36.0))
+                .pr_4()
+                .flex_shrink_0()
+                .border_b_1()
+                .border_color(rgba(BORDER))
+                .child(action),
+        )
 }
 
 fn row_columns([category, recipe, count, holders]: [impl IntoElement; 4]) -> Div {
@@ -817,7 +941,7 @@ fn row_columns([category, recipe, count, holders]: [impl IntoElement; 4]) -> Div
         .child(div().flex_1().min_w_0().truncate().child(holders))
 }
 
-fn row() -> Div {
+pub(super) fn row() -> Div {
     div()
         .flex()
         .w_full()
@@ -827,4 +951,72 @@ fn row() -> Div {
         .px_4()
         .border_b_1()
         .border_color(rgba(BORDER))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::{WikiCatalog, blueprint_wiki};
+
+    fn wiki_page(
+        name: &str,
+        category: &str,
+        has_next: bool,
+    ) -> Result<blueprint_wiki::Page, String> {
+        Ok(blueprint_wiki::Page {
+            rows: vec![blueprint_wiki::Entry {
+                id: uuid::Uuid::new_v4(),
+                name: name.into(),
+                category: Some(category.into()),
+                craft_time: None,
+                ingredient_count: 0,
+            }],
+            total: Some(2),
+            has_next,
+        })
+    }
+
+    #[test]
+    fn search_continues_to_the_last_page_and_uses_the_current_query() {
+        let mut wiki = WikiCatalog::new();
+        let holders = BTreeMap::from([("surveyor".into(), "Ada".into())]);
+        assert_eq!(wiki.begin_page(), Some(1));
+        assert!(!wiki.should_search_more(true));
+        assert_eq!(wiki.begin_page(), None);
+        wiki.finish_page(1, wiki_page("Omnisky", "Cannon", true));
+        assert!(wiki.matches("Surveyor", &holders).is_empty());
+        assert_ne!(wiki.empty_status(true), "Aucun résultat.");
+        assert!(wiki.should_search_more(true));
+        assert!(!wiki.should_search_more(false));
+
+        assert_eq!(wiki.begin_page(), Some(2));
+        wiki.finish_page(2, wiki_page("Surveyor", "Radar", false));
+        wiki.only_owned = true;
+        assert_eq!(
+            wiki.matches(" RADAR ", &holders),
+            [(false, "surveyor".into(), 1)]
+        );
+        assert!(wiki.matches("cannon", &holders).is_empty());
+        assert_eq!(wiki.empty_status(true), "Aucun résultat.");
+        assert!(!wiki.should_search_more(true));
+    }
+
+    #[test]
+    fn search_pauses_on_error_and_retries_the_same_page() {
+        let mut wiki = WikiCatalog::new();
+        assert_eq!(wiki.begin_page(), Some(1));
+        wiki.finish_page(1, wiki_page("Surveyor", "Radar", true));
+        assert_eq!(wiki.begin_page(), Some(2));
+        wiki.finish_page(2, Err("HTTP 503".into()));
+        assert_eq!(wiki.empty_status(true), "Recherche interrompue.");
+        assert!(!wiki.should_search_more(true));
+        assert_eq!(wiki.matches("Surveyor", &BTreeMap::new()).len(), 1);
+
+        assert_eq!(wiki.begin_page(), Some(2));
+        assert!(wiki.error.is_none());
+        wiki.finish_page(2, wiki_page("Surveyor-Lite", "Radar", false));
+        assert_eq!(wiki.matches("Surveyor", &BTreeMap::new()).len(), 2);
+        assert_eq!(wiki.begin_page(), None);
+    }
 }

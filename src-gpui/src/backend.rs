@@ -3,8 +3,11 @@ use std::time::{Duration, Instant};
 use reqwest::{StatusCode, Url, blocking::Client, redirect::Policy};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+use uuid::Uuid;
 
 use crate::diagnostics::{Diagnostics, ServerMetrics};
+
+const BLUEPRINT_WISHLIST: &str = "wishlist_bp";
 
 #[derive(Clone)]
 pub struct Endpoint(Url);
@@ -276,6 +279,29 @@ impl Authenticated {
         }
     }
 
+    pub fn blueprint_wishlist(&self) -> Result<Vec<BlueprintWish>, ApiError> {
+        serde_json::from_value(self.list(BLUEPRINT_WISHLIST)?)
+            .map_err(|_| ApiError::Backend("Le classeur a renvoyé une wishlist illisible.".into()))
+    }
+
+    pub fn add_blueprint_wish(
+        &self,
+        blueprint_uuid: Uuid,
+        name: &str,
+        category: Option<&str>,
+    ) -> Result<BlueprintWish, ApiError> {
+        let response = self.call(json!({
+            "action": "upsert", "table": BLUEPRINT_WISHLIST,
+            "data": { "blueprint_uuid": blueprint_uuid, "name": name, "category": category },
+        }))?;
+        serde_json::from_value(response.item)
+            .map_err(|_| ApiError::Backend("Le classeur a renvoyé un souhait illisible.".into()))
+    }
+
+    pub fn delete_blueprint_wish(&self, id: &str) -> Result<(), ApiError> {
+        self.delete(BLUEPRINT_WISHLIST, id)
+    }
+
     pub(crate) fn call(&self, mut body: Value) -> Result<ApiResponse, ApiError> {
         let action = body["action"].as_str().unwrap_or("Requête");
         let label = body["table"]
@@ -320,6 +346,9 @@ impl Authenticated {
             (Some("stock_changed"), _) => {
                 "Le lot a changé. Actualise le stock avant de le modifier."
             }
+            (Some("wishlist_invalid"), _) => {
+                "Le nom, le type ou l’identifiant du blueprint est invalide."
+            }
             (_, Some("Accès refusé")) => "Accès refusé.",
             _ => "Apps Script a refusé la requête. Vérifie le déploiement /exec.",
         };
@@ -346,6 +375,16 @@ pub(crate) struct ApiResponse {
     added: Option<usize>,
     existing: Option<usize>,
     metrics: Option<ServerMetrics>,
+}
+
+#[derive(Deserialize)]
+pub struct BlueprintWish {
+    pub id: String,
+    pub blueprint_uuid: Uuid,
+    pub name: String,
+    pub category: String,
+    pub owner_id: String,
+    pub owner_name: String,
 }
 
 #[derive(Deserialize)]
@@ -567,5 +606,43 @@ pub(crate) mod tests {
             })
         );
         assert_eq!(requests[1]["action"], "blueprints_list");
+    }
+
+    #[test]
+    fn blueprint_wishlist_sends_the_recipe_and_uses_server_assigned_wish_ids() {
+        let uuid = Uuid::parse_str("47f1994d-373b-4ade-b03e-c62f1eaa3538").unwrap();
+        let wish = json!({
+            "id": "wish-test", "blueprint_uuid": uuid, "name": "Surveyor", "category": "Radar",
+            "owner_id": "pilot-1", "owner_name": "Ada",
+        });
+        let (api, server) = fixture(vec![
+            json!({"ok": true, "items": []}),
+            json!({"ok": true, "item": wish}),
+            json!({"ok": true}),
+        ]);
+        assert!(api.blueprint_wishlist().ok().unwrap().is_empty());
+        let added = api
+            .add_blueprint_wish(uuid, "Surveyor", Some("Radar"))
+            .ok()
+            .unwrap();
+        assert_eq!(
+            (added.blueprint_uuid, added.owner_id.as_str()),
+            (uuid, "pilot-1")
+        );
+        assert!(api.delete_blueprint_wish(&added.id).is_ok());
+        let requests = server.join().unwrap();
+        assert_eq!(requests[0]["action"], "list");
+        assert!(
+            requests
+                .iter()
+                .all(|request| request["table"] == "wishlist_bp")
+        );
+        assert_eq!(requests[1]["action"], "upsert");
+        assert_eq!(
+            requests[1]["data"],
+            json!({ "blueprint_uuid": uuid, "name": "Surveyor", "category": "Radar" })
+        );
+        assert_eq!(requests[2]["action"], "del");
+        assert_eq!(requests[2]["id"], "wish-test");
     }
 }

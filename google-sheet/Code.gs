@@ -1,6 +1,7 @@
 // API de Corpo Manager.
 const SHEET = 'corpo';
-const CORPO_TABLES = new Set(['members', 'ships', 'operations', 'participants', 'expenses', 'refinery', 'stock', 'salvage']);
+const WISHLIST_BP = 'wishlist_bp';
+const CORPO_TABLES = new Set(['members', 'ships', 'operations', 'participants', 'expenses', 'refinery', 'stock', 'salvage', WISHLIST_BP]);
 const CREATE_ONLY_TABLES = new Set(['ships', 'expenses', 'refinery', 'salvage']);
 const EXPENSE_RECEIPTS = 'expense_receipts';
 const SALVAGE_OPEN = ['En vol', 'En cours de raffinage', 'Prêt pour vente', 'Vente incomplète'];
@@ -164,6 +165,7 @@ function handleCorpoRequest(body, book, sheet, rows, member, tokens) {
     case 'upsert':
     case 'del': {
       if (!CORPO_TABLES.has(table)) return { ok: false, error: 'Table inconnue' };
+      if (table === WISHLIST_BP) return writeBlueprintWish(body, sheet, rows, member);
       if (action === 'upsert' && table === 'stock') return { ok: false, error: 'Action inconnue' };
       const id = body.id ? String(body.id) : 'id_' + Utilities.getUuid();
       if (!/^[a-zA-Z0-9_.-]{1,160}$/.test(id)) return { ok: false, error: 'Identifiant invalide' };
@@ -212,6 +214,45 @@ function handleCorpoRequest(body, book, sheet, rows, member, tokens) {
     default:
       return { ok: false, error: 'Action inconnue' };
   }
+}
+
+function writeBlueprintWish(body, sheet, rows, member) {
+  if (body.action === 'del') {
+    if (typeof body.id !== 'string' || !/^[a-zA-Z0-9_.-]{1,160}$/.test(body.id)) {
+      return { ok: false, error: 'Identifiant invalide' };
+    }
+    const wish = rows.find((row) => row.table === WISHLIST_BP && row.id === body.id);
+    if (!wish) return { ok: true };
+    if (wish.data.owner_id !== member.id) return { ok: false, error: 'Accès refusé' };
+    sheet.deleteRow(wish.row);
+    return { ok: true };
+  }
+
+  const { blueprint_uuid, name, category } = body.data || {};
+  if (typeof blueprint_uuid !== 'string' ||
+      !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(blueprint_uuid)) {
+    return { ok: false, code: 'wishlist_invalid', error: 'Blueprint invalide.' };
+  }
+  const uuid = blueprint_uuid.toLowerCase();
+  let blueprintName;
+  let blueprintCategory;
+  try {
+    blueprintName = cleanText(name, 240, true);
+    blueprintCategory = cleanText(category ?? '', 120, false);
+  } catch (error) {
+    return { ok: false, code: 'wishlist_invalid', error: error.message };
+  }
+  const existing = rows.find((row) => row.table === WISHLIST_BP &&
+    row.data.owner_id === member.id && row.data.blueprint_uuid === uuid);
+  if (existing) return { ok: true, item: { ...existing.data, id: existing.id } };
+
+  const id = 'wish_' + Utilities.getUuid();
+  const wish = {
+    blueprint_uuid: uuid, name: blueprintName, category: blueprintCategory,
+    owner_id: member.id, owner_name: member.display_name,
+  };
+  writeCorpoRow(sheet, WISHLIST_BP, id, wish);
+  return { ok: true, item: { ...wish, id } };
 }
 
 function salvageStatus(status) {

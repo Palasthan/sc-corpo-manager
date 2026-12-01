@@ -169,6 +169,42 @@ test('catalog administration only opens the sheet used by Corpo Manager', () => 
   assert.deepEqual(result.sheetReads, ['Blueprints', 'Blueprints']);
 });
 
+test('blueprint wishes are shared, deduplicated and deletable only by the authenticated owner', () => {
+  const { post, corpoWrites } = deployment();
+  const uuid = '47f1994d-373b-4ade-b03e-c62f1eaa3538';
+  const wish = {
+    action: 'upsert', table: 'wishlist_bp', id: 'forged_id', token: legacyToken,
+    data: { blueprint_uuid: uuid.toUpperCase(), name: ' Surveyor ', category: 'Radar', owner_id: 'forged', owner_name: 'Forged' },
+  };
+  assert.equal(post({ ...wish, token: 'z'.repeat(32) }).code, 'invalid_token');
+  assert.equal(post({ ...wish, data: { ...wish.data, blueprint_uuid: 'not-a-uuid' } }).code, 'wishlist_invalid');
+  assert.equal(post({ ...wish, data: { ...wish.data, name: ' ' } }).code, 'wishlist_invalid');
+  const first = post(wish).item;
+  assert.deepEqual(first, {
+    id: first.id, blueprint_uuid: uuid, name: 'Surveyor', category: 'Radar', owner_id: 'u_aurore', owner_name: 'Aurore',
+  });
+  assert.notEqual(first.id, wish.id);
+  assert.deepEqual(post({ ...wish, data: { ...wish.data, name: 'Autre nom' } }).item, first);
+  assert.equal(corpoWrites(), 1);
+
+  const second = post({ ...wish, token: secondToken }).item;
+  assert.notEqual(second.id, first.id);
+  assert.notEqual(second.owner_id, first.owner_id);
+  assert.equal(second.owner_name, 'Boreal');
+  const list = { action: 'list', table: 'wishlist_bp', token: secondToken };
+  assert.deepEqual(post(list).items, [first, second]);
+
+  const remove = { action: 'del', table: 'wishlist_bp', id: first.id, token: legacyToken };
+  assert.equal(post({ ...remove, token: secondToken, data: { owner_id: first.owner_id } }).error, 'Accès refusé');
+  assert.equal(post(remove).ok, true);
+  assert.equal(post(remove).ok, true);
+  assert.deepEqual(post(list).items, [second]);
+  const recreated = post(wish).item;
+  assert.notEqual(recreated.id, first.id);
+  assert.equal(post(remove).ok, true);
+  assert.deepEqual(post(list).items, [second, recreated]);
+});
+
 test('batched reads read the sheet once and retrying a fleet write keeps one row', () => {
   const { post, corpoReads } = deployment();
   const before = corpoReads();

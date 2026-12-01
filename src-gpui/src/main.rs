@@ -4,6 +4,7 @@ mod backend;
 mod blueprint_detail;
 mod blueprint_import;
 mod blueprint_wiki;
+mod blueprint_wishlist;
 mod blueprints;
 mod connection;
 mod corporation;

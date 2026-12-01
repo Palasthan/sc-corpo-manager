@@ -213,7 +213,7 @@ impl Shell {
                 self.catalog = Some(catalog);
                 let data = cx.new(|_| Corporation::new(api, account.clone()));
                 self.planning = Some(cx.new(|cx| Planning::new(data.clone(), account.clone(), cx)));
-                self.fleet = Some(cx.new(|cx| Fleet::new(data.clone(), account, cx)));
+                self.fleet = Some(cx.new(|cx| Fleet::new(data.clone(), account, window, cx)));
                 cx.observe(&data, |_, _, cx| cx.notify()).detach();
                 data.update(cx, |data, cx| data.visit(Some(View::Dashboard), cx));
                 self.corporation = Some(data);

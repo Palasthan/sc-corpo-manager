@@ -39,6 +39,7 @@ struct PendingShip {
 pub struct Fleet {
     data: Entity<Corporation>,
     account: WeakEntity<Connection>,
+    search: Entity<InputState>,
     form: Option<Form>,
     looking_up_model: bool,
     drafts: Vec<PendingShip>,
@@ -47,14 +48,25 @@ pub struct Fleet {
     loading_names: bool,
     error: Option<String>,
     _subscription: Subscription,
+    _search_subscription: Subscription,
 }
 
 impl Fleet {
     pub fn new(
         data: Entity<Corporation>,
         account: WeakEntity<Connection>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Rechercher un vaisseau, un modèle, un constructeur, un propriétaire ou une catégorie…")
+        });
+        let search_subscription = cx.subscribe(&search, |_, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                cx.notify();
+            }
+        });
         let subscription = cx.observe(&data, |this: &mut Self, data, cx| {
             if let Some(snapshot) = &data.read(cx).ships {
                 this.drafts
@@ -65,6 +77,7 @@ impl Fleet {
         Self {
             data,
             account,
+            search,
             form: None,
             looking_up_model: false,
             drafts: Vec::new(),
@@ -73,6 +86,7 @@ impl Fleet {
             loading_names: false,
             error: None,
             _subscription: subscription,
+            _search_subscription: search_subscription,
         }
     }
 
@@ -519,6 +533,7 @@ impl Render for Fleet {
             .and_then(|account| account.read(cx).member());
         let my_id = me.map(|member| member.id.as_str());
         let busy = data.reading || data.saving || self.looking_up_model;
+        let query = self.search.read(cx).value().trim().to_lowercase();
         let mut rows: Vec<_> = self
             .drafts
             .iter()
@@ -538,6 +553,18 @@ impl Render for Fleet {
                     .unwrap_or("—");
                 (ship, None, owner)
             }))
+            .filter(|(ship, _, owner)| {
+                query.is_empty()
+                    || [
+                        ship.name.as_str(),
+                        ship.model.as_str(),
+                        ship.manufacturer.as_str(),
+                        *owner,
+                        ship.category.as_deref().unwrap_or_default(),
+                    ]
+                    .iter()
+                    .any(|value| value.to_lowercase().contains(&query))
+            })
             .collect();
         table_sort::sort(
             cx,
@@ -559,14 +586,17 @@ impl Render for Fleet {
             },
         );
         div()
-            .id("fleet-scroll")
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .gap_3()
-            .overflow_y_scroll()
             .child(muted(format!("{} vaisseau(x) enregistré(s).", ships.len())))
+            .child(
+                Input::new(&self.search)
+                    .w_full()
+                    .accessibility_id("fleet.search"),
+            )
             .child(
                 div()
                     .flex()
@@ -605,6 +635,9 @@ impl Render for Fleet {
                 card()
                     .p_0()
                     .gap_0()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_hidden()
                     .child(
                         row()
                             .font_weight(FontWeight::BOLD)
@@ -632,28 +665,39 @@ impl Render for Fleet {
                                 }),
                             ),
                     )
-                    .children(rows.into_iter().map(|(ship, draft, owner)| {
-                        self.ship_row(
-                            ship,
-                            draft,
-                            owner,
-                            draft.is_none() && my_id.is_some() && ship.owner_id.as_deref() == my_id,
-                            busy,
-                            cx,
-                        )
-                    }))
-                    .when(ships.is_empty() && self.drafts.is_empty(), |table| {
-                        table.child(
-                            muted(if data.reading {
-                                "Chargement de la flotte…"
-                            } else if data.error.is_some() {
-                                "Données indisponibles."
-                            } else {
-                                "Aucun vaisseau enregistré."
+                    .child(
+                        div()
+                            .id("fleet-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .when(rows.is_empty(), |list| {
+                                list.child(
+                                    muted(if data.reading {
+                                        "Chargement de la flotte…"
+                                    } else if data.error.is_some() {
+                                        "Données indisponibles."
+                                    } else if ships.is_empty() && self.drafts.is_empty() {
+                                        "Aucun vaisseau enregistré."
+                                    } else {
+                                        "Aucun vaisseau ne correspond à la recherche."
+                                    })
+                                    .p_3(),
+                                )
                             })
-                            .p_3(),
-                        )
-                    }),
+                            .children(rows.into_iter().map(|(ship, draft, owner)| {
+                                self.ship_row(
+                                    ship,
+                                    draft,
+                                    owner,
+                                    draft.is_none()
+                                        && my_id.is_some()
+                                        && ship.owner_id.as_deref() == my_id,
+                                    busy,
+                                    cx,
+                                )
+                            })),
+                    ),
             )
     }
 }

@@ -1234,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "corpo-manager"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-channel 2.5.0",
  "corpo-core",

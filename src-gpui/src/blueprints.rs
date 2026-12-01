@@ -29,6 +29,7 @@ use gpui_kit::{
 };
 
 const ALL_CATEGORIES: &str = "Toutes les catégories";
+const UNCLASSIFIED: &str = "Non classée";
 
 struct Recipe {
     categorie: String,
@@ -51,7 +52,9 @@ struct WikiCatalog {
     next_page: Option<usize>,
     loading: bool,
     error: Option<String>,
-    only_owned: bool,
+    load_all: bool,
+    only_unowned: bool,
+    categories: BTreeSet<SharedString>,
     filtered: Rc<[usize]>,
     scroll: UniformListScrollHandle,
 }
@@ -64,7 +67,9 @@ impl WikiCatalog {
             next_page: Some(1),
             loading: false,
             error: None,
-            only_owned: false,
+            load_all: false,
+            only_unowned: false,
+            categories: BTreeSet::new(),
             filtered: Rc::from([]),
             scroll: UniformListScrollHandle::new(),
         }
@@ -81,6 +86,12 @@ impl WikiCatalog {
         self.loading = false;
         match result {
             Ok(result) => {
+                self.categories.extend(
+                    result
+                        .rows
+                        .iter()
+                        .map(|row| SharedString::from(wiki_category(row))),
+                );
                 self.rows.extend(result.rows);
                 self.total = result.total.or(self.total);
                 self.next_page = result.has_next.then(|| page + 1);
@@ -89,21 +100,15 @@ impl WikiCatalog {
         }
     }
 
-    fn should_search_more(&self, searching: bool) -> bool {
-        searching && self.next_page.is_some() && self.error.is_none() && !self.loading
+    fn should_load_more(&self) -> bool {
+        self.load_all && self.next_page.is_some() && self.error.is_none() && !self.loading
     }
 
-    fn empty_status(&self, searching: bool) -> &'static str {
-        if searching && self.error.is_some() {
-            "Recherche interrompue."
-        } else if searching && self.next_page.is_some() {
-            "Recherche dans le catalogue Wiki…"
-        } else if self.loading {
-            "Chargement du catalogue Wiki…"
-        } else if self.error.is_some() {
-            "Catalogue Wiki indisponible."
+    fn empty_status(&self) -> &'static str {
+        if self.error.is_some() {
+            "Chargement du catalogue Wiki interrompu."
         } else if self.next_page.is_some() {
-            "Aucun résultat dans les pages chargées."
+            "Chargement du catalogue Wiki…"
         } else {
             "Aucun résultat."
         }
@@ -112,6 +117,7 @@ impl WikiCatalog {
     fn matches(
         &self,
         query: &str,
+        selected_category: Option<&str>,
         holders_by_name: &BTreeMap<String, String>,
     ) -> Vec<(bool, String, usize)> {
         let query = query.trim().to_lowercase();
@@ -121,13 +127,18 @@ impl WikiCatalog {
             .filter_map(|(index, row)| {
                 let owned = holders_by_name.contains_key(&blueprint_wiki::normalized(&row.name));
                 let name = row.name.to_lowercase();
-                let category = row.category.as_deref().unwrap_or_default().to_lowercase();
-                let matches = (!self.only_owned || owned)
-                    && (name.contains(&query) || category.contains(&query));
+                let category = wiki_category(row);
+                let matches = (!self.only_unowned || !owned)
+                    && selected_category.is_none_or(|selected| selected == category)
+                    && (name.contains(&query) || category.to_lowercase().contains(&query));
                 matches.then_some((!owned, name, index))
             })
             .collect()
     }
+}
+
+fn wiki_category(row: &blueprint_wiki::Entry) -> &str {
+    row.category.as_deref().unwrap_or(UNCLASSIFIED)
 }
 
 pub struct Catalog {
@@ -149,8 +160,9 @@ pub struct Catalog {
     holders_by_name: BTreeMap<String, String>,
     wiki: WikiCatalog,
     wiki_query: Entity<InputState>,
+    wiki_categories: Entity<SelectState<Vec<SharedString>>>,
     wishlist: Entity<Wishlist>,
-    _subscriptions: [Subscription; 5],
+    _subscriptions: [Subscription; 6],
 }
 
 impl Catalog {
@@ -182,11 +194,22 @@ impl Catalog {
         });
         let wiki_query =
             cx.new(|cx| InputState::new(window, cx).placeholder("Rechercher un blueprint…"));
+        let wiki_categories = cx.new(|cx| {
+            SelectState::new(
+                vec![ALL_CATEGORIES.into()],
+                Some(IndexPath::new(0)),
+                window,
+                cx,
+            )
+        });
         let wiki_search_subscription = cx.subscribe(&wiki_query, |this, _, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.filter_wiki(cx);
-                this.continue_wiki_search(cx);
             }
+        });
+        let wiki_category_subscription = cx.subscribe(&wiki_categories, |this, _, event, cx| {
+            let SelectEvent::Confirm(_) = event;
+            this.filter_wiki(cx);
         });
         let import = cx.new(|cx| BlueprintImport::new(api.clone(), account.clone(), window, cx));
         let import_subscription =
@@ -215,11 +238,13 @@ impl Catalog {
             holders_by_name: BTreeMap::new(),
             wiki: WikiCatalog::new(),
             wiki_query,
+            wiki_categories,
             wishlist,
             _subscriptions: [
                 search_subscription,
                 select_subscription,
                 wiki_search_subscription,
+                wiki_category_subscription,
                 import_subscription,
                 wishlist_subscription,
             ],
@@ -304,7 +329,7 @@ impl Catalog {
             .into_iter()
             .map(|row| Recipe {
                 categorie: if row.category.is_empty() {
-                    "Non classée".into()
+                    UNCLASSIFIED.into()
                 } else {
                     row.category
                 },
@@ -393,11 +418,12 @@ impl Catalog {
         cx.notify();
     }
 
-    fn select_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+    fn select_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         let changed = self.tab != tab;
         self.tab = tab;
         if tab == Tab::Wiki {
-            self.load_wiki_first_page(cx);
+            self.wiki.load_all = true;
+            self.load_wiki(window, cx);
         }
         if matches!(tab, Tab::Wiki | Tab::Wishlist) {
             self.wishlist.update(cx, |wishlist, cx| {
@@ -407,38 +433,53 @@ impl Catalog {
         cx.notify();
     }
 
-    pub(super) fn load_wiki_first_page(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn load_wiki_first_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.wiki.next_page == Some(1) {
-            self.load_wiki(cx);
+            self.load_wiki(window, cx);
         }
     }
 
-    fn load_wiki(&mut self, cx: &mut Context<Self>) {
+    fn load_wiki(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(page) = self.wiki.begin_page() else {
             return;
         };
         let request = cx.background_spawn(async move { blueprint_wiki::page(page) });
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             let result = request.await;
-            let _ = view.update(cx, |this, cx| {
-                let succeeded = result.is_ok();
-                this.wiki.finish_page(page, result);
-                if succeeded {
-                    this.update_wiki_filter(false, cx);
-                    this.continue_wiki_search(cx);
-                }
-                cx.notify();
+            let _ = cx.update(|window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.finish_wiki_page(page, result, window, cx);
+                });
             });
         })
         .detach();
         cx.notify();
     }
 
-    fn continue_wiki_search(&mut self, cx: &mut Context<Self>) {
-        let searching = !self.wiki_query.read(cx).value().trim().is_empty();
-        if self.wiki.should_search_more(searching) {
-            self.load_wiki(cx);
+    fn finish_wiki_page(
+        &mut self,
+        page: usize,
+        result: Result<blueprint_wiki::Page, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let succeeded = result.is_ok();
+        let category_count = self.wiki.categories.len();
+        self.wiki.finish_page(page, result);
+        if self.wiki.categories.len() != category_count {
+            let categories = std::iter::once(SharedString::from(ALL_CATEGORIES))
+                .chain(self.wiki.categories.iter().cloned())
+                .collect();
+            self.wiki_categories
+                .update(cx, |select, cx| select.set_items(categories, window, cx));
         }
+        if succeeded {
+            self.update_wiki_filter(false, cx);
+        }
+        if self.wiki.should_load_more() {
+            self.load_wiki(window, cx);
+        }
+        cx.notify();
     }
 
     fn filter_wiki(&mut self, cx: &mut Context<Self>) {
@@ -448,7 +489,13 @@ impl Catalog {
 
     fn update_wiki_filter(&mut self, reset_scroll: bool, cx: &mut Context<Self>) {
         let query = self.wiki_query.read(cx).value();
-        let mut matches = self.wiki.matches(&query, &self.holders_by_name);
+        let category = self
+            .wiki_categories
+            .read(cx)
+            .selected_value()
+            .map(|value| value.as_ref());
+        let category = category.filter(|value| *value != ALL_CATEGORIES);
+        let mut matches = self.wiki.matches(&query, category, &self.holders_by_name);
         matches.sort_unstable();
         let mut filtered: Vec<_> = matches.into_iter().map(|(_, _, index)| index).collect();
         table_sort::sort(
@@ -459,7 +506,7 @@ impl Catalog {
                 let row = &self.wiki.rows[index];
                 match column {
                     0 => Key::text(row.name.as_str()),
-                    1 => Key::text(row.category.as_deref().unwrap_or_default()),
+                    1 => Key::text(wiki_category(row)),
                     2 => Key::duration(row.craft_time.as_deref()),
                     3 => Key::integer(row.ingredient_count as i128),
                     4 => Key::text(
@@ -621,16 +668,14 @@ impl Catalog {
 
     fn wiki_catalog(&self, accent: u32, cx: &Context<Self>) -> impl IntoElement {
         let wiki = &self.wiki;
-        let searching = !self.wiki_query.read(cx).value().trim().is_empty();
-        let show_load_button = wiki.next_page.is_some() && (!searching || wiki.error.is_some());
         let filtered = wiki.filtered.clone();
         let catalog = cx.entity();
         let total = wiki
             .total
             .map_or_else(|| "…".to_owned(), |total| total.to_string());
-        let status = wiki.empty_status(searching);
-        let progress = if searching && wiki.loading {
-            format!("Recherche en cours · {} / {total} chargés", wiki.rows.len())
+        let status = wiki.empty_status();
+        let progress = if wiki.loading {
+            format!("Chargement · {} / {total}", wiki.rows.len())
         } else {
             format!("{} / {total} chargés", wiki.rows.len())
         };
@@ -654,16 +699,30 @@ impl Catalog {
                         ),
                     )
                     .child(
-                        Checkbox::new("blueprints-wiki-owned")
-                            .label("Possédés par la corpo uniquement")
-                            .checked(wiki.only_owned)
+                        div().w(px(235.0)).flex_shrink_0().child(
+                            Select::new(&self.wiki_categories).accessibility_label("Catégorie"),
+                        ),
+                    )
+                    .child(
+                        Checkbox::new("blueprints-wiki-unowned")
+                            .label("Non possédé par la corpo")
+                            .checked(wiki.only_unowned)
+                            .disabled(!self.loaded)
                             .on_click(cx.listener(|this, checked, _, cx| {
-                                this.wiki.only_owned = *checked;
+                                this.wiki.only_unowned = *checked;
                                 this.filter_wiki(cx);
                             })),
                     )
                     .child(muted(progress)),
             )
+            .when(!self.loaded && self.error.is_some(), |page| {
+                page.child(
+                    Button::new("blueprints-wiki-retry-corpo")
+                        .ghost()
+                        .label("Réessayer le chargement du catalogue corpo")
+                        .on_click(cx.listener(|this, _, window, cx| this.load(false, window, cx))),
+                )
+            })
             .children(
                 wiki.error
                     .iter()
@@ -724,10 +783,7 @@ impl Catalog {
                                                     ("blueprint-wiki", index),
                                                     wiki_columns([
                                                         name,
-                                                        row.category
-                                                            .as_deref()
-                                                            .unwrap_or("—")
-                                                            .to_owned(),
+                                                        wiki_category(row).to_owned(),
                                                         row.craft_time
                                                             .as_deref()
                                                             .unwrap_or("—")
@@ -762,19 +818,12 @@ impl Catalog {
                         )
                     }),
             )
-            .when(show_load_button, |page| {
+            .when(wiki.error.is_some(), |page| {
                 page.child(
                     Button::new("blueprints-wiki-load")
                         .ghost()
-                        .label(if wiki.error.is_some() {
-                            "Réessayer"
-                        } else if wiki.loading {
-                            "Chargement…"
-                        } else {
-                            "Charger 100 blueprints de plus"
-                        })
-                        .disabled(wiki.loading)
-                        .on_click(cx.listener(|this, _, _, cx| this.load_wiki(cx))),
+                        .label("Réessayer")
+                        .on_click(cx.listener(|this, _, window, cx| this.load_wiki(window, cx))),
                 )
             })
     }
@@ -782,12 +831,13 @@ impl Catalog {
 
 impl Render for Catalog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let accent = self
+        let theme_accent = self
             .account
             .upgrade()
             .map(|account| account.read(cx).accent())
-            .unwrap_or_default()
-            .color();
+            .unwrap_or_default();
+        let accent = theme_accent.color();
+        let import_accent = theme_accent.complementary_color();
         div()
             .flex()
             .flex_col()
@@ -808,6 +858,7 @@ impl Render for Catalog {
                         ]
                         .map(|(tab, id, label)| {
                             let active = self.tab == tab;
+                            let highlight_import = tab == Tab::Import && !active;
                             Button::new(id)
                                 .ghost()
                                 .accessibility_label(label)
@@ -817,6 +868,12 @@ impl Render for Catalog {
                                 .py_0()
                                 .rounded(px(15.0))
                                 .when(active, |button| button.bg(rgba((accent << 8) | 0x29)))
+                                .when(highlight_import, |button| {
+                                    button
+                                        .bg(rgba((import_accent << 8) | 0x29))
+                                        .border_1()
+                                        .border_color(rgba((import_accent << 8) | 0x99))
+                                })
                                 .child(
                                     div()
                                         .relative()
@@ -825,7 +882,11 @@ impl Render for Catalog {
                                         .items_center()
                                         .justify_center()
                                         .h_full()
-                                        .text_color(rgb(if active { HEADING } else { TEXT }))
+                                        .text_color(rgb(if active || highlight_import {
+                                            HEADING
+                                        } else {
+                                            TEXT
+                                        }))
                                         .child(label)
                                         .when(active, |item| {
                                             item.child(
@@ -839,9 +900,9 @@ impl Render for Catalog {
                                             )
                                         }),
                                 )
-                                .on_click(
-                                    cx.listener(move |this, _, _, cx| this.select_tab(tab, cx)),
-                                )
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.select_tab(tab, window, cx)
+                                }))
                         }),
                     )
                     .when(self.tab == Tab::Corporation, |toolbar| {
@@ -852,7 +913,7 @@ impl Render for Catalog {
                                 .disabled(self.loading)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.load(true, window, cx);
-                                    this.load_wiki_first_page(cx);
+                                    this.load_wiki_first_page(window, cx);
                                 })),
                         )
                     }),
@@ -978,45 +1039,151 @@ mod tests {
     }
 
     #[test]
-    fn search_continues_to_the_last_page_and_uses_the_current_query() {
+    fn opening_the_wiki_loads_through_the_last_page_and_discovers_categories() {
         let mut wiki = WikiCatalog::new();
-        let holders = BTreeMap::from([("surveyor".into(), "Ada".into())]);
+        let holders = BTreeMap::from([("omnisky".into(), "Ada".into())]);
         assert_eq!(wiki.begin_page(), Some(1));
-        assert!(!wiki.should_search_more(true));
-        assert_eq!(wiki.begin_page(), None);
         wiki.finish_page(1, wiki_page("Omnisky", "Cannon", true));
-        assert!(wiki.matches("Surveyor", &holders).is_empty());
-        assert_ne!(wiki.empty_status(true), "Aucun résultat.");
-        assert!(wiki.should_search_more(true));
-        assert!(!wiki.should_search_more(false));
-
-        assert_eq!(wiki.begin_page(), Some(2));
-        wiki.finish_page(2, wiki_page("Surveyor", "Radar", false));
-        wiki.only_owned = true;
-        assert_eq!(
-            wiki.matches(" RADAR ", &holders),
-            [(false, "surveyor".into(), 1)]
+        assert!(!wiki.should_load_more());
+        assert!(
+            !wiki
+                .categories
+                .iter()
+                .any(|category| category.as_ref() == "Radar")
         );
-        assert!(wiki.matches("cannon", &holders).is_empty());
-        assert_eq!(wiki.empty_status(true), "Aucun résultat.");
-        assert!(!wiki.should_search_more(true));
+        assert!(wiki.matches("Surveyor", None, &holders).is_empty());
+        assert_ne!(wiki.empty_status(), "Aucun résultat.");
+
+        wiki.load_all = true;
+        assert!(wiki.should_load_more());
+        assert_eq!(wiki.begin_page(), Some(2));
+        assert!(!wiki.should_load_more());
+        assert_eq!(wiki.begin_page(), None);
+        wiki.finish_page(2, wiki_page("Surveyor", "Radar", false));
+        assert_eq!(
+            wiki.categories
+                .iter()
+                .map(|category| category.as_ref())
+                .collect::<Vec<_>>(),
+            ["Cannon", "Radar"]
+        );
+        assert_eq!(wiki.matches("", None, &holders).len(), 2);
+        wiki.only_unowned = true;
+        assert_eq!(
+            wiki.matches(" survey ", Some("Radar"), &holders),
+            [(true, "surveyor".into(), 1)]
+        );
+        assert!(wiki.matches("", Some("Cannon"), &holders).is_empty());
+        assert!(wiki.matches("survey", Some("Cannon"), &holders).is_empty());
+        assert_eq!(wiki.empty_status(), "Aucun résultat.");
+        assert!(!wiki.should_load_more());
     }
 
     #[test]
     fn search_pauses_on_error_and_retries_the_same_page() {
         let mut wiki = WikiCatalog::new();
+        wiki.load_all = true;
         assert_eq!(wiki.begin_page(), Some(1));
         wiki.finish_page(1, wiki_page("Surveyor", "Radar", true));
         assert_eq!(wiki.begin_page(), Some(2));
         wiki.finish_page(2, Err("HTTP 503".into()));
-        assert_eq!(wiki.empty_status(true), "Recherche interrompue.");
-        assert!(!wiki.should_search_more(true));
-        assert_eq!(wiki.matches("Surveyor", &BTreeMap::new()).len(), 1);
+        assert_eq!(
+            wiki.empty_status(),
+            "Chargement du catalogue Wiki interrompu."
+        );
+        assert!(!wiki.should_load_more());
+        assert_eq!(wiki.matches("Surveyor", None, &BTreeMap::new()).len(), 1);
 
         assert_eq!(wiki.begin_page(), Some(2));
         assert!(wiki.error.is_none());
         wiki.finish_page(2, wiki_page("Surveyor-Lite", "Radar", false));
-        assert_eq!(wiki.matches("Surveyor", &BTreeMap::new()).len(), 2);
+        assert_eq!(wiki.matches("Surveyor", None, &BTreeMap::new()).len(), 2);
         assert_eq!(wiki.begin_page(), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires the Windows desktop"]
+    fn wiki_category_selection_survives_new_pages() {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::Duration,
+        };
+
+        use gpui_kit::{
+            AppContext, SharedString, WindowOptions,
+            component::theme::{Theme, ThemeMode},
+        };
+
+        use super::{Catalog, Connection, Tab};
+        use crate::backend::tests::fixture;
+
+        let (api, server) = fixture(Vec::new());
+        let finished = Arc::new(AtomicBool::new(false));
+        let completed = finished.clone();
+        gpui_kit::application()
+            .with_assets(gpui_kit::assets::Assets)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                Theme::change(ThemeMode::Dark, None, cx);
+                let api = Arc::new(api);
+                let (window, catalog) =
+                    gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                        let account = cx.new(|cx| Connection::new(window, cx));
+                        cx.new(|cx| {
+                            let mut catalog = Catalog::new(api, account.downgrade(), window, cx);
+                            catalog.tab = Tab::Wiki;
+                            catalog
+                        })
+                    })
+                    .unwrap();
+                let executor = cx.background_executor().clone();
+                cx.spawn(async move |cx| {
+                    executor.timer(Duration::from_millis(250)).await;
+                    cx.update(|cx| {
+                        cx.update_window(window, |_, window, cx| {
+                            catalog.update(cx, |catalog, cx| {
+                                catalog.finish_wiki_page(
+                                    1,
+                                    wiki_page("Zeta", "Radar", true),
+                                    window,
+                                    cx,
+                                );
+                                catalog.wiki_categories.update(cx, |select, cx| {
+                                    select.set_selected_value(
+                                        &SharedString::from("Radar"),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                                catalog.finish_wiki_page(
+                                    2,
+                                    wiki_page("Alpha", "Cannon", false),
+                                    window,
+                                    cx,
+                                );
+                                assert_eq!(
+                                    catalog
+                                        .wiki_categories
+                                        .read(cx)
+                                        .selected_value()
+                                        .map(|value| value.as_ref()),
+                                    Some("Radar")
+                                );
+                                assert_eq!(catalog.wiki.filtered.as_ref(), &[0]);
+                            });
+                        })
+                        .unwrap();
+                        completed.store(true, Ordering::Relaxed);
+                        cx.quit();
+                    });
+                })
+                .detach();
+            });
+        assert!(finished.load(Ordering::Relaxed));
+        assert!(server.join().unwrap().is_empty());
     }
 }

@@ -54,6 +54,16 @@ impl Accent {
             Self::Red => 0xff5d6c,
         }
     }
+
+    pub fn complementary_color(self) -> u32 {
+        let color = self.color();
+        let red = (color >> 16) & 0xff;
+        let green = (color >> 8) & 0xff;
+        let blue = color & 0xff;
+        // Rotate the hue by 180° while keeping saturation and brightness.
+        let sum = red.max(green).max(blue) + red.min(green).min(blue);
+        ((sum - red) << 16) | ((sum - green) << 8) | (sum - blue)
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]

@@ -84,12 +84,7 @@ impl Intro {
                     if let Some(intro) = shell.intro.take() {
                         intro.view.update(cx, |view, _| view.hide());
                     }
-                    shell.focused.focus(window, cx);
-                    shell.account.update(cx, |account, cx| {
-                        if account.member().is_none() {
-                            account.focus_token(window, cx);
-                        }
-                    });
+                    shell.focus_app(window, cx);
                     cx.notify();
                 });
             });

@@ -127,6 +127,8 @@ struct Shell {
     intro: Option<intro::Intro>,
     #[cfg(windows)]
     update: updates::State,
+    #[cfg(windows)]
+    startup_update: updates::StartupGate,
     page: Page,
     focused: FocusHandle,
     hovered: Option<usize>,
@@ -169,6 +171,8 @@ impl Shell {
             intro: None,
             #[cfg(windows)]
             update: updates::State::Idle,
+            #[cfg(windows)]
+            startup_update: updates::StartupGate::Open,
             page: Page::Dashboard,
             focused,
             hovered: None,
@@ -186,6 +190,17 @@ impl Shell {
             members_search,
             catalog: None,
             starfield: Starfield::new(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn focus_app(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focused.focus(window, cx);
+        if self.startup_update == updates::StartupGate::Open
+            && self.account.read(cx).member().is_none()
+        {
+            self.account
+                .update(cx, |account, cx| account.focus_token(window, cx));
         }
     }
 
@@ -323,7 +338,7 @@ impl Shell {
             catalog.update(cx, |catalog, cx| {
                 catalog.load(false, window, cx);
                 if page == Page::Blueprints {
-                    catalog.load_wiki_first_page(cx);
+                    catalog.load_wiki_first_page(window, cx);
                 }
             });
         }
@@ -445,21 +460,6 @@ impl Render for Shell {
                 .child(intro.view.clone())
                 .into_any_element();
         }
-        let member = self.account.read(cx).member().cloned();
-        #[cfg(windows)]
-        if matches!(self.update, updates::State::Installing) {
-            return div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(rgb(BACKGROUND))
-                .text_color(rgb(TEXT))
-                .child("Mise à jour prête. Fin des opérations en cours…")
-                .into_any_element();
-        }
-        #[cfg(windows)]
-        let update_panel = self.update_panel(member.is_none() || self.page == Page::Settings, cx);
         let root = div()
             .track_focus(&self.focused)
             .on_key_down(|event, window, cx| {
@@ -474,24 +474,27 @@ impl Render for Shell {
             .font_family("Rajdhani")
             .text_color(rgb(TEXT))
             .bg(rgb(BACKGROUND))
-            .child(self.starfield.render(window))
-            .when(member.is_none(), |root| {
-                root.child(div().relative().size_full().child(self.account.clone()))
-            })
-            .when_some(member, |root, member| {
-                root.child(self.workspace(member, cx)).child(
-                    div()
-                        .absolute()
-                        .bottom(px(18.0))
-                        .w_full()
-                        .flex()
-                        .justify_center()
-                        .child(self.dock(cx)),
-                )
-            });
+            .child(self.starfield.render(window));
         #[cfg(windows)]
-        let root = root.children(update_panel);
-        root.into_any_element()
+        if let Some(update_screen) = self.startup_update_screen(cx) {
+            return root.child(update_screen).into_any_element();
+        }
+        let member = self.account.read(cx).member().cloned();
+        root.when(member.is_none(), |root| {
+            root.child(div().relative().size_full().child(self.account.clone()))
+        })
+        .when_some(member, |root, member| {
+            root.child(self.workspace(member, cx)).child(
+                div()
+                    .absolute()
+                    .bottom(px(18.0))
+                    .w_full()
+                    .flex()
+                    .justify_center()
+                    .child(self.dock(cx)),
+            )
+        })
+        .into_any_element()
     }
 }
 
@@ -547,6 +550,17 @@ impl Shell {
                 || card().child("Chargement de Blueprints…").into_any_element(),
                 |catalog| catalog.clone().into_any_element(),
             ),
+            #[cfg(windows)]
+            Page::Settings => div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h_0()
+                .gap_3()
+                .child(self.update_settings(cx))
+                .child(self.account.clone())
+                .into_any_element(),
+            #[cfg(not(windows))]
             Page::Settings => self.account.clone().into_any_element(),
         };
         div()
@@ -642,10 +656,10 @@ fn main() {
                     #[cfg(windows)]
                     {
                         shell.intro = intro::Intro::start(window, cx);
-                        if updates::enabled() {
+                        if updates::automatic_updates_enabled() {
                             cx.background_spawn(async { updates::clean_downloads() })
                                 .detach();
-                            shell.check_for_update(false, cx);
+                            shell.check_for_update(false, window, cx);
                         }
                     }
                     shell

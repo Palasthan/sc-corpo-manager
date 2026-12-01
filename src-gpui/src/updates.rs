@@ -9,7 +9,6 @@ use std::{
 use async_channel::Sender;
 use gpui_kit::{
     component::button::{Button, ButtonVariants},
-    prelude::FluentBuilder,
     *,
 };
 use reqwest::{StatusCode, blocking::Client, redirect::Policy};
@@ -18,7 +17,10 @@ use semver::Version;
 use serde::Deserialize;
 use tempfile::NamedTempFile;
 
-use crate::{Shell, theme::card};
+use crate::{
+    Shell,
+    theme::{card, heading},
+};
 
 const REPO: &str = "Palasthan/sc-corpo-manager";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -64,13 +66,25 @@ pub(crate) enum State {
     Current,
     CheckFailed,
     Available(Package),
+    ReleasePage(String),
     Downloading(u8),
     DownloadFailed(Package, &'static str),
     Installing,
 }
 
-pub(crate) fn enabled() -> bool {
-    option_env!("CORPO_UPDATE_PUBLIC_KEY").is_some()
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StartupGate {
+    Open,
+    Update,
+    Warning,
+}
+
+pub(crate) fn automatic_updates_enabled() -> bool {
+    public_key().is_some()
+}
+
+fn public_key() -> Option<&'static str> {
+    option_env!("CORPO_UPDATE_PUBLIC_KEY").filter(|key| !key.is_empty())
 }
 
 fn client() -> reqwest::Result<Client> {
@@ -103,7 +117,12 @@ fn asset(version: &str, name: &str) -> String {
     format!("https://github.com/{REPO}/releases/download/v{version}/{name}")
 }
 
-fn check() -> Result<Option<Package>, ()> {
+enum UpdateOffer {
+    Signed(Package),
+    ReleasePage(String),
+}
+
+fn check() -> Result<Option<UpdateOffer>, ()> {
     let client = client().map_err(|_| ())?;
     let response = client
         .get(format!(
@@ -120,7 +139,10 @@ fn check() -> Result<Option<Package>, ()> {
     if release.draft || release.prerelease || !is_newer(VERSION, version)? {
         return Ok(None);
     }
-    let key = hex::decode(option_env!("CORPO_UPDATE_PUBLIC_KEY").ok_or(())?).map_err(|_| ())?;
+    let Some(key) = public_key() else {
+        return Ok(Some(UpdateOffer::ReleasePage(version.to_owned())));
+    };
+    let key = hex::decode(key).map_err(|_| ())?;
     let manifest = read_small(
         client
             .get(asset(version, MANIFEST))
@@ -135,7 +157,8 @@ fn check() -> Result<Option<Package>, ()> {
             .map_err(|_| ())?,
         64,
     )?;
-    verify_package(&key, &manifest, &signature, version).map(Some)
+    verify_package(&key, &manifest, &signature, version)
+        .map(|package| Some(UpdateOffer::Signed(package)))
 }
 
 fn read_small(response: reqwest::blocking::Response, limit: u64) -> Result<Vec<u8>, ()> {
@@ -271,8 +294,13 @@ pub(crate) fn clean_downloads() {
 }
 
 impl Shell {
-    pub(crate) fn check_for_update(&mut self, manual: bool, cx: &mut Context<Self>) {
-        if !enabled()
+    pub(crate) fn check_for_update(
+        &mut self,
+        manual: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if (!manual && !automatic_updates_enabled())
             || !matches!(
                 self.update,
                 State::Idle | State::Current | State::CheckFailed
@@ -280,18 +308,31 @@ impl Shell {
         {
             return;
         }
+        if !manual {
+            self.startup_update = StartupGate::Update;
+            self.focus_app(window, cx);
+        }
         self.update = State::Checking;
         let check = cx.background_spawn(async { check() });
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             let result = check.await;
-            let _ = view.update(cx, |shell, cx| {
-                shell.update = match result {
-                    Ok(Some(package)) => State::Available(package),
-                    Ok(None) if manual => State::Current,
-                    Err(()) if manual => State::CheckFailed,
-                    _ => State::Idle,
-                };
-                cx.notify();
+            let _ = cx.update(|window, cx| {
+                let _ = view.update(cx, |shell, cx| {
+                    shell.update = match result {
+                        Ok(Some(UpdateOffer::Signed(package))) => State::Available(package),
+                        Ok(Some(UpdateOffer::ReleasePage(version))) => State::ReleasePage(version),
+                        Ok(None) if manual => State::Current,
+                        Err(()) if manual => State::CheckFailed,
+                        _ => State::Idle,
+                    };
+                    if !manual && !matches!(shell.update, State::Available(_)) {
+                        shell.startup_update = StartupGate::Open;
+                        if shell.intro.is_none() {
+                            shell.focus_app(window, cx);
+                        }
+                    }
+                    cx.notify();
+                });
             });
         })
         .detach();
@@ -361,54 +402,149 @@ impl Shell {
         cx.notify();
     }
 
-    pub(crate) fn update_panel(&self, show_version: bool, cx: &mut Context<Self>) -> Option<Div> {
+    pub(crate) fn startup_update_screen(&self, cx: &Context<Self>) -> Option<Div> {
+        let panel = match (self.startup_update, &self.update) {
+            (_, State::Installing) => progress_card("Mise à jour prête. Fin des opérations en cours…"),
+            (StartupGate::Open, _) => return None,
+            (StartupGate::Warning, _) => card()
+                .child(heading("Continuer avec la version actuelle"))
+                .child(
+                    div().id("startup-update-warning").role(Role::Alert).child(
+                        "Certaines fonctionnalités peuvent ne pas fonctionner correctement avec cette version.",
+                    ),
+                )
+                .child("Tu peux effectuer la mise à jour à tout moment depuis l’onglet Paramètres.")
+                .child(
+                    div().flex().justify_end().child(
+                        Button::new("startup-update-continue")
+                            .primary()
+                            .label("Ouvrir Corpo Manager")
+                            .on_click(cx.listener(|shell, _, window, cx| {
+                                shell.startup_update = StartupGate::Open;
+                                shell.focus_app(window, cx);
+                                cx.notify();
+                            })),
+                    ),
+                ),
+            (StartupGate::Update, State::Checking) => progress_card("Recherche de mises à jour…"),
+            (StartupGate::Update, State::Downloading(percent)) => {
+                progress_card(format!("Téléchargement de la mise à jour · {percent} %"))
+            }
+            (StartupGate::Update, State::Available(package)) => Self::update_choice(
+                format!("Version {} disponible · Version installée {VERSION}", package.version),
+                "Mettre à jour",
+                cx,
+            ),
+            (StartupGate::Update, State::DownloadFailed(_, error)) => {
+                Self::update_choice(error.to_string(), "Réessayer", cx)
+            }
+            _ => return None,
+        };
+        Some(
+            div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .px_6()
+                .child(panel.w_full().max_w(px(520.)).gap_4().p_6()),
+        )
+    }
+
+    fn update_choice(message: String, action: &'static str, cx: &Context<Self>) -> Div {
+        card()
+            .child(heading("Mise à jour de Corpo Manager"))
+            .child(message)
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("startup-update-later")
+                            .ghost()
+                            .label("Plus tard")
+                            .on_click(cx.listener(|shell, _, window, cx| {
+                                shell.startup_update = StartupGate::Warning;
+                                shell.focus_app(window, cx);
+                                cx.notify();
+                            })),
+                    )
+                    .child(update_button("startup-update-install", action, cx)),
+            )
+    }
+
+    pub(crate) fn update_settings(&self, cx: &Context<Self>) -> Div {
         let (message, button) = match &self.update {
             State::Available(package) => (
                 format!("Version {} disponible", package.version),
-                Some(("Mettre à jour", true)),
+                Some(update_button("app-update", "Mettre à jour", cx)),
             ),
+            State::ReleasePage(version) => {
+                let url = format!("https://github.com/{REPO}/releases/tag/v{version}");
+                (
+                    format!("Version {version} disponible sur GitHub"),
+                    Some(
+                        Button::new("app-update-release")
+                            .primary()
+                            .label("Voir la version sur GitHub")
+                            .on_click(move |_, _, cx| cx.open_url(&url)),
+                    ),
+                )
+            }
             State::Downloading(percent) => (
                 format!("Téléchargement de la mise à jour · {percent} %"),
                 None,
             ),
-            State::DownloadFailed(_, error) => (error.to_string(), Some(("Réessayer", true))),
-            State::Checking if show_version => ("Recherche de mises à jour…".into(), None),
-            State::Current if show_version => (
+            State::DownloadFailed(_, error) => (
+                error.to_string(),
+                Some(update_button("app-update", "Réessayer", cx)),
+            ),
+            State::Checking => ("Recherche de mises à jour…".into(), None),
+            State::Current => (
                 format!("Version {VERSION} · À jour"),
-                Some(("Vérifier les mises à jour", false)),
+                Some(check_button("Vérifier les mises à jour", cx)),
             ),
-            State::CheckFailed if show_version => (
+            State::CheckFailed => (
                 "Vérification indisponible.".into(),
-                Some(("Réessayer", false)),
+                Some(check_button("Réessayer", cx)),
             ),
-            _ if show_version => (
+            _ => (
                 format!("Version {VERSION}"),
-                enabled().then_some(("Vérifier les mises à jour", false)),
+                Some(check_button("Vérifier les mises à jour", cx)),
             ),
-            _ => return None,
         };
-        Some(
-            card()
-                .absolute()
-                .right(px(24.))
-                .bottom(px(if show_version { 110. } else { 96. }))
-                .flex()
-                .items_center()
-                .gap_3()
-                .child(message)
-                .when_some(button, |panel, (label, install)| {
-                    panel.child(Button::new("app-update").primary().label(label).on_click(
-                        cx.listener(move |shell, _, _, cx| {
-                            if install {
-                                shell.download_update(cx);
-                            } else {
-                                shell.check_for_update(true, cx);
-                            }
-                        }),
-                    ))
-                }),
-        )
+        card()
+            .flex_shrink_0()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .child(div().child(heading("Mises à jour")).child(message))
+            .children(button)
     }
+}
+
+fn progress_card(message: impl Into<SharedString>) -> Div {
+    card().child(heading("Mise à jour de Corpo Manager")).child(
+        div()
+            .id("update-progress")
+            .role(Role::Status)
+            .child(message.into()),
+    )
+}
+
+fn update_button(id: &'static str, label: &'static str, cx: &Context<Shell>) -> Button {
+    Button::new(id)
+        .primary()
+        .label(label)
+        .on_click(cx.listener(|shell, _, _, cx| shell.download_update(cx)))
+}
+
+fn check_button(label: &'static str, cx: &Context<Shell>) -> Button {
+    Button::new("app-update-check")
+        .primary()
+        .label(label)
+        .on_click(cx.listener(|shell, _, window, cx| shell.check_for_update(true, window, cx)))
 }
 
 #[cfg(test)]
@@ -419,6 +555,83 @@ mod tests {
         rand::SystemRandom,
         signature::{Ed25519KeyPair, KeyPair},
     };
+
+    #[test]
+    #[ignore = "requires the Windows desktop and a temporary LOCALAPPDATA directory"]
+    fn deferring_at_startup_requires_acknowledgement_and_keeps_the_update() {
+        use super::{StartupGate, State};
+        use crate::{Shell, theme::Preferences};
+        use gpui_kit::{
+            AppContext, KeyUpEvent, Keystroke, PlatformInput, WindowOptions,
+            component::theme::{Theme, ThemeMode},
+        };
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            time::Duration,
+        };
+
+        assert!(Preferences::load().unwrap().endpoint.is_empty());
+        let finished = Arc::new(AtomicBool::new(false));
+        let completed = finished.clone();
+        gpui_kit::application()
+            .with_assets(gpui_kit::assets::Assets)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                Theme::change(ThemeMode::Dark, None, cx);
+                let mut view = None;
+                let (window, _) =
+                    gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                        let shell = cx.new(|cx| {
+                            let mut shell = Shell::new(window, cx);
+                            shell.startup_update = StartupGate::Update;
+                            shell.update = State::Available(Package {
+                                version: "999.0.0".into(),
+                                installer: String::new(),
+                                sha256: String::new(),
+                                size: 0,
+                            });
+                            shell
+                        });
+                        view = Some(shell.clone());
+                        shell
+                    })
+                    .unwrap();
+                let shell = view.unwrap();
+                let executor = cx.background_executor().clone();
+                cx.spawn(async move |cx| {
+                    for (before, after) in [
+                        (StartupGate::Update, StartupGate::Warning),
+                        (StartupGate::Warning, StartupGate::Open),
+                    ] {
+                        executor.timer(Duration::from_millis(250)).await;
+                        cx.update(|cx| {
+                            cx.update_window(window, |_, window, cx| {
+                                assert!(shell.read(cx).startup_update == before);
+                                window.focus_next(cx);
+                                let keystroke = Keystroke::parse("enter").unwrap();
+                                window.dispatch_keystroke(keystroke.clone(), cx);
+                                window.dispatch_event(
+                                    PlatformInput::KeyUp(KeyUpEvent { keystroke }),
+                                    cx,
+                                );
+                                assert!(shell.read(cx).startup_update == after);
+                                assert!(matches!(shell.read(cx).update, State::Available(_)));
+                            })
+                            .unwrap()
+                        });
+                    }
+                    cx.update(|cx| {
+                        completed.store(true, Ordering::Relaxed);
+                        cx.quit();
+                    });
+                })
+                .detach();
+            });
+        assert!(finished.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn only_a_newer_stable_version_is_offered() {

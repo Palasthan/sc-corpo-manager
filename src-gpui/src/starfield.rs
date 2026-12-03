@@ -1,9 +1,10 @@
 use std::{
+    cell::Cell,
     f32::consts::TAU,
     hash::{BuildHasher, RandomState},
     rc::Rc,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use gpui_kit::*;
@@ -14,10 +15,31 @@ use crate::theme::BACKGROUND;
 const STAR_COUNT: usize = 240;
 
 pub struct Starfield {
-    started: Instant,
+    clock: Rc<Cell<AnimationClock>>,
     random: RandomState,
     stars: Rc<[Star; STAR_COUNT]>,
     backdrop: Option<(Size<Pixels>, Arc<RenderImage>)>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct AnimationClock {
+    elapsed: Duration,
+    resumed_at: Option<Instant>,
+}
+
+impl AnimationClock {
+    fn elapsed(self, now: Instant) -> Duration {
+        self.elapsed + self.resumed_at.map_or(Duration::ZERO, |start| now - start)
+    }
+
+    fn set_running(&mut self, running: bool, now: Instant) -> bool {
+        if running == self.resumed_at.is_some() {
+            return false;
+        }
+        self.elapsed = self.elapsed(now);
+        self.resumed_at = running.then_some(now);
+        true
+    }
 }
 
 impl Starfield {
@@ -25,14 +47,22 @@ impl Starfield {
         let random = RandomState::new();
         let stars = Rc::new(std::array::from_fn(|index| Star::new(&random, index)));
         Self {
-            started: Instant::now(),
+            clock: Rc::new(Cell::new(AnimationClock::default())),
             random,
             stars,
             backdrop: None,
         }
     }
 
+    pub fn sync_animation(&self, window: &Window) -> bool {
+        let mut clock = self.clock.get();
+        let changed = clock.set_running(can_animate(window), Instant::now());
+        self.clock.set(clock);
+        changed
+    }
+
     pub fn render(&mut self, window: &mut Window) -> impl IntoElement + use<> {
+        self.sync_animation(window);
         let viewport = window.viewport_size();
         if viewport.width > px(0.0)
             && viewport.height > px(0.0)
@@ -50,18 +80,18 @@ impl Starfield {
         let backdrop = self.backdrop.as_ref().map(|(_, image)| image.clone());
         let stars = self.stars.clone();
         let random = self.random.clone();
-        let started = self.started;
+        let clock = self.clock.clone();
         canvas(
             |_, _, _| (),
             move |bounds, (), window, _| {
                 if let Some(image) = backdrop {
                     let _ = window.paint_image(bounds, bounds, 0.0.into(), image, 0, false);
                 }
-                let elapsed = started.elapsed().as_secs_f32();
+                let elapsed = clock.get().elapsed(Instant::now()).as_secs_f32();
                 for (index, star) in stars.iter().enumerate() {
                     star.paint(index, &random, bounds, elapsed, window);
                 }
-                if window.is_window_active() {
+                if can_animate(window) {
                     window.request_animation_frame();
                 }
             },
@@ -70,6 +100,27 @@ impl Starfield {
         .inset_0()
         .size_full()
     }
+}
+
+#[cfg(windows)]
+fn can_animate(window: &Window) -> bool {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsIconic};
+
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return false;
+    };
+    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
+        return false;
+    };
+    let hwnd = handle.hwnd.get() as _;
+    // Both Win32 calls only query the state of the main window.
+    unsafe { GetForegroundWindow() == hwnd && IsIconic(hwnd) == 0 }
+}
+
+#[cfg(not(windows))]
+fn can_animate(window: &Window) -> bool {
+    window.is_window_active() && window.is_visible()
 }
 
 struct Star {
@@ -207,4 +258,23 @@ fn render_backdrop(viewport: Size<Pixels>) -> RenderImage {
         Rgba([blue, green, red, 255])
     });
     RenderImage::new([Frame::new(image)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AnimationClock, Duration, Instant};
+
+    #[test]
+    fn animation_resumes_from_the_frozen_position() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut clock = AnimationClock::default();
+        assert!(clock.set_running(true, at(1)));
+        assert!(!clock.set_running(true, at(2)));
+        assert!(clock.set_running(false, at(3)));
+        assert!(!clock.set_running(false, at(5)));
+        assert_eq!(clock.elapsed(at(8)), Duration::from_secs(2));
+        assert!(clock.set_running(true, at(10)));
+        assert_eq!(clock.elapsed(at(11)), Duration::from_secs(3));
+    }
 }

@@ -5,6 +5,7 @@ use gpui_kit::{
     base::Disableable,
     component::{
         button::{Button, ButtonVariants},
+        checkbox::Checkbox,
         input::{Input, InputEvent, InputState},
     },
     prelude::FluentBuilder,
@@ -24,6 +25,8 @@ struct Session {
 
 pub struct Connection {
     preferences: Preferences,
+    pub(crate) blueprint_folder: String,
+    pub(crate) journal_status: Option<String>,
     preferences_error: Option<String>,
     backend_input: Entity<InputState>,
     backend_testing: bool,
@@ -69,6 +72,8 @@ impl Connection {
         });
         Self {
             preferences,
+            blueprint_folder: corpo_core::blueprint_import::blueprint_folder().unwrap_or_default(),
+            journal_status: None,
             preferences_error,
             backend_input,
             backend_testing: false,
@@ -81,6 +86,11 @@ impl Connection {
             _token_subscription: token_subscription,
             _backend_subscription: backend_subscription,
         }
+    }
+
+    pub fn watched_folder(&self) -> Option<String> {
+        (self.preferences.detect_blueprints && !self.blueprint_folder.is_empty())
+            .then(|| self.blueprint_folder.clone())
     }
 
     pub fn accent(&self) -> Accent {
@@ -520,6 +530,21 @@ impl Render for Connection {
                         .child(self.backend_settings(cx).flex_1())
                         .child(self.appearance(cx)),
                 )
+                .child(card().child(heading("Blueprints"))
+                    .child(Checkbox::new("settings-blueprint-monitor")
+                        .label("Détecter les blueprints acquis en jeu")
+                        .checked(self.preferences.detect_blueprints)
+                        .on_click(cx.listener(|this, checked, _, cx| {
+                            let mut prefs = this.preferences.clone();
+                            prefs.detect_blueprints = *checked;
+                            this.save_preferences(prefs);
+                            cx.notify();
+                        })))
+                    .when(self.preferences.detect_blueprints, |panel| {
+                        panel.child(muted(if self.blueprint_folder.is_empty() {
+                            "Choisis le dossier Star Citizen dans Blueprints → Importer depuis le jeu."
+                        } else { self.journal_status.as_deref().unwrap_or("Démarrage de la surveillance…") }))
+                    }))
                 .child(
                     api.diagnostics().render(
                         Button::new("reset-metrics")

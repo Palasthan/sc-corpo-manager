@@ -3,6 +3,7 @@
 mod backend;
 mod blueprint_detail;
 mod blueprint_import;
+mod blueprint_live;
 mod blueprint_wiki;
 mod blueprint_wishlist;
 mod blueprints;
@@ -145,6 +146,7 @@ struct Shell {
     planning: Option<Entity<Planning>>,
     members_search: Entity<InputState>,
     catalog: Option<Entity<Catalog>>,
+    live_blueprints: Option<Entity<blueprint_live::LiveBlueprints>>,
     starfield: Starfield,
 }
 
@@ -155,6 +157,12 @@ impl Shell {
         let account = cx.new(|cx| Connection::new(window, cx));
         cx.observe_in(&account, window, |shell, _, window, cx| {
             shell.sync_account(window, cx);
+        })
+        .detach();
+        cx.observe_window_activation(window, Self::sync_starfield)
+            .detach();
+        cx.observe_window_visibility(window, |shell, _, window, cx| {
+            shell.sync_starfield(window, cx);
         })
         .detach();
         account.update(cx, |account, cx| account.restore(window, cx));
@@ -189,7 +197,14 @@ impl Shell {
             planning: None,
             members_search,
             catalog: None,
+            live_blueprints: None,
             starfield: Starfield::new(),
+        }
+    }
+
+    fn sync_starfield(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.starfield.sync_animation(window) {
+            cx.notify();
         }
     }
 
@@ -226,6 +241,25 @@ impl Shell {
                 let account = self.account.downgrade();
                 let catalog = cx.new(|cx| Catalog::new(api.clone(), account.clone(), window, cx));
                 cx.observe(&catalog, |_, _, cx| cx.notify()).detach();
+                let live = cx.new(|cx| {
+                    blueprint_live::LiveBlueprints::new(
+                        self.account.clone(),
+                        api.clone(),
+                        window,
+                        cx,
+                    )
+                });
+                cx.subscribe_in(
+                    &live,
+                    window,
+                    |shell, _, _: &blueprint_import::Imported, window, cx| {
+                        if let Some(catalog) = &shell.catalog {
+                            catalog.update(cx, |catalog, cx| catalog.load(true, window, cx));
+                        }
+                    },
+                )
+                .detach();
+                self.live_blueprints = Some(live);
                 self.catalog = Some(catalog);
                 let data = cx.new(|_| Corporation::new(api, account.clone()));
                 self.planning = Some(cx.new(|cx| Planning::new(data.clone(), account.clone(), cx)));
@@ -233,6 +267,10 @@ impl Shell {
                 cx.observe(&data, |_, _, cx| cx.notify()).detach();
                 data.update(cx, |data, cx| data.visit(Some(View::Dashboard), cx));
                 self.corporation = Some(data);
+            }
+            let folder = self.account.read(cx).watched_folder();
+            if let Some(live) = &self.live_blueprints {
+                live.update(cx, |live, cx| live.watch(folder, cx));
             }
         } else {
             if self.page.has_sheet() && self.corporation.is_some() {
@@ -249,6 +287,7 @@ impl Shell {
             self.hangar_member = None;
             self.planning = None;
             self.catalog = None;
+            self.live_blueprints = None;
         }
         cx.notify();
     }
@@ -493,6 +532,9 @@ impl Render for Shell {
                     .justify_center()
                     .child(self.dock(cx)),
             )
+        })
+        .when_some(self.live_blueprints.clone(), |root, live| {
+            root.child(deferred(live).with_priority(12))
         })
         .into_any_element()
     }

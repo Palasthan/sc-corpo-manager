@@ -185,20 +185,7 @@ impl Detail {
     }
 
     fn ingredient(&self, index: usize, ingredient: &Ingredient, cx: &Context<Self>) -> Div {
-        let metadata = [
-            ingredient
-                .quantity
-                .map(|quantity| format!("{quantity} unité(s)")),
-            ingredient
-                .quantity_scu
-                .map(|quantity| format!("{quantity} SCU")),
-            (!ingredient.methods.is_empty())
-                .then(|| format!("Minage · {}", ingredient.methods.join(", "))),
-        ]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" · ");
+        let metadata = ingredient_metadata(ingredient);
         let expanded = self.expanded.contains(&index);
         div()
             .flex()
@@ -294,7 +281,24 @@ fn wiki_link(id: impl Into<ElementId>, label: &'static str, url: Url) -> Button 
         .on_click(move |_, _, cx| cx.open_url(url.as_str()))
 }
 
-fn resource(name: &str) -> String {
+pub(super) fn ingredient_metadata(ingredient: &Ingredient) -> String {
+    [
+        ingredient
+            .quantity
+            .map(|quantity| format!("{quantity} unité(s)")),
+        ingredient
+            .quantity_scu
+            .map(|quantity| format!("{quantity} SCU")),
+        (!ingredient.methods.is_empty())
+            .then(|| format!("Minage · {}", ingredient.methods.join(", "))),
+    ]
+    .into_iter()
+    .flatten()
+    .collect::<Vec<_>>()
+    .join(" · ")
+}
+
+pub(super) fn resource(name: &str) -> String {
     let mut label = name
         .replace("(Ore)", "(Minerai)")
         .replace("(Raw)", "(Brut)")

@@ -45,6 +45,18 @@ pub fn blueprint_folder() -> Result<String, String> {
         .map_err(|error| format!("Impossible de lire le dossier mémorisé : {error}"))
 }
 
+pub fn save_blueprint_folder(folder: &str) -> Result<(), String> {
+    inventory::find_live(Path::new(folder))?;
+    let root = storage::app_data_dir().map_err(|error| error.to_string())?;
+    storage::save_profile(
+        &root.join("profile.json"),
+        &storage::Profile {
+            folder: folder.into(),
+        },
+    )
+    .map_err(|error| format!("Impossible de mémoriser le dossier : {error}"))
+}
+
 pub fn scan_blueprints(
     folder: Option<&str>,
     report: impl Fn(String),
@@ -163,13 +175,23 @@ pub fn associate_blueprint(source: &str, target: &str, state: &ImportState) -> R
     if !session.pending.contains(source) {
         return Err("Cette recette ne figure plus parmi les recettes à identifier.".into());
     }
-    let name = session
-        .catalog
+    save_association(source, target, &session.catalog)?;
+    session.pending.remove(source);
+    Ok(())
+}
+
+pub fn save_association(
+    source: &str,
+    target: &str,
+    catalog: &inventory::Catalog,
+) -> Result<(), String> {
+    static WRITER: Mutex<()> = Mutex::new(());
+    let _writer = WRITER.lock().map_err(|_| "Associations indisponibles.")?;
+    let name = catalog
         .names
         .get(target)
         .ok_or("Choisis une recette du référentiel.")?;
-    let canonical = session
-        .catalog
+    let canonical = catalog
         .item_ids
         .iter()
         .find_map(|(id, item)| (item == name).then_some(id.as_str()))
@@ -180,7 +202,6 @@ pub fn associate_blueprint(source: &str, target: &str, state: &ImportState) -> R
     associations.insert(source.to_owned(), canonical.to_owned());
     inventory::write_cache(&path, &associations)
         .map_err(|error| format!("Impossible de mémoriser l’association : {error}"))?;
-    session.pending.remove(source);
     Ok(())
 }
 
@@ -193,20 +214,21 @@ pub fn prepare_blueprint_import(
         .lock()
         .map_err(|_| "Session d’analyse indisponible.")?;
     let session = guard.as_ref().ok_or("Charge d’abord le référentiel.")?;
-    prepare_payload(session, keys)
+    prepare_payload(&session.catalog, keys)
 }
 
-fn prepare_payload(session: &ImportSession, keys: &[String]) -> Result<serde_json::Value, String> {
+pub fn prepare_payload(
+    catalog: &inventory::Catalog,
+    keys: &[String],
+) -> Result<serde_json::Value, String> {
     let recipes = keys
         .iter()
         .map(|key| {
-            let name = session
-                .catalog
+            let name = catalog
                 .names
                 .get(key)
                 .ok_or("Une recette sélectionnée ne fait plus partie de l’analyse. Relance l’analyse des journaux.")?;
-            let category = session
-                .catalog
+            let category = catalog
                 .categories
                 .get(key)
                 .map_or("", String::as_str);
@@ -237,11 +259,11 @@ mod tests {
             pending: BTreeSet::new(),
         };
         assert_eq!(
-            prepare_payload(&session, &selection).unwrap(),
+            prepare_payload(&session.catalog, &selection).unwrap(),
             json!({
                 "version": 2, "blueprints": [{ "name": "Surveyor", "category": "Radar" }],
             })
         );
-        assert!(prepare_payload(&session, &["undetected variant".into()]).is_err());
+        assert!(prepare_payload(&session.catalog, &["undetected variant".into()]).is_err());
     }
 }

@@ -66,11 +66,22 @@ impl Accent {
     }
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub accent: Accent,
     pub endpoint: String,
+    pub detect_blueprints: bool,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            accent: Accent::default(),
+            endpoint: String::new(),
+            detect_blueprints: true,
+        }
+    }
 }
 
 impl Preferences {

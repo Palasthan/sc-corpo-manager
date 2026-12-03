@@ -2,6 +2,7 @@
 logs
 *.log
 !src-core/tests/fixtures/**/*.log
+audit/
 
 # Rust build outputs
 /target/

@@ -482,12 +482,19 @@ pub(crate) mod tests {
     use super::*;
 
     pub(crate) fn fixture(responses: Vec<Value>) -> (Authenticated, JoinHandle<Vec<Value>>) {
+        fixture_with_timeout(responses, Duration::from_secs(5))
+    }
+
+    pub(crate) fn fixture_with_timeout(
+        responses: Vec<Value>,
+        timeout: Duration,
+    ) -> (Authenticated, JoinHandle<Vec<Value>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let server = thread::spawn(move || {
             responses.into_iter().map(|response| {
-                let deadline = Instant::now() + Duration::from_secs(5);
+                let deadline = Instant::now() + timeout;
                 let mut stream = loop {
                     match listener.accept() {
                         Ok((stream, _)) => break stream,

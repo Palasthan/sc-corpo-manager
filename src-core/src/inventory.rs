@@ -401,14 +401,14 @@ fn index_translations<'a>(
     }
 }
 
-struct Localizations<'a> {
+pub(crate) struct Localizations<'a> {
     markers: Regex,
     patterns: Vec<Regex>,
     translations: TranslationIndex<'a>,
     fallback: TranslationIndex<'a>,
 }
 
-fn read_localizations<'a>(
+pub(crate) fn read_localizations<'a>(
     root: &Path,
     english_labels: &'a Labels,
     catalog: &'a Catalog,
@@ -532,7 +532,7 @@ fn canonical_recipe(
     Some(candidate.to_owned())
 }
 
-fn current_log(root: &Path) -> PathBuf {
+pub(crate) fn current_log(root: &Path) -> PathBuf {
     let lowercase = root.join("game.log");
     let uppercase = root.join("Game.log");
     if !lowercase.is_file() && uppercase.is_file() {
@@ -549,7 +549,14 @@ pub fn find_live(folder: &Path) -> Result<PathBuf, String> {
         folder.join("StarCitizen").join("LIVE"),
     ]
     .into_iter()
-    .find(|path| current_log(path).is_file() || path.join("logbackups").is_dir())
+    .find(|path| {
+        current_log(path).is_file()
+            || path.join("logbackups").is_dir()
+            || (path.is_dir()
+                && path
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("LIVE")))
+    })
     .ok_or_else(|| {
         "Choisis StarCitizen ou son dossier LIVE, qui contient game.log ou logbackups.".into()
     })
@@ -571,6 +578,30 @@ pub struct Scan {
     pub unidentified: BTreeMap<String, UnidentifiedRecipe>,
 }
 
+pub(crate) fn notification(
+    bytes: &[u8],
+    localizations: &Localizations<'_>,
+) -> Result<Option<String>, ()> {
+    let contents = String::from_utf8_lossy(bytes);
+    let line = contents.trim_start_matches('\u{feff}');
+    if !localizations.markers.is_match(line) || ECHO.is_match(line) {
+        return Ok(None);
+    }
+    let name = line
+        .ends_with('\n')
+        .then(|| NOTICE.captures(line))
+        .flatten()
+        .and_then(|notice| {
+            let message = HUD_TAG.replace_all(notice.get(1)?.as_str(), "");
+            let matched = localizations
+                .patterns
+                .iter()
+                .find_map(|pattern| pattern.captures(message.trim()))?;
+            clean_label(&recipe_name(matched.name("name")?.as_str()), 240, true).ok()
+        });
+    name.map(Some).ok_or(())
+}
+
 fn read_log(
     path: &Path,
     localizations: &Localizations<'_>,
@@ -586,34 +617,33 @@ fn read_log(
             break;
         }
         line_number += 1;
-        let contents = String::from_utf8_lossy(&buffer);
-        let line = contents.trim_start_matches('\u{feff}');
-        if !localizations.markers.is_match(line) || ECHO.is_match(line) {
-            continue;
-        }
-        let name = line
-            .ends_with('\n')
-            .then(|| NOTICE.captures(line))
-            .flatten()
-            .and_then(|notice| {
-                let message = HUD_TAG.replace_all(notice.get(1)?.as_str(), "");
-                let matched = localizations
-                    .patterns
-                    .iter()
-                    .find_map(|pattern| pattern.captures(message.trim()))?;
-                clean_label(&recipe_name(matched.name("name")?.as_str()), 240, true).ok()
-            });
-        if let Some(name) = name {
-            acquisitions.push(UnidentifiedRecipe {
+        match notification(&buffer, localizations) {
+            Ok(Some(name)) => acquisitions.push(UnidentifiedRecipe {
                 name,
                 source: path.to_owned(),
                 line: line_number,
-            });
-        } else {
-            *unknown += 1;
+            }),
+            Ok(None) => {}
+            Err(()) => *unknown += 1,
         }
     }
     Ok(())
+}
+
+pub(crate) fn resolve_recipe(
+    name: &str,
+    catalog: &Catalog,
+    localizations: &Localizations<'_>,
+    associations: &Associations,
+) -> Option<String> {
+    canonical_recipe(name, catalog, localizations).or_else(|| {
+        let target = associations.get(&recipe_key(name))?;
+        catalog
+            .item_ids
+            .get(target)
+            .or_else(|| catalog.names.get(target))
+            .cloned()
+    })
 }
 
 pub fn scan(
@@ -678,15 +708,7 @@ pub fn scan(
     let mut seen = HashSet::new();
     for acquisition in acquisitions {
         let key = recipe_key(&acquisition.name);
-        let canonical =
-            canonical_recipe(&acquisition.name, catalog, &localizations).or_else(|| {
-                let target = associations.get(&key)?;
-                catalog
-                    .item_ids
-                    .get(target)
-                    .or_else(|| catalog.names.get(target))
-                    .cloned()
-            });
+        let canonical = resolve_recipe(&acquisition.name, catalog, &localizations, associations);
         if let Some(name) = canonical {
             if seen.insert(recipe_key(&name)) {
                 result.recipes.push(name);

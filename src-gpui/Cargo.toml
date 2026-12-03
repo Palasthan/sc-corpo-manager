@@ -1,6 +1,6 @@
 [package]
 name = "corpo-manager"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 publish = false
 
@@ -23,9 +23,11 @@ uuid = { version = "1", features = ["serde", "v4"] }
 gpui-webview = "=0.11.0"
 hex = "0.4"
 rand = "0.9"
+raw-window-handle = "0.6"
 ring = "0.17"
 semver = "1"
 tempfile = "3"
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Media_Audio"] }
 wry = { package = "lb-wry", version = "0.53.3" }
 
 [dev-dependencies]

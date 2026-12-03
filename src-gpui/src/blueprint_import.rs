@@ -112,6 +112,16 @@ impl BlueprintImport {
             let _ = cx.update(|window, cx| {
                 let _ = view.update(cx, |this, cx| {
                     if let Some(path) = selected {
+                        let folder = path.to_string_lossy().into_owned();
+                        match blueprint_import::save_blueprint_folder(&folder) {
+                            Ok(()) => {
+                                let _ = this.account.update(cx, |account, cx| {
+                                    account.blueprint_folder = folder;
+                                    cx.notify();
+                                });
+                            }
+                            Err(error) => this.error = Some(error),
+                        }
                         this.folder.update(cx, |input, cx| {
                             input.set_value(path.to_string_lossy().into_owned(), window, cx)
                         });
@@ -139,6 +149,7 @@ impl BlueprintImport {
         self.progress = Some("Préparation de l’analyse…".into());
         let state = self.state.clone();
         let (progress, updates) = async_channel::unbounded();
+        let scanned_folder = folder.clone();
         let task = cx.background_spawn(async move {
             blueprint_import::scan_blueprints(
                 read_logs.then_some(folder.as_str()),
@@ -164,6 +175,12 @@ impl BlueprintImport {
                     this.progress = None;
                     match result {
                         Ok(analysis) => {
+                            if read_logs && analysis.profile_warning.is_none() {
+                                let _ = this.account.update(cx, |account, cx| {
+                                    account.blueprint_folder = scanned_folder;
+                                    cx.notify();
+                                });
+                            }
                             this.status = Some(if read_logs {
                                 format!("Journaux lus · {} — Recettes reconnues · {} — Notifications non reconnues · {}",
                                     analysis.files_read, analysis.recipes.len(), analysis.unknown)

@@ -1224,8 +1224,10 @@ name = "corpo-core"
 version = "0.1.0"
 dependencies = [
  "flate2",
+ "notify",
  "regex",
  "reqwest",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",
@@ -1234,7 +1236,7 @@ dependencies = [
 
 [[package]]
 name = "corpo-manager"
-version = "0.2.1"
+version = "0.3.0"
 dependencies = [
  "async-channel 2.5.0",
  "corpo-core",
@@ -1248,6 +1250,7 @@ dependencies = [
  "jiff",
  "lb-wry",
  "rand 0.9.5",
+ "raw-window-handle",
  "reqwest",
  "rfd",
  "ring",
@@ -1257,6 +1260,7 @@ dependencies = [
  "tempfile",
  "unicode-normalization",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

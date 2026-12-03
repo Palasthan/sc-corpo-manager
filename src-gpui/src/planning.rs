@@ -265,11 +265,31 @@ impl Render for Planning {
             .min_h_0()
             .gap_3()
             .overflow_y_scroll()
-            .child(muted(format!(
-                "{} – {}",
-                day_label(self.week),
-                day_label(shift_day(self.week, 6))
-            )))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .gap_2()
+                    .child(muted(format!(
+                        "{} – {}",
+                        day_label(self.week),
+                        day_label(shift_day(self.week, 6))
+                    )))
+                    .child(
+                        Button::new("planning-refresh")
+                            .ghost()
+                            .label(if data.reading {
+                                "Actualisation…"
+                            } else {
+                                "Actualiser"
+                            })
+                            .disabled(busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.corporation.update(cx, |data, cx| data.load(true, cx))
+                            })),
+                    ),
+            )
             .child(
                 div()
                     .flex()
@@ -307,17 +327,6 @@ impl Render for Planning {
                     .iter()
                     .map(|error| data_error("planning-error", error.clone())),
             )
-            .when(data.error.is_some(), |page| {
-                page.child(
-                    Button::new("planning-refresh")
-                        .ghost()
-                        .label("Actualiser le planning")
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.corporation.update(cx, |data, cx| data.load(true, cx))
-                        })),
-                )
-            })
             .when(data.reading && operations.is_empty(), |page| {
                 page.child(muted("Chargement du calendrier…"))
             })

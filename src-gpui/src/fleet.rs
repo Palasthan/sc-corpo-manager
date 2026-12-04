@@ -311,16 +311,16 @@ impl Fleet {
     }
 
     fn confirm_delete(&self, ship: &Ship, window: &mut Window, cx: &mut Context<Self>) {
-        let answer = window.prompt(
-            PromptLevel::Warning,
+        let answer = crate::confirmation::confirm(
+            window,
+            cx,
             "Supprimer ce vaisseau ?",
             Some(&ship.name),
-            &["Annuler", "Supprimer"],
-            cx,
+            crate::confirmation::Action::Delete,
         );
         let id = ship.id.clone();
         cx.spawn(async move |view, cx| {
-            if matches!(answer.await, Ok(1)) {
+            if answer.recv().await.is_ok() {
                 let _ = view.update(cx, |this, cx| this.change(ShipChange::Delete(id), cx));
             }
         })

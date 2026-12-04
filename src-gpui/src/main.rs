@@ -4,9 +4,11 @@ mod backend;
 mod blueprint_detail;
 mod blueprint_import;
 mod blueprint_live;
+mod blueprint_quality;
 mod blueprint_wiki;
 mod blueprint_wishlist;
 mod blueprints;
+mod confirmation;
 mod connection;
 mod corporation;
 mod dashboard;
@@ -130,6 +132,8 @@ struct Shell {
     update: updates::State,
     #[cfg(windows)]
     startup_update: updates::StartupGate,
+    #[cfg(windows)]
+    release_notes: Option<updates::ReleaseNotes>,
     page: Page,
     focused: FocusHandle,
     hovered: Option<usize>,
@@ -181,6 +185,8 @@ impl Shell {
             update: updates::State::Idle,
             #[cfg(windows)]
             startup_update: updates::StartupGate::Open,
+            #[cfg(windows)]
+            release_notes: None,
             page: Page::Dashboard,
             focused,
             hovered: None,
@@ -209,7 +215,7 @@ impl Shell {
     }
 
     #[cfg(windows)]
-    fn focus_app(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn focus_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focused.focus(window, cx);
         if self.startup_update == updates::StartupGate::Open
             && self.account.read(cx).member().is_none()
@@ -217,6 +223,7 @@ impl Shell {
             self.account
                 .update(cx, |account, cx| account.focus_token(window, cx));
         }
+        self.show_release_notes(window, cx);
     }
 
     fn sync_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -703,6 +710,7 @@ fn main() {
                                 .detach();
                             shell.check_for_update(false, window, cx);
                         }
+                        shell.load_release_notes(window, cx);
                     }
                     shell
                 })

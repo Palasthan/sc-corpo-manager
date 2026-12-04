@@ -1,9 +1,11 @@
 use std::collections::HashSet;
 
 use gpui_kit::{
+    base::Disableable,
     component::{
         Placement, WindowExt,
         button::{Button, ButtonVariants},
+        slider::{Slider, SliderState, SliderValue},
     },
     prelude::FluentBuilder,
     *,
@@ -12,6 +14,7 @@ use reqwest::Url;
 use uuid::Uuid;
 
 use crate::{
+    blueprint_quality::{Effect, Group, Modifier},
     blueprint_wiki::{self, Ingredient, Location, Recipe},
     dashboard::{data_error, muted},
     theme::{card, heading},
@@ -24,16 +27,12 @@ pub(super) fn open(name: &str, id: Option<Uuid>, holders: &str, window: &mut Win
         let request = cx.background_spawn(async move { blueprint_wiki::recipe(&name, id) });
         cx.spawn(async move |view: WeakEntity<Detail>, cx| {
             let result = request.await;
-            let _ = view.update(cx, |detail, cx| {
-                detail.result = Some(result);
-                cx.notify();
-            });
+            let _ = view.update(cx, |detail, cx| detail.set_result(result, cx));
         })
         .detach();
         Detail {
-            result: None,
             holders: holders.to_owned(),
-            expanded: HashSet::new(),
+            ..Detail::default()
         }
     });
     window.open_sheet_at(Placement::Right, cx, move |sheet, _, _| {
@@ -44,10 +43,14 @@ pub(super) fn open(name: &str, id: Option<Uuid>, holders: &str, window: &mut Win
     });
 }
 
+#[derive(Default)]
 struct Detail {
     result: Option<Result<Option<Recipe>, String>>,
     holders: String,
     expanded: HashSet<usize>,
+    materials: Vec<Ingredient>,
+    selected: Vec<bool>,
+    sliders: Vec<Entity<SliderState>>,
 }
 
 impl Render for Detail {
@@ -76,6 +79,29 @@ impl Render for Detail {
 }
 
 impl Detail {
+    fn set_result(&mut self, result: Result<Option<Recipe>, String>, cx: &mut Context<Self>) {
+        if let Ok(Some(recipe)) = &result {
+            self.materials = materials(recipe);
+            self.selected = recipe.quality.initial_selection();
+            self.sliders = (0..self.materials.len())
+                .map(|index| {
+                    let initial = f32::from(baseline(recipe, index));
+                    let slider = cx.new(|_| {
+                        SliderState::new()
+                            .min(0.)
+                            .max(1000.)
+                            .step(1.)
+                            .default_value(initial)
+                    });
+                    cx.observe(&slider, |_, _, cx| cx.notify()).detach();
+                    slider
+                })
+                .collect();
+        }
+        self.result = Some(result);
+        cx.notify();
+    }
+
     fn recipe(&self, recipe: &Recipe, cx: &Context<Self>) -> Div {
         div()
             .flex()
@@ -115,6 +141,9 @@ impl Detail {
                             }),
                     ),
             )
+            .when(!self.materials.is_empty(), |detail| {
+                detail.child(self.materials_card(recipe, cx))
+            })
             .child(
                 card()
                     .child(heading("Où obtenir le blueprint"))
@@ -171,22 +200,259 @@ impl Detail {
                             }),
                     ),
             )
-            .when(!recipe.ingredients.is_empty(), |detail| {
-                detail.child(
-                    card().child(heading("Matériaux nécessaires")).children(
-                        recipe
-                            .ingredients
-                            .iter()
-                            .enumerate()
-                            .map(|(index, ingredient)| self.ingredient(index, ingredient, cx)),
+    }
+
+    fn materials_card(&self, recipe: &Recipe, cx: &Context<Self>) -> Div {
+        let qualities: Vec<_> = self
+            .sliders
+            .iter()
+            .map(|slider| match slider.read(cx).value() {
+                SliderValue::Single(value) => value as u16,
+                SliderValue::Range(..) => 500,
+            })
+            .collect();
+        let is_modified = qualities
+            .iter()
+            .enumerate()
+            .any(|(index, &value)| value != baseline(recipe, index));
+        let groups: Vec<_> = recipe.quality.choice_groups().collect();
+        let groups_complete = groups
+            .iter()
+            .all(|group| self.group_count(group) == group.required_count);
+        let has_effects = recipe
+            .quality
+            .slots
+            .iter()
+            .any(|slot| !slot.modifiers.is_empty());
+        card()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(heading("Matériaux nécessaires"))
+                    .child(
+                        Button::new("reset-blueprint-quality")
+                            .ghost()
+                            .label("Réinitialiser les qualités")
+                            .disabled(!is_modified)
+                            .on_click(cx.listener(|detail, _, window, cx| {
+                                let Some(Ok(Some(recipe))) = &detail.result else {
+                                    return;
+                                };
+                                for (index, slider) in detail.sliders.iter().enumerate() {
+                                    slider.update(cx, |slider, cx| {
+                                        slider.set_value(
+                                            f32::from(baseline(recipe, index)),
+                                            window,
+                                            cx,
+                                        )
+                                    });
+                                }
+                                cx.notify();
+                            })),
                     ),
+            )
+            .when(has_effects, |panel| {
+                let summary = div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(heading("Statistiques simulées").text_sm());
+                panel.child(if groups_complete {
+                    summary.children(recipe.quality.summary(&qualities, &self.selected).map(
+                        |(modifier, effect)| {
+                            effect_line(
+                                modifier,
+                                effect,
+                                recipe.base_stats.get(modifier.key()).copied(),
+                            )
+                        },
+                    ))
+                } else {
+                    summary.child(muted(
+                        "Complète les choix de matériaux pour calculer le résultat.",
+                    ))
+                })
+            })
+            .children(
+                self.materials
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| {
+                        !groups
+                            .iter()
+                            .any(|group| group.aspect_indexes.contains(index))
+                    })
+                    .map(|(index, _)| self.material_row(index, qualities[index], recipe, None, cx)),
+            )
+            .children(groups.into_iter().map(|group| {
+                let selected_count = self.group_count(group);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        heading(format!(
+                            "{} · {selected_count} / {} sélectionné(s)",
+                            group.display_name, group.required_count
+                        ))
+                        .text_sm(),
+                    )
+                    .children(group.aspect_indexes.iter().map(|&index| {
+                        self.material_row(index, qualities[index], recipe, Some(group), cx)
+                    }))
+            }))
+    }
+
+    fn group_count(&self, group: &Group) -> usize {
+        group
+            .aspect_indexes
+            .iter()
+            .filter(|&&index| self.selected[index])
+            .count()
+    }
+
+    fn material_row(
+        &self,
+        index: usize,
+        quality: u16,
+        recipe: &Recipe,
+        group: Option<&Group>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let ingredient = &self.materials[index];
+        let slot = recipe.quality.slots.get(index);
+        let selected = self.selected.get(index).copied().unwrap_or(true);
+        let quality_label = slot.filter(|slot| !slot.name.is_empty()).map_or_else(
+            || format!("Qualité · {}", ingredient.name),
+            |slot| format!("Qualité · {} · {}", slot.name, ingredient.name),
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .border_t_1()
+            .border_color(rgba(crate::theme::BORDER))
+            .pt_2()
+            .when_some(slot.filter(|slot| !slot.name.is_empty()), |row, slot| {
+                row.child(muted(slot.name.clone()).text_sm())
+            })
+            .child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .items_start()
+                    .child(self.ingredient(ingredient).flex_1().min_w_0())
+                    .child(
+                        div()
+                            .w(px(144.))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .text_sm()
+                                    .child("Qualité")
+                                    .child(format!("{quality}")),
+                            )
+                            .child(
+                                Slider::new(&self.sliders[index])
+                                    .w_full()
+                                    .disabled(!selected)
+                                    .accessibility_label(quality_label),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_between()
+                                    .text_xs()
+                                    .child(muted("0"))
+                                    .child(muted("1 000")),
+                            ),
+                    ),
+            )
+            .when_some(group, |row, group| {
+                let max_reached = self.group_count(group) >= group.required_count;
+                row.child(
+                    Button::new(("choose-blueprint-material", index))
+                        .ghost()
+                        .label(if selected { "Sélectionné" } else { "Choisir" })
+                        .disabled(if group.required_count == 1 {
+                            selected
+                        } else {
+                            !selected && max_reached
+                        })
+                        .on_click(
+                            cx.listener(move |detail, _, _, cx| detail.toggle_material(index, cx)),
+                        ),
+                )
+            })
+            .when(selected, |row| match slot {
+                Some(slot) if !slot.modifiers.is_empty() => {
+                    row.children(slot.modifiers.iter().map(|modifier| {
+                        effect_line(modifier, modifier.effect(slot.baseline(), quality), None)
+                    }))
+                }
+                _ => row.child(muted("Effet non disponible").text_sm()),
+            })
+            .when(!ingredient.locations.is_empty(), |row| {
+                let expanded = self.expanded.contains(&index);
+                let marker = if expanded { "▾" } else { "▸" };
+                row.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .child(
+                            Button::new(("blueprint-mining-locations", index))
+                                .ghost()
+                                .label(format!(
+                                    "{marker} Où miner ({} lieux)",
+                                    ingredient.locations.len()
+                                ))
+                                .on_click(cx.listener(move |detail, _, _, cx| {
+                                    if !detail.expanded.remove(&index) {
+                                        detail.expanded.insert(index);
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .when(expanded, |locations| {
+                            locations
+                                .children(ingredient.locations.iter().take(8).map(mining_location))
+                        }),
                 )
             })
     }
 
-    fn ingredient(&self, index: usize, ingredient: &Ingredient, cx: &Context<Self>) -> Div {
+    fn toggle_material(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(Ok(Some(recipe))) = &self.result else {
+            return;
+        };
+        let Some(group) = recipe
+            .quality
+            .choice_groups()
+            .find(|group| group.aspect_indexes.contains(&index))
+        else {
+            return;
+        };
+        if group.required_count == 1 {
+            for &option in &group.aspect_indexes {
+                self.selected[option] = option == index;
+            }
+        } else if self.selected[index] || self.group_count(group) < group.required_count {
+            self.selected[index] = !self.selected[index];
+        }
+        cx.notify();
+    }
+
+    fn ingredient(&self, ingredient: &Ingredient) -> Div {
         let metadata = ingredient_metadata(ingredient);
-        let expanded = self.expanded.contains(&index);
         div()
             .flex()
             .gap_2()
@@ -217,26 +483,6 @@ impl Detail {
                     })
                     .when(!ingredient.tags.is_empty(), |row| {
                         row.child(muted(format!("Tags · {}", ingredient.tags.join(", "))).text_sm())
-                    })
-                    .when(!ingredient.locations.is_empty(), |row| {
-                        let marker = if expanded { "▾" } else { "▸" };
-                        row.child(
-                            Button::new(("blueprint-mining-locations", index))
-                                .ghost()
-                                .label(format!(
-                                    "{marker} Où miner ({} lieux)",
-                                    ingredient.locations.len()
-                                ))
-                                .on_click(cx.listener(move |detail, _, _, cx| {
-                                    if !detail.expanded.remove(&index) {
-                                        detail.expanded.insert(index);
-                                    }
-                                    cx.notify();
-                                })),
-                        )
-                        .when(expanded, |row| {
-                            row.children(ingredient.locations.iter().take(8).map(mining_location))
-                        })
                     }),
             )
     }
@@ -272,6 +518,240 @@ fn mining_location(location: &Location) -> Div {
         .when(!description.is_empty(), |line| {
             line.child(muted(description))
         })
+}
+
+fn baseline(recipe: &Recipe, index: usize) -> u16 {
+    recipe
+        .quality
+        .slots
+        .get(index)
+        .map_or(500, |slot| slot.baseline())
+}
+
+fn materials(recipe: &Recipe) -> Vec<Ingredient> {
+    let mut matched = HashSet::new();
+    let mut materials: Vec<_> = recipe
+        .quality
+        .slots
+        .iter()
+        .map(|slot| {
+            let name = slot.input["name"].as_str().unwrap_or(&slot.name);
+            let source_id = slot.input["uuid"]
+                .as_str()
+                .and_then(|id| Uuid::parse_str(id).ok());
+            let exact = recipe
+                .ingredients
+                .iter()
+                .enumerate()
+                .find(|(_, ingredient)| source_id.is_some() && ingredient.source_id == source_id);
+            let found = exact.or_else(|| {
+                recipe
+                    .ingredients
+                    .iter()
+                    .enumerate()
+                    .find(|(_, ingredient)| recipe_name_matches(name, &ingredient.name))
+            });
+            let mut ingredient = found.map_or_else(
+                || Ingredient {
+                    name: if name.is_empty() {
+                        "Matériau".into()
+                    } else {
+                        name.into()
+                    },
+                    ..Ingredient::default()
+                },
+                |(index, ingredient)| {
+                    matched.insert(index);
+                    ingredient.clone()
+                },
+            );
+            let quantity = slot.input["quantity"].as_f64();
+            let quantity_scu = slot.input["quantity_scu"].as_f64();
+            if quantity.is_some() || quantity_scu.is_some() {
+                ingredient.quantity = quantity;
+                ingredient.quantity_scu = quantity_scu;
+            }
+            ingredient
+        })
+        .collect();
+    materials.extend(
+        recipe
+            .ingredients
+            .iter()
+            .enumerate()
+            .filter(|(index, ingredient)| {
+                !matched.contains(index)
+                    && !matched.iter().any(|&matched_index| {
+                        let other = &recipe.ingredients[matched_index];
+                        ingredient.source_id.is_some() && ingredient.source_id == other.source_id
+                    })
+            })
+            .map(|(_, ingredient)| ingredient.clone()),
+    );
+    materials
+}
+
+fn recipe_name_matches(left: &str, right: &str) -> bool {
+    !left.is_empty() && blueprint_wiki::normalized(left) == blueprint_wiki::normalized(right)
+}
+
+fn effect_line(
+    modifier: &Modifier,
+    effect: Option<Effect>,
+    reference: Option<(f64, &'static str)>,
+) -> Div {
+    let mut color = crate::theme::MUTED;
+    let value = match effect.and_then(|effect| {
+        let variation = if effect.additive {
+            effect.current - effect.baseline
+        } else {
+            effect.percent()?
+        };
+        Some((effect, variation))
+    }) {
+        Some((effect, variation)) => {
+            let rounded = (variation * 100.).round() / 100.;
+            color = match (modifier.direction(), rounded) {
+                ("higher", value) if value > 0. => 0x67dca0,
+                ("lower", value) if value < 0. => 0x67dca0,
+                ("higher", value) if value < 0. => 0xff7787,
+                ("lower", value) if value > 0. => 0xff7787,
+                _ => color,
+            };
+            let sign = if rounded > 0. {
+                "+"
+            } else if rounded < 0. {
+                "−"
+            } else {
+                ""
+            };
+            let suffix = if effect.additive { "" } else { " %" };
+            let delta = format!("{sign}{}{suffix}", decimal(rounded.abs()));
+            if let Some((base, unit)) = reference {
+                let apply = |value| {
+                    if effect.additive {
+                        base + value
+                    } else {
+                        base * value
+                    }
+                };
+                format!(
+                    "{} → {} {unit} ({delta})",
+                    decimal(apply(effect.baseline)),
+                    decimal(apply(effect.current))
+                )
+            } else {
+                delta
+            }
+        }
+        None => "Effet non disponible".into(),
+    };
+    div()
+        .flex()
+        .justify_between()
+        .gap_2()
+        .text_sm()
+        .child(div().min_w_0().child(modifier.caption().to_owned()))
+        .child(div().text_right().text_color(rgb(color)).child(value))
+}
+
+fn decimal(value: f64) -> String {
+    let precision = if value != 0. && value.abs() < 0.01 {
+        9
+    } else {
+        2
+    };
+    format!("{value:.precision$}")
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .replace('.', ",")
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::{Detail, Recipe, SliderValue};
+    use crate::{blueprint_quality::QualityData, theme};
+    use gpui_kit::{
+        AppContext, Bounds, KeyUpEvent, Keystroke, PlatformInput, WindowBounds, WindowOptions,
+        component::theme::{Theme, ThemeMode},
+        px, size,
+    };
+    use serde_json::json;
+    use std::{collections::BTreeMap, time::Duration};
+
+    #[test]
+    #[ignore = "requires the Windows desktop"]
+    fn blueprint_quality_sliders_are_independent_and_keyboard_adjustable() {
+        gpui_kit::application()
+            .with_assets(gpui_kit::assets::Assets)
+            .run(|cx| {
+                gpui_kit::init(cx);
+                Theme::change(ThemeMode::Dark, None, cx);
+                theme::load_fonts(cx).unwrap();
+                let recipe = Recipe {
+                    name: "Blueprint de test".into(),
+                    craft_time: None,
+                    image: None,
+                    url: None,
+                    available_by_default: true,
+                    missions: Vec::new(),
+                    ingredients: Vec::new(),
+                    quality: QualityData::from_wiki(
+                        &json!({"aspects": [
+                            {"name":"Case","input":{"name":"Beryl","quantity_scu":0.1}},
+                            {"name":"Power supply","input":{"name":"Beryl","quantity_scu":0.2}}
+                        ]}),
+                        &serde_json::Value::Null,
+                    ),
+                    base_stats: BTreeMap::new(),
+                };
+                let mut view = None;
+                let options = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                        None,
+                        size(px(530.), px(700.)),
+                        cx,
+                    ))),
+                    ..Default::default()
+                };
+                let (handle, _) = gpui_kit::open_window(options, cx, |_, cx| {
+                    let detail = cx.new(|cx| {
+                        let mut detail = Detail::default();
+                        detail.set_result(Ok(Some(recipe)), cx);
+                        detail
+                    });
+                    view = Some(detail.clone());
+                    detail
+                })
+                .unwrap();
+                let view = view.unwrap();
+                let executor = cx.background_executor().clone();
+                cx.spawn(async move |cx| {
+                    executor.timer(Duration::from_millis(300)).await;
+                    cx.update(|cx| {
+                        cx.update_window(handle, |_, window, cx| {
+                            assert_eq!(view.read(cx).materials.len(), 2);
+                            let sliders = view.read(cx).sliders.clone();
+                            assert_eq!(sliders[0].read(cx).value(), SliderValue::Single(500.));
+                            window.focus_next(cx);
+                            for (key, value) in [("right", 501.), ("end", 1000.), ("home", 0.)] {
+                                let keystroke = Keystroke::parse(key).unwrap();
+                                window.dispatch_keystroke(keystroke.clone(), cx);
+                                window.dispatch_event(
+                                    PlatformInput::KeyUp(KeyUpEvent { keystroke }),
+                                    cx,
+                                );
+                                assert_eq!(sliders[0].read(cx).value(), SliderValue::Single(value));
+                                assert_eq!(sliders[1].read(cx).value(), SliderValue::Single(500.));
+                            }
+                        })
+                        .unwrap();
+                        cx.quit();
+                    });
+                })
+                .detach();
+            });
+    }
 }
 
 fn wiki_link(id: impl Into<ElementId>, label: &'static str, url: Url) -> Button {

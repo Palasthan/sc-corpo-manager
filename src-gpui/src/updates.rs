@@ -22,6 +22,9 @@ use crate::{
     theme::{card, heading},
 };
 
+mod release_notes;
+pub(crate) use release_notes::ReleaseNotes;
+
 const REPO: &str = "Palasthan/sc-corpo-manager";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MANIFEST: &str = "corpo-manager-update.json";

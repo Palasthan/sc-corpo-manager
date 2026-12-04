@@ -466,15 +466,15 @@ impl Stock {
             return;
         }
         let message = format!("Déplacer {} lot(s) vers « {target} » ?", ids.len());
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &message,
-            Some("Les lots identiques au lieu de destination seront fusionnés."),
-            &["Annuler", "Déplacer"],
+        let answer = crate::confirmation::confirm(
+            window,
             cx,
+            message,
+            Some("Les lots identiques au lieu de destination seront fusionnés."),
+            crate::confirmation::Action::Move,
         );
         cx.spawn(async move |view, cx| {
-            if matches!(answer.await, Ok(1)) {
+            if answer.recv().await.is_ok() {
                 let _ = view.update(cx, |this, cx| {
                     this.change(
                         StockChange::Move {
@@ -491,15 +491,15 @@ impl Stock {
 
     fn delete(&self, lot: &StockLot, window: &mut Window, cx: &mut Context<Self>) {
         let id = lot.id.clone();
-        let answer = window.prompt(
-            PromptLevel::Warning,
+        let answer = crate::confirmation::confirm(
+            window,
+            cx,
             "Supprimer ce lot ?",
             Some(&lot.name),
-            &["Annuler", "Supprimer"],
-            cx,
+            crate::confirmation::Action::Delete,
         );
         cx.spawn(async move |view, cx| {
-            if matches!(answer.await, Ok(1)) {
+            if answer.recv().await.is_ok() {
                 let _ = view.update(cx, |this, cx| this.change(StockChange::Delete(id), cx));
             }
         })

@@ -347,15 +347,15 @@ impl Refinery {
     }
 
     fn delete(&self, id: String, ore: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let answer = window.prompt(
-            PromptLevel::Warning,
+        let answer = crate::confirmation::confirm(
+            window,
+            cx,
             "Supprimer ce dépôt de fonderie ?",
             Some(ore),
-            &["Annuler", "Supprimer"],
-            cx,
+            crate::confirmation::Action::Delete,
         );
         cx.spawn(async move |view, cx| {
-            if matches!(answer.await, Ok(1)) {
+            if answer.recv().await.is_ok() {
                 let _ = view.update(cx, |this, cx| this.change(RefineryChange::Delete(id), cx));
             }
         })

@@ -584,18 +584,18 @@ impl EventDetails {
     }
 
     fn delete(&self, title: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let answer = window.prompt(
-            PromptLevel::Warning,
+        let answer = crate::confirmation::confirm(
+            window,
+            cx,
             "Supprimer cet événement ?",
             Some(title),
-            &["Annuler", "Supprimer"],
-            cx,
+            crate::confirmation::Action::Delete,
         );
         let window = window.window_handle();
         let id = self.id.clone();
         let data = self.corporation.downgrade();
         cx.spawn(async move |details, cx| {
-            if matches!(answer.await, Ok(1)) && details.upgrade().is_some() {
+            if answer.recv().await.is_ok() && details.upgrade().is_some() {
                 let _ = data.update(cx, |data, cx| {
                     data.change_operation(
                         OperationChange::Delete { id },

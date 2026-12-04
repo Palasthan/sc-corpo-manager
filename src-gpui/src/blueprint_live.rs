@@ -24,7 +24,7 @@ use crate::{
     connection::Connection,
     dashboard::muted,
     expense_queue::{PendingEntry, PendingQueue},
-    theme::{card, heading},
+    theme::{BACKGROUND, card, heading},
 };
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -377,6 +377,10 @@ impl Render for LiveBlueprints {
             .account
             .upgrade()
             .map_or(0x5aaaff, |c| c.read(cx).accent().color());
+        let thumbnail = match &first.recipe {
+            Some(Ok(Some(recipe))) => recipe.image.clone(),
+            _ => None,
+        };
         let body = card()
             .occlude()
             .bg(rgb(0x101a2d))
@@ -395,6 +399,8 @@ impl Render for LiveBlueprints {
                     .child(
                         Button::new("dismiss-acquisition")
                             .ghost()
+                            .bg(rgb(accent))
+                            .text_color(rgb(BACKGROUND))
                             .label("Fermer")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.dismiss(window, cx);
@@ -403,11 +409,34 @@ impl Render for LiveBlueprints {
             )
             .child(
                 div()
-                    .text_lg()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(first.name.clone()),
-            )
-            .child(muted(first.status.clone()));
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .when_some(thumbnail, |row, thumbnail| {
+                        row.child(
+                            img(thumbnail)
+                                .size(px(88.))
+                                .flex_shrink_0()
+                                .object_fit(ObjectFit::Contain)
+                                .rounded_md(),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(first.name.clone()),
+                            )
+                            .child(muted(first.status.clone())),
+                    ),
+            );
         let mut content = div()
             .id("live-blueprint-contents")
             .min_h_0()

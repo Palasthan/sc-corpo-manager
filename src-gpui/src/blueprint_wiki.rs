@@ -1,4 +1,4 @@
-use std::{sync::Arc, thread};
+use std::{collections::BTreeMap, sync::Arc, thread};
 
 use gpui_kit::Image;
 use reqwest::{Url, blocking::Client};
@@ -6,6 +6,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
+    blueprint_quality::QualityData,
     vehicles::thumbnail_at,
     wiki::{api_url, get, wiki_client},
 };
@@ -32,6 +33,8 @@ pub(super) struct Recipe {
     pub available_by_default: bool,
     pub missions: Vec<Mission>,
     pub ingredients: Vec<Ingredient>,
+    pub quality: QualityData,
+    pub base_stats: BTreeMap<String, (f64, &'static str)>,
 }
 
 pub(super) struct Mission {
@@ -41,8 +44,9 @@ pub(super) struct Mission {
     pub url: Option<Url>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Ingredient {
+    pub source_id: Option<Uuid>,
     pub name: String,
     pub quantity: Option<f64>,
     pub quantity_scu: Option<f64>,
@@ -52,6 +56,7 @@ pub(super) struct Ingredient {
     pub locations: Vec<Location>,
 }
 
+#[derive(Clone)]
 pub(super) struct Location {
     pub name: String,
     pub system: Option<String>,
@@ -112,18 +117,31 @@ pub(super) fn recipe(name: &str, recipe_id: Option<Uuid>) -> Result<Option<Recip
     let data = &response["data"];
     let output_name = string(&data["output_name"])
         .ok_or("Le Wiki Star Citizen a renvoyé une fiche de fabrication incomplète.")?;
-    let (image, ingredients) = thread::scope(|scope| {
-        let image_task = scope.spawn(|| {
+    let quality = QualityData::from_wiki(&data["aspects"], &data["tiers"]);
+    let (image, base_stats, ingredients) = thread::scope(|scope| {
+        let output_task = scope.spawn(|| {
             id(&data["output_item_uuid"])
-                .and_then(|id| item(&client, id))
-                .and_then(|item| image(&item))
+                .and_then(|id| item_for_version(&client, id, data["game_version"].as_str()))
+                .map(|item| {
+                    let stats = quality
+                        .slots
+                        .iter()
+                        .flat_map(|slot| &slot.modifiers)
+                        .filter_map(|modifier| {
+                            Some((modifier.key().to_owned(), modifier.base_value(&item)?))
+                        })
+                        .collect();
+                    (image(&item), stats)
+                })
         });
         let ingredients: Vec<_> = rows(&data["ingredients"])
             .iter()
             .map(|row| scope.spawn(|| ingredient(&client, row)))
             .collect();
+        let (image, stats) = output_task.join().ok().flatten().unwrap_or_default();
         (
-            image_task.join().ok().flatten(),
+            image,
+            stats,
             ingredients
                 .into_iter()
                 .filter_map(|task| task.join().ok())
@@ -148,6 +166,8 @@ pub(super) fn recipe(name: &str, recipe_id: Option<Uuid>) -> Result<Option<Recip
             })
             .collect(),
         ingredients,
+        quality,
+        base_stats,
     }))
 }
 
@@ -211,6 +231,7 @@ fn recipe_url(value: &Value) -> Option<Url> {
 
 fn ingredient(client: &Client, row: &Value) -> Ingredient {
     let mut detail = Ingredient {
+        source_id: id(&row["resource_type_uuid"]).or_else(|| id(&row["item_uuid"])),
         name: string(&row["name"]).unwrap_or_else(|| "Matériau".into()),
         quantity: row["quantity"].as_f64(),
         quantity_scu: row["quantity_scu"].as_f64(),
@@ -264,7 +285,15 @@ fn ingredient(client: &Client, row: &Value) -> Ingredient {
 }
 
 fn item(client: &Client, id: Uuid) -> Option<Value> {
-    let response: Value = get(client, api_url(&format!("/api/items/{id}"))).ok()?;
+    item_for_version(client, id, None)
+}
+
+fn item_for_version(client: &Client, id: Uuid, version: Option<&str>) -> Option<Value> {
+    let mut url = api_url(&format!("/api/items/{id}"));
+    if let Some(version) = version {
+        url.query_pairs_mut().append_pair("version", version);
+    }
+    let response: Value = get(client, url).ok()?;
     response.get("data").cloned()
 }
 

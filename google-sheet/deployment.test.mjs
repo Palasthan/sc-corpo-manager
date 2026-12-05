@@ -44,6 +44,8 @@ function deployment(initialRows = []) {
     },
   };
   const corpo = {
+    getLastRow: () => cells.length,
+    getMaxRows: () => 1000,
     getDataRange: () => ({ getValues: () => { corpoReads++; return cells; } }),
     appendRow(row) { assert.equal(locked, true); cells.push(row); corpoWrites++; },
     deleteRow(row) { assert.equal(locked, true); cells.splice(row - 1, 1); },
@@ -620,8 +622,71 @@ test('the token reuses legacy IDs without granting legacy roles and can be rotat
   assert.equal(post({ action: 'del', token: legacyToken, table: 'operations', id: op.id }).ok, false);
   const enrolled = post({ action: 'upsert', token: legacyToken, table: 'participants', id: op.id + '__' + aurore.id,
     data: { operation_id: op.id, member_id: aurore.id, status: 'registered' } });
-  assert.equal(enrolled.ok, true);
+  assert.equal(enrolled.ok, false);
   setTokens({ [legacyToken]: 'Aurore', [rotatedToken]: 'Boreal' });
   assert.equal(post({ action: 'me', token: secondToken }).code, 'invalid_token');
   assert.equal(post({ action: 'me', token: rotatedToken }).member.id, boreal.id);
+});
+
+test('operation creation validates all invitees and writes the operation and unique invitations together', () => {
+  const { post, corpoWrites, setTokens } = deployment();
+  setTokens({ [legacyToken]: 'Aurore', [secondToken]: 'Boreal', [rotatedToken]: 'Ciel' });
+  const guest = post({ action: 'me', token: secondToken }).member.id;
+  const secondGuest = post({ action: 'me', token: rotatedToken }).member.id;
+  const create = { action: 'operation_create', token: legacyToken, id: 'op_sortie',
+    data: { title: 'Patrouille', location: 'Orison', description: '', start_time: '2030-01-02T18:00:00Z' },
+    invitees: [guest, secondGuest, guest] };
+  assert.equal(post({ ...create, invitees: [guest, 'inconnu'] }).ok, false);
+  assert.equal(post({ ...create, invitees: ['u_aurore'] }).ok, false);
+  assert.equal(corpoWrites(), 0);
+  assert.equal(post(create).ok, true);
+  assert.equal(corpoWrites(), 1);
+  const list = (table) => post({ action: 'list', token: legacyToken, table }).items;
+  assert.equal(list('operations')[0].created_by, 'u_aurore');
+  assert.deepEqual(list('participants').map((p) => [p.member_id, p.status]), [[guest, 'registered'], [secondGuest, 'registered']]);
+  const change = { action: 'participation_change', operation_id: create.id, member_id: guest, expected: 'registered' };
+  assert.equal(post({ ...change, token: secondToken, status: null }).ok, true);
+  assert.equal(post(create).ok, true);
+  assert.equal(list('participants').length, 1);
+  assert.equal(post({ ...create, id: 'op_solo', invitees: [] }).ok, true);
+  assert.equal(list('operations').length, 2);
+});
+
+test('only the invited member answers, stale responses reconcile and the creator can only withdraw pending invitations', () => {
+  const op = 'op_sortie';
+  const self = 'u_aurore';
+  const { post } = deployment();
+  const owner = post({ action: 'me', token: secondToken }).member.id;
+  post({ action: 'upsert', table: 'operations', token: secondToken, id: op, data: { created_by: owner } });
+  const change = (token, expected, status, member_id = self) => post({
+    action: 'participation_change', operation_id: op, member_id, token, expected, status });
+  assert.equal(change(legacyToken, null, 'registered').ok, false);
+  assert.equal(change(legacyToken, null, 'registered', owner).ok, false);
+  assert.equal(change(secondToken, null, 'confirmed').ok, false);
+  assert.equal(change(secondToken, null, 'registered').item.status, 'registered');
+  assert.equal(change(legacyToken, 'registered', 'confirmed').item.status, 'confirmed');
+  assert.equal(change(legacyToken, 'registered', 'confirmed').conflict, undefined);
+  const stale = change(secondToken, 'registered', null);
+  assert.equal(stale.conflict, true);
+  assert.equal(stale.item.status, 'confirmed');
+  assert.equal(change(secondToken, 'confirmed', null).ok, false);
+  assert.equal(post({ action: 'del', table: 'participants', id: op + '__' + self, token: secondToken }).ok, false);
+  assert.equal(change(legacyToken, 'confirmed', 'bench').item.status, 'bench');
+  assert.equal(change(legacyToken, 'bench', null).item, null);
+  assert.equal(change(legacyToken, null, 'confirmed').item.status, 'confirmed');
+  change(legacyToken, 'confirmed', null);
+  change(secondToken, null, 'registered');
+  assert.equal(change(secondToken, 'registered', null).item, null);
+  assert.equal(change(legacyToken, 'registered', 'confirmed').conflict, true);
+});
+
+test('replying to a legacy invitation with missing status preserves the assigned role', () => {
+  const { post } = deployment([
+    ['operations', 'old', JSON.stringify({ created_by: 'owner' })],
+    ['participants', 'old__u_aurore', JSON.stringify({ operation_id: 'old', member_id: 'u_aurore', role: 'pilote' })],
+  ]);
+  const result = post({ action: 'participation_change', token: legacyToken, operation_id: 'old',
+    member_id: 'u_aurore', expected: 'registered', status: 'bench' });
+  assert.equal(result.item.role, 'pilote');
+  assert.equal(result.item.status, 'bench');
 });

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use gpui_kit::{
     base::Disableable,
@@ -24,13 +24,15 @@ use crate::{
     connection::Connection,
     corporation::{
         Corporation, Operation, OperationChange, OperationStatus, Participant, ParticipationStatus,
-        owner_names,
+        local_date, owner_names, participation_summary,
     },
     dashboard::{data_error, muted},
-    theme::{HEADING, card, heading},
+    theme::{BACKGROUND, HEADING, card, heading},
 };
 
 struct Draft {
+    id: String,
+    invitees: BTreeSet<String>,
     day: Date,
     title: Entity<InputState>,
     time: Entity<TimeFieldState>,
@@ -95,6 +97,8 @@ impl Planning {
         title.read(cx).focus_handle(cx).focus(window, cx);
         self.form_error = None;
         self.draft = Some(Draft {
+            id: format!("op_{}", uuid::Uuid::new_v4()),
+            invitees: BTreeSet::new(),
             day,
             title,
             time,
@@ -126,6 +130,8 @@ impl Planning {
         self.corporation.update(cx, |data, cx| {
             data.change_operation(
                 OperationChange::Create {
+                    id: draft.id.clone(),
+                    invitees: draft.invitees.iter().cloned().collect(),
                     title,
                     location,
                     description,
@@ -163,7 +169,12 @@ impl Planning {
         });
     }
 
-    fn draft_form(&self, draft: &Draft, busy: bool, cx: &Context<Self>) -> Div {
+    fn draft_form(&self, draft: &Draft, members: &[Member], busy: bool, cx: &Context<Self>) -> Div {
+        let account = self.account.upgrade();
+        let me = account
+            .as_ref()
+            .and_then(|a| a.read(cx).member())
+            .map(|m| m.id.as_str());
         div()
             .flex()
             .flex_col()
@@ -186,6 +197,35 @@ impl Planning {
                     .w_full()
                     .accessibility_id("planning.description")
                     .disabled(busy),
+            )
+            .child(muted("Inviter des membres"))
+            .child(
+                div()
+                    .id("planning-draft-members")
+                    .max_h(px(160.))
+                    .overflow_y_scroll()
+                    .children(
+                        members
+                            .iter()
+                            .filter(|m| Some(m.id.as_str()) != me)
+                            .map(|m| {
+                                let id = m.id.clone();
+                                Checkbox::new(format!("draft-invite-{id}"))
+                                    .label(format!("{} · @{}", m.display_name, m.handle))
+                                    .disabled(busy)
+                                    .checked(draft.invitees.contains(&id))
+                                    .on_click(cx.listener(move |this, checked, _, cx| {
+                                        if let Some(draft) = &mut this.draft {
+                                            if *checked {
+                                                draft.invitees.insert(id.clone());
+                                            } else {
+                                                draft.invitees.remove(&id);
+                                            }
+                                            cx.notify();
+                                        }
+                                    }))
+                            }),
+                    ),
             )
             .child(
                 div()
@@ -375,9 +415,7 @@ impl Render for Planning {
                                     .filter(|event| event.local.date() == day)
                                     .map(|event| {
                                         let operation = event.operation;
-                                        let count = attendees
-                                            .get(operation.id.as_str())
-                                            .map_or(0, Vec::len);
+                                        let people = attendees.get(operation.id.as_str());
                                         let id = operation.id.clone();
                                         let title = operation.title.clone();
                                         Button::new(format!("week-event-{id}"))
@@ -416,9 +454,9 @@ impl Render for Planning {
                                                                 muted(location.clone())
                                                             }),
                                                     )
-                                                    .when(count > 0, |event| {
-                                                        event.child(muted(format!(
-                                                            "{count} participant(s)"
+                                                    .when_some(people, |event, people| {
+                                                        event.child(muted(participation_summary(
+                                                            people.iter().copied(),
                                                         )))
                                                     }),
                                             )
@@ -428,7 +466,7 @@ impl Render for Planning {
                                     }),
                             )
                             .child(if let Some(draft) = draft {
-                                self.draft_form(draft, busy, cx).into_any_element()
+                                self.draft_form(draft, members, busy, cx).into_any_element()
                             } else {
                                 Button::new("add-week-event")
                                     .ghost()
@@ -487,21 +525,6 @@ impl EventDetails {
             .update(cx, |data, cx| data.change_operation(change, |_| {}, cx));
     }
 
-    fn toggle(&self, member: Option<String>, registered: bool, cx: &mut Context<Self>) {
-        let id = self.id.clone();
-        let change = if registered {
-            OperationChange::RemoveParticipation { id, member }
-        } else {
-            OperationChange::SetParticipation {
-                id,
-                member,
-                role: String::new(),
-                status: ParticipationStatus::Registered,
-            }
-        };
-        self.change(change, cx);
-    }
-
     fn operation_status(
         &self,
         status: OperationStatus,
@@ -527,49 +550,6 @@ impl EventDetails {
                                         this.change(
                                             OperationChange::SetStatus {
                                                 id: this.id.clone(),
-                                                status: choice,
-                                            },
-                                            cx,
-                                        );
-                                    });
-                                }
-                            }),
-                    );
-                }
-                menu
-            })
-    }
-
-    fn participation_status(
-        &self,
-        participant: &Participant,
-        busy: bool,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let view = cx.weak_entity();
-        let status = participant.status;
-        let role = participant.role.clone();
-        Button::new("planning-participation-status")
-            .ghost()
-            .label(status.label())
-            .accessibility_label(format!("Mon inscription · {}", status.label()))
-            .dropdown_caret(true)
-            .disabled(busy)
-            .dropdown_menu(move |mut menu, _, _| {
-                for choice in ParticipationStatus::ALL {
-                    let view = view.clone();
-                    let role = role.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(choice.label())
-                            .checked(choice == status)
-                            .on_click(move |_, _, cx| {
-                                if choice != status {
-                                    let _ = view.update(cx, |this, cx| {
-                                        this.change(
-                                            OperationChange::SetParticipation {
-                                                id: this.id.clone(),
-                                                member: None,
-                                                role: role.clone(),
                                                 status: choice,
                                             },
                                             cx,
@@ -648,7 +628,7 @@ impl Render for EventDetails {
             .iter()
             .copied()
             .find(|participant| participant.member_id == member.id);
-        let registered = mine.is_some();
+        let my_status = mine.map(|p| p.status);
         let names = owner_names(members);
         let busy = data.reading || data.saving;
         let date = operation
@@ -718,24 +698,13 @@ impl Render for EventDetails {
                     .flex()
                     .gap_2()
                     .flex_wrap()
-                    .child(
-                        Button::new("planning-own-participation")
-                            .label(if registered {
-                                "Me désinscrire"
-                            } else {
-                                "Je participe"
-                            })
-                            .when(!registered, |button| button.primary())
-                            .disabled(busy)
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| {
-                                    this.toggle(None, registered, cx)
-                                }),
-                            ),
-                    )
-                    .when_some(mine, |buttons, participant| {
-                        buttons.child(self.participation_status(participant, busy, cx))
-                    })
+                    .child(response_buttons(
+                        &self.corporation,
+                        &operation.id,
+                        my_status,
+                        busy,
+                        None,
+                    ))
                     .when(creator, |buttons| {
                         buttons.child(
                             Button::new("planning-delete-event")
@@ -749,24 +718,200 @@ impl Render for EventDetails {
                     }),
             )
             .when(creator && !members.is_empty(), |details| {
-                details
-                    .child(heading("Inscrire un membre"))
-                    .children(members.iter().map(|member| {
-                        let registered = participants
-                            .iter()
-                            .any(|participant| participant.member_id == member.id);
-                        let id = member.id.clone();
-                        Checkbox::new(format!("planning-attendee-{id}"))
-                            .label(format!("{} · @{}", member.display_name, member.handle))
-                            .checked(registered)
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.toggle(Some(id.clone()), registered, cx)
-                            }))
-                    }))
+                details.child(heading("Invitations")).children(
+                    members
+                        .iter()
+                        .filter(|other| other.id != member.id)
+                        .filter_map(|other| {
+                            let current = participants
+                                .iter()
+                                .find(|p| p.member_id == other.id)
+                                .map(|p| p.status);
+                            if current.is_some_and(|s| s != ParticipationStatus::Invited) {
+                                return None;
+                            }
+                            let id = other.id.clone();
+                            let label = if current.is_some() {
+                                "Annuler l’invitation"
+                            } else {
+                                "Inviter"
+                            };
+                            Some(
+                                Button::new(format!("invite-{id}"))
+                                    .ghost()
+                                    .label(format!(
+                                        "{label} · {} (@{})",
+                                        other.display_name, other.handle
+                                    ))
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.change(
+                                            OperationChange::Participation {
+                                                id: this.id.clone(),
+                                                member: Some(id.clone()),
+                                                expected: current,
+                                                status: current
+                                                    .is_none()
+                                                    .then_some(ParticipationStatus::Invited),
+                                            },
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        }),
+                )
             })
             .into_any_element()
     }
+}
+
+fn response_buttons(
+    data: &Entity<Corporation>,
+    operation: &str,
+    expected: Option<ParticipationStatus>,
+    busy: bool,
+    invitation_accent: Option<u32>,
+) -> Div {
+    let choices = ParticipationStatus::RESPONSES
+        .into_iter()
+        .map(Some)
+        .chain(expected.is_some().then_some(None));
+    div()
+        .flex()
+        .flex_wrap()
+        .gap_2()
+        .children(choices.map(|status| {
+            let data = data.clone();
+            let id = operation.to_owned();
+            let label = status.map(ParticipationStatus::label).unwrap_or(
+                if expected == Some(ParticipationStatus::Invited) {
+                    "Décliner"
+                } else {
+                    "Me désinscrire"
+                },
+            );
+            let confirm =
+                invitation_accent.is_some() && status == Some(ParticipationStatus::Confirmed);
+            Button::new(format!("response-{id}-{label}"))
+                .label(if confirm { "Confirmer" } else { label })
+                .when(confirm || expected == status, |button| button.primary())
+                .when_some(
+                    invitation_accent.filter(|_| confirm && !busy),
+                    |button, accent| button.bg(rgb(accent)).text_color(rgb(BACKGROUND)),
+                )
+                .when(invitation_accent.is_some() && status.is_none(), |button| {
+                    button.danger()
+                })
+                .disabled(busy || status == expected)
+                .on_click(move |_, _, cx| {
+                    data.update(cx, |data, cx| {
+                        data.change_operation(
+                            OperationChange::Participation {
+                                id: id.clone(),
+                                member: None,
+                                expected,
+                                status,
+                            },
+                            |_| {},
+                            cx,
+                        )
+                    });
+                })
+        }))
+}
+
+pub(super) fn pending_invitations<'a>(
+    operations: &'a [Operation],
+    participants: &[Participant],
+    member: &str,
+    now: Timestamp,
+) -> Vec<&'a Operation> {
+    let invited: HashSet<_> = participants
+        .iter()
+        .filter(|p| p.member_id == member && p.status == ParticipationStatus::Invited)
+        .map(|p| p.operation_id.as_str())
+        .collect();
+    let mut pending: Vec<_> = operations
+        .iter()
+        .filter(|op| {
+            invited.contains(op.id.as_str())
+                && op.status == OperationStatus::Planned
+                && op.upcoming(now)
+        })
+        .collect();
+    pending.sort_by_key(|op| (op.start_time(), &op.id));
+    pending
+}
+
+pub(super) fn invitation_list(
+    corporation: &Entity<Corporation>,
+    member: &str,
+    accent: u32,
+    cx: &App,
+) -> impl IntoElement + use<> {
+    let data = corporation.read(cx);
+    let members = data
+        .members
+        .as_ref()
+        .map(|s| s.rows.as_slice())
+        .unwrap_or_default();
+    let names = owner_names(members);
+    let pending = pending_invitations(
+        data.operations
+            .as_ref()
+            .map(|s| s.rows.as_slice())
+            .unwrap_or_default(),
+        data.participants
+            .as_ref()
+            .map(|s| s.rows.as_slice())
+            .unwrap_or_default(),
+        member,
+        Timestamp::now(),
+    );
+    div()
+        .id("invitations-scroll")
+        .max_h(px(360.))
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .children(
+            data.error
+                .iter()
+                .map(|e| data_error("invitation-error", e.clone())),
+        )
+        .children(pending.into_iter().map(|op| {
+            let organizer = op
+                .created_by
+                .as_deref()
+                .and_then(|id| names.get(id).copied())
+                .unwrap_or("Inconnu");
+            card()
+                .child(heading(op.title.clone()))
+                .child(muted(format!(
+                    "{} · Organisateur · {organizer}",
+                    local_date(op.start_time().unwrap(), true)
+                )))
+                .children(
+                    op.location
+                        .iter()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| muted(s.clone())),
+                )
+                .children(
+                    op.description
+                        .iter()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| div().child(s.clone())),
+                )
+                .child(response_buttons(
+                    corporation,
+                    &op.id,
+                    Some(ParticipationStatus::Invited),
+                    data.reading || data.saving,
+                    Some(accent),
+                ))
+        }))
 }
 
 fn weekly_recap(
@@ -893,6 +1038,52 @@ mod tests {
 
     use super::{day_label, events_in_week, monday, shift_day};
     use crate::corporation::Operation;
+
+    #[test]
+    fn reminders_only_include_my_pending_future_planned_operations_in_time_order() {
+        let start = "2030-01-02T12:00:00Z";
+        let operations: Vec<Operation> = [
+            ("later", "2030-02-01T10:00:00Z", "planned"),
+            ("now", start, "planned"),
+            ("past", "2029-01-01T10:00:00Z", "planned"),
+            ("undated", "", "planned"),
+            ("ongoing", start, "ongoing"),
+            ("done", start, "done"),
+            ("cancelled", start, "cancelled"),
+            ("other", start, "planned"),
+            ("maybe", start, "planned"),
+            ("yes", start, "planned"),
+        ]
+        .into_iter()
+        .map(|(id, time, status)| {
+            serde_json::from_value(json!({
+                "id": id, "title": id, "start_time": time, "status": status
+            }))
+            .unwrap()
+        })
+        .collect();
+        let participants = operations.iter().map(|op| {
+            let mut row = json!({"operation_id": op.id, "member_id": if op.id == "other" { "someone" } else { "me" }});
+            match op.id.as_str() {
+                "now" => (),
+                "maybe" => row["status"] = "bench".into(),
+                "yes" => row["status"] = "confirmed".into(),
+                _ => row["status"] = "registered".into(),
+            }
+            serde_json::from_value(row).unwrap()
+        }).chain([serde_json::from_value(json!({"operation_id":"deleted","member_id":"me"})).unwrap()])
+        .collect::<Vec<_>>();
+        let pending =
+            super::pending_invitations(&operations, &participants, "me", start.parse().unwrap());
+        assert_eq!(
+            pending.iter().map(|op| op.id.as_str()).collect::<Vec<_>>(),
+            ["now", "later"]
+        );
+        assert_eq!(
+            super::participation_summary(participants.iter()),
+            "1 confirmé · 1 peut-être · 9 invités"
+        );
+    }
 
     #[test]
     fn calendar_groups_a_dst_week_by_local_day() {

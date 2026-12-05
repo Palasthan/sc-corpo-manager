@@ -17,7 +17,7 @@ use crate::{
     expenses::{Expense, ExpenseChange, ExpenseLedger, ExpenseUpdate, Receipt},
     refinery_data::{RefineryChange, RefineryJob},
     salvage_data::{SalvageChange, SalvageSession},
-    stock_data::{StockChange, StockLot, sort_stock},
+    stock_data::{StockChange, StockLot, StockUpdate, send_stock_deposits, sort_stock},
 };
 
 const TTL: Duration = Duration::from_secs(60);
@@ -234,7 +234,8 @@ impl Corporation {
         }
         let member_id = member.id.clone();
         let api = self.api.clone();
-        let refresh_operations = matches!(change.table(), Table::Operations);
+        let refresh_operations = !matches!(change, OperationChange::Participation { .. });
+        let created = matches!(change, OperationChange::Create { .. });
         let deleted = match &change {
             OperationChange::Delete { id } => Some(id.clone()),
             _ => None,
@@ -251,7 +252,7 @@ impl Corporation {
             let _ = data.update(cx, |this, cx| {
                 this.saving = false;
                 match result {
-                    Ok(()) => {
+                    Ok(update) => {
                         if refresh_operations {
                             if let Some(operations) = &mut this.operations {
                                 if let Some(id) = &deleted {
@@ -259,8 +260,27 @@ impl Corporation {
                                 }
                                 operations.expires = Instant::now();
                             }
-                        } else if let Some(participants) = &mut this.participants {
+                        }
+                        if created && let Some(participants) = &mut this.participants {
                             participants.expires = Instant::now();
+                        }
+                        if let Some(update) = update {
+                            if let Some(snapshot) = &mut this.participants {
+                                snapshot.rows.retain(|p| {
+                                    p.operation_id != update.operation
+                                        || p.member_id != update.member
+                                });
+                                snapshot.rows.extend(update.item);
+                                snapshot.expires = Instant::now();
+                            }
+                            if update.conflict {
+                                this.error = Some(
+                                    "La participation a changé. La réponse actuelle a été chargée."
+                                        .into(),
+                                );
+                                cx.notify();
+                                return;
+                            }
                         }
                         on_saved(cx);
                         this.load(false, cx);
@@ -270,11 +290,7 @@ impl Corporation {
                         return;
                     }
                     Err(error) => {
-                        if this.target == Some(View::Planning) {
-                            this.error = Some(error.message());
-                        } else {
-                            this.load(false, cx);
-                        }
+                        this.error = Some(error.message());
                     }
                 }
                 cx.notify();
@@ -523,20 +539,76 @@ impl Corporation {
         self.change_rows(
             View::Stock,
             move |api| change.send(api),
-            |this, update| {
-                if let Some(snapshot) = &mut this.stock {
-                    snapshot.rows.retain(|lot| {
-                        !update.removed.contains(&lot.id)
-                            && !update.rows.iter().any(|updated| updated.id == lot.id)
-                    });
-                    snapshot.rows.extend(update.rows);
-                    sort_stock(&mut snapshot.rows);
-                    snapshot.expires = Instant::now();
-                }
-            },
+            |this, update| this.apply_stock_updates([update]),
             on_finished,
             cx,
         );
+    }
+
+    pub fn deposit_stock(
+        &mut self,
+        lots: Vec<StockLot>,
+        on_finished: impl FnOnce(Result<Vec<(String, Result<(), String>)>, String>, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_change(
+            move |api| {
+                Ok(send_stock_deposits(lots, |lot| {
+                    StockChange::Deposit(lot).send(api)
+                }))
+            },
+            move |this, result, cx| {
+                let results = match result {
+                    Ok(results) => results,
+                    Err(error) => {
+                        on_finished(Err(error.message()), cx);
+                        return;
+                    }
+                };
+                let mut updates = Vec::new();
+                let mut invalid_token = false;
+                let statuses = results
+                    .into_iter()
+                    .map(|(id, result)| {
+                        let status = match result {
+                            Ok(update) => {
+                                updates.push(update);
+                                Ok(())
+                            }
+                            Err(error) => {
+                                invalid_token |= matches!(error, ApiError::InvalidToken);
+                                Err(error.message())
+                            }
+                        };
+                        (id, status)
+                    })
+                    .collect();
+                if !updates.is_empty() {
+                    this.apply_stock_updates(updates);
+                }
+                on_finished(Ok(statuses), cx);
+                if invalid_token {
+                    this.reject_token(cx);
+                } else {
+                    this.load(false, cx);
+                }
+            },
+            cx,
+        );
+    }
+
+    fn apply_stock_updates(&mut self, updates: impl IntoIterator<Item = StockUpdate>) {
+        if let Some(snapshot) = &mut self.stock {
+            for update in updates {
+                snapshot.rows.retain(|lot| {
+                    !update.removed.contains(&lot.id)
+                        && !update.rows.iter().any(|updated| updated.id == lot.id)
+                });
+                snapshot.rows.extend(update.rows);
+            }
+            sort_stock(&mut snapshot.rows);
+            snapshot.expires = Instant::now();
+        }
     }
 
     fn change_rows<T: Send + 'static>(
@@ -547,17 +619,58 @@ impl Corporation {
         on_finished: impl FnOnce(Result<(), String>, &mut App) + 'static,
         cx: &mut Context<Self>,
     ) {
+        self.run_change(
+            send,
+            move |this, result, cx| match result {
+                Ok(saved) => {
+                    apply(this, saved);
+                    on_finished(Ok(()), cx);
+                    this.load(false, cx);
+                }
+                Err(ApiError::InvalidToken) => {
+                    this.reject_token(cx);
+                    on_finished(Err(ApiError::InvalidToken.message()), cx);
+                }
+                Err(error) => {
+                    on_finished(Err(error.message()), cx);
+                    if this.target != Some(view) {
+                        this.load(false, cx);
+                    }
+                }
+            },
+            cx,
+        );
+    }
+
+    fn run_change<T: Send + 'static>(
+        &mut self,
+        send: impl FnOnce(&Authenticated) -> Result<T, ApiError> + Send + 'static,
+        on_finished: impl FnOnce(&mut Self, Result<T, ApiError>, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) {
         if !self.account.upgrade().is_some_and(|account| {
             account
                 .read(cx)
                 .api()
                 .is_some_and(|api| Arc::ptr_eq(api, &self.api))
         }) {
-            on_finished(Err("La session membre n’est plus disponible.".into()), cx);
+            on_finished(
+                self,
+                Err(ApiError::Backend(
+                    "La session membre n’est plus disponible.".into(),
+                )),
+                cx,
+            );
             return;
         }
         if self.reading || self.saving {
-            on_finished(Err("Une autre opération est en cours.".into()), cx);
+            on_finished(
+                self,
+                Err(ApiError::Backend(
+                    "Une autre opération est en cours.".into(),
+                )),
+                cx,
+            );
             return;
         }
         let api = self.api.clone();
@@ -572,23 +685,7 @@ impl Corporation {
             let result = request.await;
             let _ = data.update(cx, |this, cx| {
                 this.saving = false;
-                match result {
-                    Ok(saved) => {
-                        apply(this, saved);
-                        on_finished(Ok(()), cx);
-                        this.load(false, cx);
-                    }
-                    Err(ApiError::InvalidToken) => {
-                        this.reject_token(cx);
-                        on_finished(Err(ApiError::InvalidToken.message()), cx);
-                    }
-                    Err(error) => {
-                        on_finished(Err(error.message()), cx);
-                        if this.target != Some(view) {
-                            this.load(false, cx);
-                        }
-                    }
-                }
+                on_finished(this, result, cx);
                 cx.notify();
             });
         })
@@ -849,25 +946,10 @@ pub struct Ship {
     pub owner_id: Option<String>,
     pub category: Option<String>,
     pub capacity_scu: Option<f64>,
-    pub location: Option<String>,
-    #[serde(default)]
-    pub status: ShipStatus,
     #[serde(default)]
     pub pledge: bool,
     #[serde(default)]
     pub created_at: String,
-}
-
-#[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum ShipStatus {
-    #[default]
-    Flyable,
-    Ingame,
-    Lent,
-    Reclaim,
-    #[serde(other)]
-    Unknown,
 }
 
 pub enum ShipChange {
@@ -895,7 +977,7 @@ impl ShipChange {
                     &ship.id,
                     json!({
                         "name": ship.name, "model": ship.model, "manufacturer": ship.manufacturer,
-                        "owner_id": ship.owner_id, "location": ship.location, "status": ship.status,
+                        "owner_id": ship.owner_id,
                         "category": ship.category, "capacity_scu": ship.capacity_scu,
                         "pledge": ship.pledge, "created_at": ship.created_at,
                     }),
@@ -926,13 +1008,13 @@ pub struct Operation {
     pub location: Option<String>,
     pub description: Option<String>,
     pub created_by: Option<String>,
-    start_time: String,
+    start_time: Option<String>,
     pub status: OperationStatus,
 }
 
 impl Operation {
     pub fn start_time(&self) -> Option<Timestamp> {
-        parse_time(&self.start_time)
+        parse_time(self.start_time.as_deref()?)
     }
 
     pub fn upcoming(&self, now: Timestamp) -> bool {
@@ -968,8 +1050,7 @@ pub struct Participant {
     pub operation_id: String,
     #[serde(default)]
     pub member_id: String,
-    #[serde(default)]
-    pub role: String,
+
     #[serde(default)]
     pub status: ParticipationStatus,
 }
@@ -978,25 +1059,29 @@ pub struct Participant {
 #[serde(rename_all = "lowercase")]
 pub enum ParticipationStatus {
     #[default]
-    Registered,
+    #[serde(rename = "registered")]
+    Invited,
     Confirmed,
-    Bench,
+    #[serde(rename = "bench")]
+    Maybe,
 }
 
 impl ParticipationStatus {
-    pub const ALL: [Self; 3] = [Self::Registered, Self::Confirmed, Self::Bench];
+    pub const RESPONSES: [Self; 2] = [Self::Confirmed, Self::Maybe];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Registered => "Inscrit",
+            Self::Invited => "Invité",
             Self::Confirmed => "Confirmé",
-            Self::Bench => "Réserve",
+            Self::Maybe => "Peut-être",
         }
     }
 }
 
 pub enum OperationChange {
     Create {
+        id: String,
+        invitees: Vec<String>,
         title: String,
         location: String,
         description: String,
@@ -1009,16 +1094,19 @@ pub enum OperationChange {
     Delete {
         id: String,
     },
-    SetParticipation {
+    Participation {
         id: String,
         member: Option<String>,
-        role: String,
-        status: ParticipationStatus,
+        expected: Option<ParticipationStatus>,
+        status: Option<ParticipationStatus>,
     },
-    RemoveParticipation {
-        id: String,
-        member: Option<String>,
-    },
+}
+
+struct ParticipationUpdate {
+    operation: String,
+    member: String,
+    item: Option<Participant>,
+    conflict: bool,
 }
 
 impl OperationChange {
@@ -1026,73 +1114,76 @@ impl OperationChange {
         match self {
             Self::Create { .. } => None,
             Self::SetStatus { id, .. } | Self::Delete { id } => Some((id, true)),
-            Self::SetParticipation { id, member, .. }
-            | Self::RemoveParticipation { id, member } => {
+            Self::Participation { id, member, .. } => {
                 Some((id, member.as_deref().is_some_and(|target| target != actor)))
             }
         }
     }
 
-    fn table(&self) -> Table {
-        match self {
-            Self::Create { .. } | Self::SetStatus { .. } | Self::Delete { .. } => Table::Operations,
-            Self::SetParticipation { .. } | Self::RemoveParticipation { .. } => Table::Participants,
-        }
-    }
-
-    fn send(self, api: &Authenticated, member_id: &str) -> Result<(), ApiError> {
-        let table = self.table().name();
+    fn send(
+        self,
+        api: &Authenticated,
+        member_id: &str,
+    ) -> Result<Option<ParticipationUpdate>, ApiError> {
         match self {
             Self::Create {
+                id,
+                invitees,
                 title,
                 location,
                 description,
                 start,
-            } => api.upsert(
-                table,
-                None,
-                json!({
-                    "title": title,
-                    "location": location,
-                    "description": description,
-                    "start_time": start.to_string(),
-                    "created_by": member_id,
-                    "status": OperationStatus::Planned,
-                    "created_at": Timestamp::now().to_string(),
-                }),
-            ),
-            Self::SetStatus { id, status } => {
-                api.upsert(table, Some(&id), json!({ "status": status }))
+            } => {
+                api.call(
+                    json!({ "action": "operation_create", "id": id, "invitees": invitees,
+                    "data": { "title": title, "location": location, "description": description,
+                        "start_time": start.to_string() } }),
+                )?;
             }
-            Self::Delete { id } => api.delete(table, &id),
-            Self::SetParticipation {
+            Self::SetStatus { id, status } => {
+                api.upsert("operations", Some(&id), json!({ "status": status }))?
+            }
+            Self::Delete { id } => api.delete("operations", &id)?,
+            Self::Participation {
                 id,
                 member,
-                role,
+                expected,
                 status,
             } => {
-                let target = member.as_deref().unwrap_or(member_id);
-                api.upsert(
-                    table,
-                    Some(&format!("{id}__{target}")),
-                    json!({
-                        "operation_id": id, "member_id": target, "role": role, "status": status,
-                    }),
-                )
-            }
-            Self::RemoveParticipation { id, member } => {
-                let target = member.as_deref().unwrap_or(member_id);
-                api.delete(table, &format!("{id}__{target}"))
+                let member = member.unwrap_or_else(|| member_id.to_owned());
+                let response = api.call(
+                    json!({ "action": "participation_change", "operation_id": id,
+                    "member_id": member, "expected": expected, "status": status }),
+                )?;
+                let item = serde_json::from_value(response.item)
+                    .map_err(|_| ApiError::Backend("Réponse de participation invalide.".into()))?;
+                return Ok(Some(ParticipationUpdate {
+                    operation: id,
+                    member,
+                    item,
+                    conflict: response.conflict,
+                }));
             }
         }
+        Ok(None)
     }
 }
 
-pub fn participant_count(participants: &[Participant], operation: &Operation) -> usize {
-    participants
-        .iter()
-        .filter(|row| row.operation_id == operation.id)
-        .count()
+pub fn participation_summary<'a>(people: impl Iterator<Item = &'a Participant>) -> String {
+    let (mut confirmed, mut tentative, mut invited) = (0, 0, 0);
+    for person in people {
+        match person.status {
+            ParticipationStatus::Invited => invited += 1,
+            ParticipationStatus::Confirmed => confirmed += 1,
+            ParticipationStatus::Maybe => tentative += 1,
+        }
+    }
+    let plural = |n| if n > 1 { "s" } else { "" };
+    format!(
+        "{confirmed} confirmé{} · {tentative} peut-être · {invited} invité{}",
+        plural(confirmed),
+        plural(invited)
+    )
 }
 
 pub fn owner_names(members: &[Member]) -> HashMap<&str, &str> {
@@ -1138,7 +1229,7 @@ mod tests {
 
     use super::{
         Operation, OperationChange, OperationStatus, ParticipationStatus, Rows, Ship, ShipChange,
-        Table, View, owner_names, parse_time, participant_count, read_tables,
+        Table, View, owner_names, parse_time, participation_summary, read_tables,
     };
     use crate::backend::tests::fixture;
     use crate::expenses::{ExpenseChange, ExpenseUpdate};
@@ -1183,7 +1274,14 @@ mod tests {
             upcoming.iter().map(|op| op.id.as_str()).collect::<Vec<_>>(),
             ["next", "later"]
         );
-        assert_eq!(participant_count(participants, upcoming[0]), 1);
+        assert_eq!(
+            participation_summary(
+                participants
+                    .iter()
+                    .filter(|p| p.operation_id == upcoming[0].id)
+            ),
+            "0 confirmé · 0 peut-être · 1 invité"
+        );
         let requests = server.join().unwrap();
         assert_eq!(requests[0]["action"], "list_many");
         assert_eq!(
@@ -1261,7 +1359,7 @@ mod tests {
             "category": "Transporteur", "capacity_scu": 24.0,
         });
         let mut saved = created.clone();
-        saved["location"] = json!("Orison");
+        saved["name"] = json!("Nomade de la corporation");
         let (api, server) = fixture(vec![
             json!({"ok":true,"item":created}),
             json!({"ok":true,"item":saved}),
@@ -1278,7 +1376,7 @@ mod tests {
             .ok()
             .flatten()
             .unwrap();
-        assert_eq!(confirmed.location.as_deref(), Some("Orison"));
+        assert_eq!(confirmed.name, "Nomade de la corporation");
         assert_eq!(confirmed.category.as_deref(), Some("Transporteur"));
         assert_eq!(confirmed.capacity_scu, Some(24.0));
         let updated = ShipChange::SetPledge {
@@ -1297,6 +1395,8 @@ mod tests {
         assert_eq!(requests[0]["createOnly"], true);
         assert_eq!(requests[0]["id"], "sh-existing");
         assert!(requests[0]["data"].get("id").is_none());
+        assert!(requests[0]["data"].get("location").is_none());
+        assert!(requests[0]["data"].get("status").is_none());
         assert_eq!(requests[0]["data"]["category"], "Transporteur");
         assert_eq!(requests[0]["data"]["capacity_scu"], 24.0);
         assert_eq!(requests[2]["data"], json!({"pledge":false}));
@@ -1309,6 +1409,8 @@ mod tests {
         let start = parse_time("2026-08-01T20:30:00+02:00").unwrap();
         let changes = [
             OperationChange::Create {
+                id: "op_1".into(),
+                invitees: vec!["crew-2".into()],
                 title: "Sortie salvage".into(),
                 location: "Orison".into(),
                 description: "Prévoir un équipage".into(),
@@ -1318,13 +1420,15 @@ mod tests {
                 id: "op-1".into(),
                 status: OperationStatus::Ongoing,
             },
-            OperationChange::SetParticipation {
+            OperationChange::Participation {
                 id: "op-1".into(),
                 member: None,
-                role: "pilote".into(),
-                status: ParticipationStatus::Bench,
+                expected: None,
+                status: Some(ParticipationStatus::Maybe),
             },
-            OperationChange::RemoveParticipation {
+            OperationChange::Participation {
+                expected: Some(ParticipationStatus::Invited),
+                status: None,
                 id: "op-1".into(),
                 member: None,
             },
@@ -1334,22 +1438,16 @@ mod tests {
             assert!(change.send(&api, "pilot-1").is_ok());
         }
         let requests = server.join().unwrap();
-        assert_eq!(requests[0]["table"], "operations");
-        assert_eq!(requests[0]["id"], serde_json::Value::Null);
-        assert_eq!(requests[0]["data"]["created_by"], "pilot-1");
-        assert_eq!(requests[0]["data"]["status"], "planned");
+        assert_eq!(requests[0]["action"], "operation_create");
+        assert_eq!(requests[0]["id"], "op_1");
+        assert_eq!(requests[0]["invitees"], json!(["crew-2"]));
         assert_eq!(requests[0]["data"]["start_time"], "2026-08-01T18:30:00Z");
         assert_eq!(requests[1]["data"], json!({ "status": "ongoing" }));
-        assert_eq!(requests[2]["table"], "participants");
-        assert_eq!(requests[2]["id"], "op-1__pilot-1");
-        assert_eq!(
-            requests[2]["data"],
-            json!({
-                "operation_id": "op-1", "member_id": "pilot-1", "role": "pilote", "status": "bench",
-            })
-        );
-        assert_eq!(requests[3]["action"], "del");
-        assert_eq!(requests[3]["id"], "op-1__pilot-1");
+        assert_eq!(requests[2]["action"], "participation_change");
+        assert_eq!(requests[2]["member_id"], "pilot-1");
+        assert_eq!(requests[2]["status"], "bench");
+        assert_eq!(requests[3]["expected"], "registered");
+        assert!(requests[3]["status"].is_null());
         assert_eq!(requests[4]["table"], "operations");
         assert_eq!(requests[4]["action"], "del");
         assert_eq!(requests[4]["id"], "op-1");
@@ -1372,26 +1470,28 @@ mod tests {
     #[test]
     fn delegated_participation_requires_the_creator_and_targets_the_selected_member() {
         let (api, server) = fixture(vec![json!({ "ok": true }); 2]);
-        let register = OperationChange::SetParticipation {
+        let register = OperationChange::Participation {
             id: "op-1".into(),
             member: Some("crew-2".into()),
-            role: String::new(),
-            status: ParticipationStatus::Registered,
+            expected: None,
+            status: Some(ParticipationStatus::Invited),
         };
         assert_eq!(register.operation("creator-1"), Some(("op-1", true)));
         assert_eq!(register.operation("crew-2"), Some(("op-1", false)));
         assert!(register.send(&api, "creator-1").is_ok());
-        let remove = OperationChange::RemoveParticipation {
+        let remove = OperationChange::Participation {
+            expected: Some(ParticipationStatus::Invited),
+            status: None,
             id: "op-1".into(),
             member: Some("crew-2".into()),
         };
         assert_eq!(remove.operation("creator-1"), Some(("op-1", true)));
         assert!(remove.send(&api, "creator-1").is_ok());
         let requests = server.join().unwrap();
-        assert_eq!(requests[0]["id"], "op-1__crew-2");
-        assert_eq!(requests[0]["data"]["member_id"], "crew-2");
-        assert_eq!(requests[1]["id"], "op-1__crew-2");
-        assert_eq!(requests[1]["action"], "del");
+        assert_eq!(requests[0]["member_id"], "crew-2");
+        assert_eq!(requests[0]["status"], "registered");
+        assert_eq!(requests[1]["member_id"], "crew-2");
+        assert!(requests[1]["status"].is_null());
     }
 
     #[test]

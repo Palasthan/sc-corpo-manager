@@ -222,8 +222,6 @@ impl Fleet {
             owner_id: Some(member.id.clone()),
             category: None,
             capacity_scu: None,
-            location: None,
-            status: Default::default(),
             pledge: form.pledge,
             created_at: Timestamp::now().to_string(),
         };

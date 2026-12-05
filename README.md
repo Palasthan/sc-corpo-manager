@@ -116,7 +116,11 @@ Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
   cargo en SCU proviennent du Wiki. La fiche affiche les caractéristiques du Wiki et peut ouvrir
   le visualiseur 3D RSI sous Windows.
 - **Planning** affiche les opérations de la corporation par semaine. La fiche d’une opération
-  permet de gérer son inscription et, pour l’organisateur, les participants et le statut de l’opération.
+  permet à chaque membre de choisir **Confirmé** ou **Peut-être**, même sans invitation.
+  Le créateur peut inviter d’autres membres dès la création, annuler une invitation en attente
+  et modifier le statut de l’opération. À la connexion, les invitations aux opérations planifiées
+  à venir sont regroupées dans une fenêtre. **Décliner** retire l’invitation et **Fermer** la reporte.
+  Les anciennes inscriptions **Inscrit** apparaissent comme **Invité**, et **Réserve** devient **Peut-être**.
 - **Tricount** partage les dépenses et gains en aUEC entiers. Le payeur ou destinataire du gain
   est coché par défaut. Ajoute les participants externes un par un avec **+**.
   Seul le déclarant peut supprimer sa ligne. Une ligne ancienne dont l’auteur est inconnu

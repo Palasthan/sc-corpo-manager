@@ -105,7 +105,7 @@ function doPost(e) {
     const rows = readCorpoRows(sheet);
     const sheetReadMs = Date.now() - readStart;
     const response = handleCorpoRequest(body, book, sheet, rows, corpoMember(handle, rows), members);
-    if (response.ok && ['upsert', 'del', 'blueprints_import', 'stock_deposit', 'stock_edit', 'stock_move', 'expense_receive', 'refinery_status', 'salvage_update', 'salvage_close'].includes(body.action)) SpreadsheetApp.flush();
+    if (response.ok && ['upsert', 'del', 'operation_create', 'participation_change', 'blueprints_import', 'stock_deposit', 'stock_edit', 'stock_move', 'expense_receive', 'refinery_status', 'salvage_update', 'salvage_close'].includes(body.action)) SpreadsheetApp.flush();
     if (body.metrics === true) {
       response.metrics = { scriptMs: Date.now() - scriptStart, sheetReadMs, lockWaitMs: readStart - lockStart, rowsRead: rows.length };
     }
@@ -120,6 +120,10 @@ function doPost(e) {
 function handleCorpoRequest(body, book, sheet, rows, member, tokens) {
   const { action, table } = body;
   switch (action) {
+    case 'operation_create':
+      return createCorpoOperation(body, sheet, rows, member, tokens);
+    case 'participation_change':
+      return changeCorpoParticipation(body, sheet, rows, member, tokens);
     case 'me':
       return { ok: true, member };
     case 'blueprints_list': {
@@ -165,6 +169,16 @@ function handleCorpoRequest(body, book, sheet, rows, member, tokens) {
     case 'upsert':
     case 'del': {
       if (!CORPO_TABLES.has(table)) return { ok: false, error: 'Table inconnue' };
+      if (table === 'participants') {
+        const previous = rows.find((row) => row.table === table && row.id === body.id);
+        const record = action === 'del' ? previous?.data : body.data;
+        if (!record && action === 'del') return { ok: true };
+        if (!record || body.id !== record.operation_id + '__' + record.member_id) return { ok: false, error: 'Participation invalide.' };
+        return changeCorpoParticipation({
+          operation_id: record.operation_id, member_id: record.member_id,
+          status: action === 'del' ? null : record.status,
+        }, sheet, rows, member, tokens);
+      }
       if (table === WISHLIST_BP) return writeBlueprintWish(body, sheet, rows, member);
       if (action === 'upsert' && table === 'stock') return { ok: false, error: 'Action inconnue' };
       const id = body.id ? String(body.id) : 'id_' + Utilities.getUuid();
@@ -214,6 +228,66 @@ function handleCorpoRequest(body, book, sheet, rows, member, tokens) {
     default:
       return { ok: false, error: 'Action inconnue' };
   }
+}
+
+function createCorpoOperation(body, sheet, rows, member, tokens) {
+  const { id, data, invitees } = body;
+  if (typeof id !== 'string' || !/^op_[a-zA-Z0-9-]{1,60}$/.test(id)) return { ok: false, error: 'Identifiant invalide.' };
+  const existing = rows.find((row) => row.table === 'operations' && row.id === id);
+  if (existing) {
+    return existing.data.created_by === member.id
+      ? { ok: true, id, item: { ...existing.data, id } }
+      : { ok: false, error: 'Accès refusé.' };
+  }
+  if (!data || typeof data.title !== 'string' || !data.title.trim() ||
+      typeof data.start_time !== 'string' || !Number.isFinite(Date.parse(data.start_time)) ||
+      typeof data.location !== 'string' || typeof data.description !== 'string' || !Array.isArray(invitees)) {
+    return { ok: false, error: 'Opération invalide.' };
+  }
+  const guests = [...new Set(invitees)];
+  const directory = new Set(corpoTableItems('members', rows, tokens).map((person) => person.id));
+  if (guests.some((target) => target === member.id || !directory.has(target))) return { ok: false, error: 'Invité invalide.' };
+  const operation = { title: data.title.trim(), location: data.location, description: data.description,
+    start_time: data.start_time, status: 'planned', created_by: member.id, created_at: new Date().toISOString() };
+  const values = [['operations', id, JSON.stringify(operation)], ...guests.map((target) =>
+    ['participants', id + '__' + target, JSON.stringify({ operation_id: id, member_id: target, status: 'registered', role: '' })])];
+  const last = sheet.getLastRow();
+  const extra = last + values.length - sheet.getMaxRows();
+  if (extra > 0) sheet.insertRowsAfter(sheet.getMaxRows(), extra);
+  sheet.getRange(last + 1, 1, values.length, 3).setValues(values);
+  return { ok: true, id, item: { ...operation, id } };
+}
+
+function changeCorpoParticipation(body, sheet, rows, member, tokens) {
+  const { operation_id, member_id, status } = body;
+  const id = operation_id + '__' + member_id;
+  const op = rows.find((row) => row.table === 'operations' && row.id === operation_id);
+  const old = rows.find((row) => row.table === 'participants' && row.id === id);
+  const current = old ? (old.data.status ?? 'registered') : null;
+  const own = member_id === member.id;
+  const denied = { ok: false, error: 'Action de participation refusée.' };
+  if (!op) {
+    if (own && body.action === 'participation_change' && body.expected != null) {
+      return { ok: true, conflict: true, item: null };
+    }
+    return denied;
+  }
+  if (old && (old.data.operation_id !== operation_id || old.data.member_id !== member_id)) return denied;
+  if (own ? ![null, 'confirmed', 'bench'].includes(status)
+          : op.data.created_by !== member.id || ![null, 'registered'].includes(status)) return denied;
+  if (current === status) return { ok: true, item: old?.data ?? null };
+  if (body.action === 'participation_change' && body.expected !== current) {
+    return { ok: true, conflict: true, item: old?.data ?? null };
+  }
+  if (!own && current !== null && current !== 'registered') return denied;
+  if (status === null) {
+    sheet.deleteRow(old.row);
+    return { ok: true, item: null };
+  }
+  if (!own && !corpoTableItems('members', rows, tokens).some((person) => person.id === member_id)) return denied;
+  const item = { role: '', ...old?.data, operation_id, member_id, status };
+  writeCorpoRow(sheet, 'participants', id, item, old);
+  return { ok: true, item };
 }
 
 function writeBlueprintWish(body, sheet, rows, member) {
@@ -669,12 +743,6 @@ function canWriteCorpoRow(table, id, memberId, previous, next, rows, replayCreat
     case 'expenses':
       // A create-only retry can return an old row without assigning it a declarant.
       return !previous || previous.created_by === memberId || (replayCreation && !previous.created_by);
-    case 'participants': {
-      const record = next || previous;
-      if (id !== record.operation_id + '__' + record.member_id) return false;
-      const op = rows.find((r) => r.table === 'operations' && r.id === record.operation_id);
-      return (!next || Boolean(op)) && (record.member_id === memberId || op?.data.created_by === memberId);
-    }
     default:
       return true;
   }

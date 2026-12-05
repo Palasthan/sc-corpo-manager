@@ -365,6 +365,8 @@ pub(crate) struct ApiResponse {
     member: Option<Member>,
     #[serde(default)]
     pub(crate) item: Value,
+    #[serde(default)]
+    pub(crate) conflict: bool,
     #[serde(rename = "removedId")]
     pub(crate) removed_id: Option<String>,
     #[serde(default)]

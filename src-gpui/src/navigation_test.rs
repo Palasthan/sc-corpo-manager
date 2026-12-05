@@ -23,10 +23,11 @@ use crate::{
 fn renders_every_tab_with_an_authenticated_session() {
     assert!(Preferences::load().unwrap().endpoint.is_empty());
     let profile = json!({ "id": "pilot-1", "handle": "Ada", "display_name": "Ada" });
+    let other = json!({ "id": "pilot-2", "handle": "Lin", "display_name": "Lin" });
     let (api, server) = fixture(vec![
         json!({ "ok": true, "member": profile }),
         json!({ "ok": true, "tables": {
-            "members": [profile], "ships": [], "operations": [], "participants": []
+            "members": [profile, other], "ships": [], "operations": [], "participants": []
         } }),
         // Hangar reads the corporation tables and the catalogue concurrently.
         json!({ "ok": true, "tables": { "expenses": [], "refinery": [] }, "blueprints": [] }),
@@ -63,8 +64,18 @@ fn renders_every_tab_with_an_authenticated_session() {
                         cx.update_window(window, |_, window, cx| {
                             shell.update(cx, |shell, cx| {
                                 assert!(shell.corporation.is_some(), "Lost the session on {label}");
+                                if page == Page::Hangar {
+                                    shell.hangar_member = Some("pilot-2".into());
+                                }
                                 shell.navigate(page, window, cx);
                                 assert!(shell.page == page, "Could not open {label}");
+                                if page == Page::Tricount {
+                                    assert_eq!(shell.hangar_member.as_deref(), Some("pilot-2"));
+                                    assert_eq!(
+                                        shell.account.read(cx).member().unwrap().id,
+                                        "pilot-1"
+                                    );
+                                }
                             });
                         })
                         .unwrap();
@@ -101,4 +112,134 @@ fn renders_every_tab_with_an_authenticated_session() {
     assert_eq!(calls[0]["action"], "me");
     assert_eq!(calls[4]["table"], "stock");
     assert_eq!(calls[5]["table"], "salvage");
+}
+
+#[test]
+#[ignore = "requires the Windows desktop and a temporary LOCALAPPDATA directory"]
+fn startup_invitations_defer_retry_and_follow_the_authenticated_session() {
+    use crate::{
+        InvitationDialog,
+        corporation::{OperationChange, ParticipationStatus},
+    };
+    use gpui_kit::{Keystroke, component::WindowExt};
+
+    assert!(Preferences::load().unwrap().endpoint.is_empty());
+    let member = json!({"id":"pilot", "handle":"Ada", "display_name":"Ada"});
+    let tables = json!({"ok":true, "tables":{
+        "members":[member], "ships":[],
+        "operations":[{"id":"op_test","status":"planned","start_time":"2099-01-01T10:00:00Z","title":"Sortie"}],
+        "participants":[{"operation_id":"op_test","member_id":"pilot","status":"registered"}]
+    }});
+    let (api, first) =
+        crate::backend::tests::fixture_with_timeout(vec![tables.clone()], Duration::from_secs(30));
+    let (next_api, second) = crate::backend::tests::fixture_with_timeout(
+        vec![
+            tables,
+            json!({"ok":false,"error":"Connexion interrompue"}),
+            json!({"ok":true,"item":{"operation_id":"op_test","member_id":"pilot","status":"confirmed"}}),
+            json!({"ok":true,"items":[{"operation_id":"op_test","member_id":"pilot","status":"confirmed"}]}),
+        ],
+        Duration::from_secs(30),
+    );
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let mut shell = None;
+            let (window, _) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                let view = cx.new(|cx| Shell::new(window, cx));
+                shell = Some(view.clone());
+                view
+            })
+            .unwrap();
+            let shell = shell.unwrap();
+            let account = shell.read(cx).account.clone();
+            let profile: crate::backend::Member = serde_json::from_value(member).unwrap();
+            account.update(cx, |a, cx| a.install_test_session(api, profile.clone(), cx));
+            let executor = cx.background_executor().clone();
+            cx.spawn(async move |cx| {
+                let mut next_api = Some(next_api);
+                for step in 0..5 {
+                    let mut ready = false;
+                    for _ in 0..100 {
+                        executor.timer(Duration::from_millis(50)).await;
+                        ready = cx.update(|cx| {
+                            cx.update_window(window, |_, window, cx| {
+                                let dialog_open = window.has_active_dialog(cx);
+                                let state = shell.read(cx);
+                                let Some(entity) = state.corporation.clone() else {
+                                    return false;
+                                };
+                                let data = entity.read(cx);
+                                if data.reading || data.saving || data.operations.is_none() {
+                                    return false;
+                                }
+                                match step {
+                                    0 => {
+                                        assert!(dialog_open);
+                                        window.dispatch_keystroke(
+                                            Keystroke::parse("escape").unwrap(),
+                                            cx,
+                                        );
+                                    }
+                                    1 => {
+                                        assert!(
+                                            shell.read(cx).invitations
+                                                == InvitationDialog::Finished
+                                        );
+                                        assert!(!dialog_open);
+                                        account.update(cx, |a, cx| {
+                                            a.install_test_session(
+                                                next_api.take().unwrap(),
+                                                profile.clone(),
+                                                cx,
+                                            )
+                                        });
+                                    }
+                                    2 | 3 => {
+                                        assert!(dialog_open);
+                                        if step == 3 {
+                                            assert!(data.error.is_some());
+                                        }
+                                        entity.update(cx, |data, cx| {
+                                            data.change_operation(
+                                                OperationChange::Participation {
+                                                    id: "op_test".into(),
+                                                    member: None,
+                                                    expected: Some(ParticipationStatus::Invited),
+                                                    status: Some(ParticipationStatus::Confirmed),
+                                                },
+                                                |_| {},
+                                                cx,
+                                            )
+                                        });
+                                    }
+                                    _ => {
+                                        assert!(
+                                            shell.read(cx).invitations
+                                                == InvitationDialog::Finished
+                                        );
+                                        assert!(!dialog_open);
+                                        assert!(
+                                            data.participants.as_ref().unwrap().rows[0].status
+                                                == ParticipationStatus::Confirmed
+                                        );
+                                    }
+                                }
+                                true
+                            })
+                            .unwrap()
+                        });
+                        if ready {
+                            break;
+                        }
+                    }
+                    assert!(ready, "Invitation step {step} timed out");
+                }
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert_eq!(first.join().unwrap().len(), 1);
+    assert_eq!(second.join().unwrap().len(), 4);
 }

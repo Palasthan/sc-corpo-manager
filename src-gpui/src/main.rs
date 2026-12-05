@@ -125,7 +125,17 @@ impl Page {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InvitationDialog {
+    Pending,
+    Open,
+    Finished,
+}
+
 struct Shell {
+    invitations: InvitationDialog,
+    #[cfg(windows)]
+    checking_release_notes: bool,
     #[cfg(windows)]
     intro: Option<intro::Intro>,
     #[cfg(windows)]
@@ -181,6 +191,9 @@ impl Shell {
         Self {
             #[cfg(windows)]
             intro: None,
+            invitations: InvitationDialog::Pending,
+            #[cfg(windows)]
+            checking_release_notes: false,
             #[cfg(windows)]
             update: updates::State::Idle,
             #[cfg(windows)]
@@ -224,6 +237,88 @@ impl Shell {
                 .update(cx, |account, cx| account.focus_token(window, cx));
         }
         self.show_release_notes(window, cx);
+        self.sync_invitations(window, cx);
+    }
+
+    fn reset_invitations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.invitations == InvitationDialog::Open {
+            window.close_dialog(cx);
+        }
+        self.invitations = InvitationDialog::Pending;
+    }
+
+    fn sync_invitations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.invitations == InvitationDialog::Finished {
+            return;
+        }
+        #[cfg(windows)]
+        if self.intro.is_some()
+            || self.startup_update != updates::StartupGate::Open
+            || self.checking_release_notes
+            || self.release_notes.is_some()
+        {
+            return;
+        }
+        let Some(corporation) = self.corporation.clone() else {
+            return;
+        };
+        let Some(member) = self.account.read(cx).member().map(|m| m.id.clone()) else {
+            return;
+        };
+        let data = corporation.read(cx);
+        let (Some(operations), Some(people)) = (&data.operations, &data.participants) else {
+            return;
+        };
+        if planning::pending_invitations(
+            &operations.rows,
+            &people.rows,
+            &member,
+            jiff::Timestamp::now(),
+        )
+        .is_empty()
+        {
+            if self.invitations == InvitationDialog::Open {
+                window.close_dialog(cx);
+            }
+            self.invitations = InvitationDialog::Finished;
+            return;
+        }
+        if self.invitations == InvitationDialog::Open {
+            window.refresh();
+            return;
+        }
+        if window.has_active_dialog(cx) {
+            return;
+        }
+        self.invitations = InvitationDialog::Open;
+        let account = self.account.clone();
+        let shell = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let close = shell.clone();
+            let dismiss = shell.clone();
+            dialog
+                .title(heading("Invitations aux opérations"))
+                .width(px(560.))
+                .child(planning::invitation_list(
+                    &corporation,
+                    &member,
+                    account.read(cx).accent().color(),
+                    cx,
+                ))
+                .on_close(move |_, _, cx| {
+                    let _ = close.update(cx, |shell, _| {
+                        shell.invitations = InvitationDialog::Finished
+                    });
+                })
+                .footer(Button::new("dismiss-invitations").label("Fermer").on_click(
+                    move |_, window, cx| {
+                        let _ = dismiss.update(cx, |shell, _| {
+                            shell.invitations = InvitationDialog::Finished
+                        });
+                        window.close_dialog(cx);
+                    },
+                ))
+        });
     }
 
     fn sync_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -234,6 +329,7 @@ impl Shell {
                 .as_ref()
                 .is_some_and(|data| data.read(cx).belongs_to(&api));
             if !same_session {
+                self.reset_invitations(window, cx);
                 table_sort::reset(cx);
                 self.page = Page::Dashboard;
                 self.news = None;
@@ -271,7 +367,11 @@ impl Shell {
                 let data = cx.new(|_| Corporation::new(api, account.clone()));
                 self.planning = Some(cx.new(|cx| Planning::new(data.clone(), account.clone(), cx)));
                 self.fleet = Some(cx.new(|cx| Fleet::new(data.clone(), account, window, cx)));
-                cx.observe(&data, |_, _, cx| cx.notify()).detach();
+                cx.observe_in(&data, window, |shell, _, window, cx| {
+                    shell.sync_invitations(window, cx);
+                    cx.notify();
+                })
+                .detach();
                 data.update(cx, |data, cx| data.visit(Some(View::Dashboard), cx));
                 self.corporation = Some(data);
             }
@@ -283,6 +383,7 @@ impl Shell {
             if self.page.has_sheet() && self.corporation.is_some() {
                 window.close_sheet(cx);
             }
+            self.reset_invitations(window, cx);
             self.corporation = None;
             self.fleet = None;
             self.news = None;
@@ -369,7 +470,7 @@ impl Shell {
             if page == Page::Stock && self.stock.is_none() {
                 let member = member.clone();
                 let stock = cx.new(|cx| Stock::new(data.clone(), &endpoint, member, window, cx));
-                stock.update(cx, |stock, cx| stock.load_catalog(cx));
+                stock.update(cx, |stock, cx| stock.load_catalog(window, cx));
                 self.stock = Some(stock);
             }
             if page == Page::Salvage && self.salvage.is_none() {

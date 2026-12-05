@@ -37,6 +37,14 @@ impl Shell {
             .as_deref()
             .and_then(|id| members.iter().find(|member| member.id == id))
             .unwrap_or(member);
+        let own_hangar = focus.id == member.id;
+        let panel_title = |personal: &str, other: &str| {
+            if own_hangar {
+                personal.to_owned()
+            } else {
+                format!("{other} de @{}", focus.handle)
+            }
+        };
         let catalog = self.catalog.as_ref().map(|entity| entity.read(cx));
         let blueprints = catalog.and_then(|catalog| catalog.recipes_for(&focus.handle));
         let loading = corporation.reading;
@@ -133,8 +141,12 @@ impl Shell {
             .flex_1()
             .min_w_0()
             .child(panel_header(
-                "Mon argent (Tricount)".into(),
-                "Ouvrir",
+                panel_title("Mon argent (Tricount)", "Solde"),
+                if own_hangar {
+                    "Ouvrir"
+                } else {
+                    "Ouvrir le Tricount de la corporation"
+                },
                 Page::Tricount,
                 cx,
             ))
@@ -146,7 +158,7 @@ impl Shell {
             .children(transfers);
 
         let ships_panel = summary_panel(
-            "Mes vaisseaux",
+            panel_title("Mes vaisseaux", "Vaisseaux"),
             "Flotte",
             Page::Fleet,
             ships.as_deref(),
@@ -164,12 +176,12 @@ impl Shell {
                 } else {
                     label
                 };
-                summary_row(label, ship.location.clone().unwrap_or_default())
+                summary_row(label, String::new())
             },
         );
 
         let blueprints_panel = summary_panel(
-            "Mes blueprints",
+            panel_title("Mes blueprints", "Blueprints"),
             "Blueprints",
             Page::Blueprints,
             blueprints.as_deref(),
@@ -184,7 +196,7 @@ impl Shell {
         );
 
         let operations_panel = summary_panel(
-            "Mes opérations à venir",
+            panel_title("Mes opérations à venir", "Opérations à venir"),
             "Planning",
             Page::Planning,
             operations.as_deref(),
@@ -194,7 +206,7 @@ impl Shell {
             |(operation, start)| summary_row(operation.title.clone(), local_date(*start, true)),
         );
         let jobs_panel = summary_panel(
-            "Ma fonderie en cours",
+            panel_title("Ma fonderie en cours", "Fonderie en cours"),
             "Fonderie",
             Page::Refinery,
             jobs.as_deref(),
@@ -295,7 +307,7 @@ fn member_picker(members: &[Member], focus: &Member, cx: &Context<Shell>) -> imp
     Button::new("hangar-member")
         .ghost()
         .dropdown_caret(true)
-        .label(format!("Je suis @{}", focus.handle))
+        .label(format!("Hangar de @{}", focus.handle))
         .disabled(entries.len() < 2)
         .dropdown_menu(move |mut menu, _, _| {
             for (id, title) in &entries {
@@ -318,6 +330,7 @@ fn member_picker(members: &[Member], focus: &Member, cx: &Context<Shell>) -> imp
 fn panel_header(title: String, button: &'static str, page: Page, cx: &Context<Shell>) -> Div {
     div()
         .flex()
+        .flex_wrap()
         .items_center()
         .justify_between()
         .gap_2()
@@ -332,7 +345,7 @@ fn panel_header(title: String, button: &'static str, page: Page, cx: &Context<Sh
 }
 
 fn summary_panel<T>(
-    title: &'static str,
+    title: String,
     button: &'static str,
     page: Page,
     entries: Option<&[T]>,
@@ -341,10 +354,10 @@ fn summary_panel<T>(
     cx: &Context<Shell>,
     render: impl Fn(&T) -> Div,
 ) -> Div {
-    let label = entries.map_or_else(
-        || title.to_owned(),
-        |entries| format!("{title} ({})", entries.len()),
-    );
+    let label = match entries {
+        Some(entries) => format!("{title} ({})", entries.len()),
+        None => title,
+    };
     card()
         .flex_1()
         .min_w_0()

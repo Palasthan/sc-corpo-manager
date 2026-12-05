@@ -85,17 +85,20 @@ fn mark_seen(marker: &Path) {
 }
 
 impl Shell {
-    pub(crate) fn load_release_notes(&self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn load_release_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.checking_release_notes = true;
         let task = cx.background_spawn(async {
             let directory = Preferences::directory().ok()?;
             unseen_notes(marker_path(&directory, VERSION), fetch_notes)
         });
         cx.spawn_in(window, async move |view, cx| {
-            let Some(notes) = task.await else { return };
+            let notes = task.await;
             let _ = cx.update(|window, cx| {
                 let _ = view.update(cx, |shell, cx| {
-                    shell.release_notes = Some(notes);
+                    shell.checking_release_notes = false;
+                    shell.release_notes = notes;
                     shell.show_release_notes(window, cx);
+                    shell.sync_invitations(window, cx);
                 });
             });
         })
@@ -110,14 +113,21 @@ impl Shell {
             return;
         };
         let markdown = SharedString::from(notes.markdown);
+        let shell = cx.weak_entity();
         window.open_dialog(cx, move |dialog, _, _| {
+            let after_close = shell.clone();
+            let after_button = shell.clone();
             let marker = notes.marker.clone();
             let close_marker = marker.clone();
             dialog
                 .title(heading(format!("Nouveautés de la version {VERSION}")))
                 .width(px(640.))
                 .overlay_closable(false)
-                .on_close(move |_, _, _| mark_seen(&close_marker))
+                .on_close(move |_, window, cx| {
+                    mark_seen(&close_marker);
+                    let _ = after_close
+                        .update(cx, |_, cx| cx.defer_in(window, Shell::sync_invitations));
+                })
                 .child(
                     div()
                         .id("release-notes-scroll")
@@ -143,6 +153,8 @@ impl Shell {
                             .on_click(move |_, window, cx| {
                                 mark_seen(&marker);
                                 window.close_dialog(cx);
+                                let _ = after_button
+                                    .update(cx, |shell, cx| shell.sync_invitations(window, cx));
                             }),
                     ),
                 )

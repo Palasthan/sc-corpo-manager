@@ -128,6 +128,25 @@ pub struct StockUpdate {
     pub removed: Vec<String>,
 }
 
+pub fn send_stock_deposits(
+    lots: Vec<StockLot>,
+    mut send: impl FnMut(StockLot) -> Result<StockUpdate, ApiError>,
+) -> Vec<(String, Result<StockUpdate, ApiError>)> {
+    let mut invalid_token = false;
+    lots.into_iter()
+        .map(|lot| {
+            let id = lot.id.clone();
+            let result = if invalid_token {
+                Err(ApiError::InvalidToken)
+            } else {
+                send(lot)
+            };
+            invalid_token = matches!(result, Err(ApiError::InvalidToken));
+            (id, result)
+        })
+        .collect()
+}
+
 impl StockChange {
     pub fn send(self, api: &Authenticated) -> Result<StockUpdate, ApiError> {
         match self {
@@ -186,6 +205,49 @@ fn incomplete_stock(_: serde_json::Error) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::backend::tests::fixture;
+
+    #[test]
+    fn stock_batch_keeps_each_request_and_stops_sending_after_token_rejection() {
+        let lot = |index: usize| StockLot {
+            id: format!("st_00000000-0000-4000-8000-{index:012}"),
+            owner: "Ada".into(),
+            owner_id: Some("pilot-1".into()),
+            commodity_uuid: "gold".into(),
+            name: "Gold".into(),
+            location: format!("Lieu {index}"),
+            quality: None,
+            scu: 1.125,
+            note: String::new(),
+            deposited_at: String::new(),
+            created_at: String::new(),
+        };
+        let confirmed = |index| json!({"ok": true, "item": lot(index)});
+        let (api, server) = fixture(vec![
+            confirmed(1),
+            json!({"ok": true}),
+            confirmed(3),
+            json!({"ok": false, "code": "invalid_token"}),
+            confirmed(2),
+        ]);
+        let send = |lot| StockChange::Deposit(lot).send(&api);
+        let results = send_stock_deposits((1..=5).map(lot).collect(), send);
+        assert!(results[0].1.is_ok());
+        assert!(matches!(results[1].1, Err(ApiError::Backend(_))));
+        assert!(results[2].1.is_ok());
+        assert!(matches!(results[3].1, Err(ApiError::InvalidToken)));
+        assert!(matches!(results[4].1, Err(ApiError::InvalidToken)));
+        let retry = send_stock_deposits(vec![lot(2)], send);
+        assert!(retry[0].1.is_ok());
+
+        let calls = server.join().unwrap();
+        for (request, index) in calls.iter().zip([1, 2, 3, 4, 2]) {
+            assert_eq!(request["action"], "stock_deposit");
+            assert_eq!(request["requestId"], lot(index).id);
+            assert_eq!(request["data"]["location"], lot(index).location);
+        }
+        assert_eq!(calls[1], calls[4]);
+    }
 
     #[test]
     fn stock_quantities_keep_three_decimal_places() {

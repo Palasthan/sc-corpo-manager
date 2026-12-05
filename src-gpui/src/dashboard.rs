@@ -9,7 +9,7 @@ use jiff::Timestamp;
 use crate::{
     Page, Shell,
     backend::MemberStatus,
-    corporation::{ShipStatus, local_date, owner_names, participant_count},
+    corporation::{local_date, owner_names, participation_summary},
     theme::{MUTED, card, heading},
 };
 
@@ -48,14 +48,6 @@ impl Shell {
                 .count();
             member_label = format!("Membres ({active} actifs)");
         }
-        let mut ship_label = "Vaisseaux".to_string();
-        if let Some(ships) = ships {
-            let flyable = ships
-                .iter()
-                .filter(|ship| ship.status == ShipStatus::Flyable)
-                .count();
-            ship_label = format!("Vaisseaux ({flyable} prêts)");
-        }
         let owners = owner_names(members.unwrap_or_default());
         let pending = data.reading || data.saving;
         let error = data.error.clone();
@@ -68,7 +60,7 @@ impl Shell {
         };
         let statistics = [
             (member_label, members.map(<[_]>::len)),
-            (ship_label, ships.map(<[_]>::len)),
+            ("Vaisseaux".into(), ships.map(<[_]>::len)),
             ("Opérations à venir".into(), upcoming.as_ref().map(Vec::len)),
         ];
         div()
@@ -148,7 +140,12 @@ impl Shell {
                             .as_deref()
                             .filter(|location| !location.is_empty())
                             .unwrap_or("Lieu à définir");
-                        let count = participant_count(participants.unwrap_or_default(), operation);
+                        let count = participation_summary(
+                            participants
+                                .unwrap_or_default()
+                                .iter()
+                                .filter(|p| p.operation_id == operation.id),
+                        );
                         div()
                             .flex()
                             .flex_col()
@@ -159,7 +156,7 @@ impl Shell {
                                     .child(operation.title.clone()),
                             )
                             .child(muted(format!("{start} — {location}")))
-                            .child(muted(format!("{count} inscrit(s)")))
+                            .child(muted(count))
                     } else {
                         muted(fallback)
                     }),
@@ -216,12 +213,7 @@ impl Shell {
                                     .and_then(|id| owners.get(id))
                                     .copied()
                                     .unwrap_or("?");
-                                let location = ship.location.as_deref().unwrap_or_default();
-                                summary_line(
-                                    ship.model.clone(),
-                                    format!("{owner} · {location}"),
-                                    None,
-                                )
+                                summary_line(ship.model.clone(), owner.to_owned(), None)
                             }))
                             .when(ships.is_none_or(<[_]>::is_empty), |list| {
                                 list.child(muted(if pending {

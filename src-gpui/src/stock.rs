@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
 
 use gpui_kit::{
     base::Disableable,
@@ -7,6 +10,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         input::{Input, InputEvent, InputState},
         menu::{DropdownMenu, PopupMenuItem},
+        select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
     },
     prelude::FluentBuilder,
     *,
@@ -48,7 +52,7 @@ struct Draft {
 }
 
 struct Form {
-    original: Option<StockLot>,
+    original: StockLot,
     commodity: Entity<InputState>,
     choice: Option<(String, String)>,
     location: Entity<InputState>,
@@ -60,10 +64,69 @@ struct Form {
     _subscriptions: Vec<Subscription>,
 }
 
+struct DepositRow {
+    id: String,
+    commodity: Entity<SelectState<SearchableVec<CommodityId>>>,
+    quantity: Entity<InputState>,
+    quality: Entity<InputState>,
+    location: Entity<InputState>,
+    error: Option<String>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl SelectItem for CommodityId {
+    type Value = String;
+
+    fn title(&self) -> SharedString {
+        material_name(&self.name).into()
+    }
+
+    fn value(&self) -> &String {
+        &self.uuid
+    }
+
+    fn matches(&self, query: &str) -> bool {
+        let query = stock_key(query);
+        stock_key(&self.name).contains(&query) || stock_key(&self.title()).contains(&query)
+    }
+}
+
+impl DepositRow {
+    fn lot(
+        &self,
+        catalog: &[CommodityId],
+        member: &Member,
+        now: &str,
+        cx: &App,
+    ) -> Result<StockLot, &'static str> {
+        let commodity = self
+            .commodity
+            .read(cx)
+            .selected_value()
+            .and_then(|id| catalog.iter().find(|row| row.uuid == *id))
+            .ok_or("Choisis une marchandise du catalogue.")?;
+        let (scu, quality, location) =
+            stock_fields(&self.quantity, &self.quality, &self.location, cx)?;
+        Ok(StockLot {
+            id: self.id.clone(),
+            owner: member.handle.clone(),
+            owner_id: Some(member.id.clone()),
+            commodity_uuid: commodity.uuid.clone(),
+            name: commodity.name.clone(),
+            location,
+            quality,
+            scu,
+            note: String::new(),
+            deposited_at: now.to_owned(),
+            created_at: now.to_owned(),
+        })
+    }
+}
+
 pub struct Stock {
     data: Entity<Corporation>,
     member: Member,
-    queue: Result<PendingQueue<StockLot>, String>,
+    queue: Result<Rc<PendingQueue<StockLot>>, String>,
     drafts: Vec<Draft>,
     catalog: Option<Vec<CommodityId>>,
     catalog_loading: bool,
@@ -73,6 +136,8 @@ pub struct Stock {
     owner: Option<String>,
     location: Option<String>,
     form: Option<Form>,
+    batch: Vec<DepositRow>,
+    batch_location: Option<EntityId>,
     relocate: Entity<InputState>,
     relocation_open: bool,
     error: Option<String>,
@@ -87,30 +152,30 @@ impl Stock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let queue = PendingQueue::open(endpoint, &member.id).map_err(|error| error.to_string());
-        let (drafts, error) =
-            match queue
-                .as_ref()
-                .map_err(Clone::clone)
-                .and_then(|queue: &PendingQueue<StockLot>| {
-                    queue.load().map_err(|error| error.to_string())
-                }) {
-                Ok((mut lots, unreadable)) => {
-                    lots.sort_by(|a, b| a.created_at.cmp(&b.created_at));
-                    (
-                        lots.into_iter()
-                            .map(|lot| Draft {
-                                lot,
-                                restored: true,
-                                error: Some("Confirmation du dépôt en attente.".into()),
-                            })
-                            .collect(),
-                        (unreadable > 0)
-                            .then(|| format!("{unreadable} dépôt(s) en attente illisible(s).")),
-                    )
-                }
-                Err(error) => (Vec::new(), Some(error)),
-            };
+        let queue = PendingQueue::<StockLot>::open(endpoint, &member.id)
+            .map(Rc::new)
+            .map_err(|error| error.to_string());
+        let (drafts, error) = match queue
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|queue| queue.load().map_err(|error| error.to_string()))
+        {
+            Ok((mut lots, unreadable)) => {
+                lots.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+                (
+                    lots.into_iter()
+                        .map(|lot| Draft {
+                            lot,
+                            restored: true,
+                            error: Some("Confirmation du dépôt en attente.".into()),
+                        })
+                        .collect(),
+                    (unreadable > 0)
+                        .then(|| format!("{unreadable} dépôt(s) en attente illisible(s).")),
+                )
+            }
+            Err(error) => (Vec::new(), Some(error)),
+        };
         let query = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Rechercher une marchandise, un membre ou un lieu…")
@@ -146,6 +211,8 @@ impl Stock {
             owner: None,
             location: None,
             form: None,
+            batch: Vec::new(),
+            batch_location: None,
             relocate,
             relocation_open: false,
             error,
@@ -153,22 +220,31 @@ impl Stock {
         }
     }
 
-    pub fn load_catalog(&mut self, cx: &mut Context<Self>) {
+    pub fn load_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.catalog_loading || self.catalog.is_some() {
             return;
         }
         self.catalog_loading = true;
         self.catalog_error = None;
         let request = cx.background_spawn(async { list_commodity_ids(&wiki_client()?, Some(3)) });
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             let result = request.await;
-            let _ = view.update(cx, |this, cx| {
-                this.catalog_loading = false;
-                match result {
-                    Ok(rows) => this.catalog = Some(rows),
-                    Err(error) => this.catalog_error = Some(error),
-                }
-                cx.notify();
+            let _ = cx.update(|window, cx| {
+                let _ = view.update(cx, |this, cx| {
+                    this.catalog_loading = false;
+                    match result {
+                        Ok(rows) => {
+                            for row in &this.batch {
+                                row.commodity.update(cx, |select, cx| {
+                                    select.set_items(rows.clone().into(), window, cx);
+                                });
+                            }
+                            this.catalog = Some(rows);
+                        }
+                        Err(error) => this.catalog_error = Some(error),
+                    }
+                    cx.notify();
+                });
             });
         })
         .detach();
@@ -213,29 +289,24 @@ impl Stock {
         data.reading || data.saving
     }
 
-    fn open_form(&mut self, lot: Option<StockLot>, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy(cx) || !self.drafts.is_empty() {
+    fn open_form(&mut self, lot: StockLot, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy(cx) || !self.drafts.is_empty() || !self.batch.is_empty() {
             return;
         }
         let commodity = cx.new(|cx| {
             InputState::new(window, cx)
-                .default_value(lot.as_ref().map(|row| row.name.clone()).unwrap_or_default())
+                .default_value(lot.name.clone())
                 .placeholder("Ex. Gold (Ore)")
         });
         let location = cx.new(|cx| {
             InputState::new(window, cx)
-                .default_value(
-                    lot.as_ref()
-                        .map(|row| row.location.clone())
-                        .unwrap_or_default(),
-                )
+                .default_value(lot.location.clone())
                 .placeholder("Ex. Orison, Hangar perso")
         });
         let quality = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(
-                    lot.as_ref()
-                        .and_then(|row| row.quality)
+                    lot.quality
                         .map(|value| value.to_string())
                         .unwrap_or_default(),
                 )
@@ -243,16 +314,12 @@ impl Stock {
         });
         let quantity = cx.new(|cx| {
             InputState::new(window, cx)
-                .default_value(
-                    lot.as_ref()
-                        .map(|row| row.scu.to_string())
-                        .unwrap_or_default(),
-                )
+                .default_value(lot.scu.to_string())
                 .placeholder("Ex. 1,125")
         });
         let note = cx.new(|cx| {
             InputState::new(window, cx)
-                .default_value(lot.as_ref().map(|row| row.note.clone()).unwrap_or_default())
+                .default_value(lot.note.clone())
                 .placeholder("Optionnel")
         });
         let subscriptions = [&commodity, &location, &quality, &quantity, &note]
@@ -279,9 +346,7 @@ impl Stock {
                 })
             })
             .collect();
-        let choice = lot
-            .as_ref()
-            .map(|row| (row.commodity_uuid.clone(), row.name.clone()));
+        let choice = Some((lot.commodity_uuid.clone(), lot.name.clone()));
         self.form = Some(Form {
             original: lot,
             commodity: commodity.clone(),
@@ -296,7 +361,7 @@ impl Stock {
         });
         self.error = None;
         commodity.read(cx).focus_handle(cx).focus(window, cx);
-        self.load_catalog(cx);
+        self.load_catalog(window, cx);
         cx.notify();
     }
 
@@ -325,40 +390,16 @@ impl Stock {
             cx.notify();
             return;
         };
-        let location = form.location.read(cx).value().trim().to_owned();
-        if location.is_empty() {
-            self.error = Some("Saisis un lieu de stockage.".into());
-            cx.notify();
-            return;
-        }
-        let Some(scu) = parse_stock_quantity(&form.quantity.read(cx).value()) else {
-            self.error = Some("Saisis une quantité positive avec au plus trois décimales.".into());
-            cx.notify();
-            return;
-        };
-        let quality_input = form.quality.read(cx).value();
-        let quality = if quality_input.trim().is_empty() {
-            None
-        } else {
-            let Ok(value) = quality_input.trim().replace(',', ".").parse::<f64>() else {
-                self.error = Some("Saisis une qualité positive ou laisse le champ vide.".into());
-                cx.notify();
-                return;
+        let (scu, quality, location) =
+            match stock_fields(&form.quantity, &form.quality, &form.location, cx) {
+                Ok(fields) => fields,
+                Err(error) => {
+                    self.error = Some(error.into());
+                    cx.notify();
+                    return;
+                }
             };
-            if !value.is_finite() || value < 0.0 {
-                self.error = Some("Saisis une qualité positive ou laisse le champ vide.".into());
-                cx.notify();
-                return;
-            }
-            Some(value)
-        };
-        let now = Timestamp::now().to_string();
         let lot = StockLot {
-            id: form
-                .original
-                .as_ref()
-                .map(|row| row.id.clone())
-                .unwrap_or_else(|| format!("st_{}", uuid::Uuid::new_v4())),
             owner: self.member.handle.clone(),
             owner_id: Some(self.member.id.clone()),
             commodity_uuid,
@@ -367,90 +408,208 @@ impl Stock {
             quality,
             scu,
             note: form.note.read(cx).value().trim().to_owned(),
-            deposited_at: form
-                .original
-                .as_ref()
-                .map(|row| row.deposited_at.clone())
-                .unwrap_or_else(|| now.clone()),
-            created_at: form
-                .original
-                .as_ref()
-                .map(|row| row.created_at.clone())
-                .unwrap_or(now),
+            ..form.original.clone()
         };
-        if form.original.is_some() {
-            self.change(StockChange::Edit(lot), cx);
-            return;
-        }
-        let saved = self
-            .queue
-            .as_ref()
-            .map_err(Clone::clone)
-            .and_then(|queue| queue.save(&lot).map_err(|error| error.to_string()));
-        if let Err(error) = saved {
-            self.error = Some(format!(
-                "Impossible de conserver le dépôt en attente. {error}"
-            ));
-            cx.notify();
+        self.change(StockChange::Edit(lot), cx);
+    }
+
+    fn add_deposit_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy(cx) || !self.drafts.is_empty() {
             return;
         }
         self.form = None;
-        self.drafts.push(Draft {
-            lot: lot.clone(),
+        self.error = None;
+        self.batch_location = None;
+        let catalog = self.catalog.clone().unwrap_or_default();
+        let commodity =
+            cx.new(|cx| SelectState::new(catalog.into(), None, window, cx).searchable(true));
+        let quantity = cx.new(|cx| InputState::new(window, cx).placeholder("Ex. 1,125"));
+        let quality = cx.new(|cx| InputState::new(window, cx).placeholder("Optionnel"));
+        let location = cx.new(|cx| InputState::new(window, cx).placeholder("Ex. Orison"));
+        let subscriptions = [
+            cx.subscribe(&location, |this, input, event, cx| {
+                if matches!(event, InputEvent::Focus | InputEvent::Change) {
+                    this.batch_location = Some(input.entity_id());
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&quantity, Self::close_batch_locations_on_focus),
+            cx.subscribe(&quality, Self::close_batch_locations_on_focus),
+            cx.subscribe(
+                &commodity,
+                |this, _, _: &SelectEvent<SearchableVec<CommodityId>>, cx| {
+                    this.batch_location = None;
+                    cx.notify();
+                },
+            ),
+        ];
+        self.batch.push(DepositRow {
+            id: format!("st_{}", uuid::Uuid::new_v4()),
+            commodity: commodity.clone(),
+            quantity,
+            quality,
+            location,
+            error: None,
+            _subscriptions: subscriptions.into(),
+        });
+        commodity.read(cx).focus_handle(cx).focus(window, cx);
+        self.load_catalog(window, cx);
+        cx.notify();
+    }
+
+    fn close_batch_locations_on_focus(
+        &mut self,
+        _: Entity<InputState>,
+        event: &InputEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Focus) {
+            self.batch_location = None;
+            cx.notify();
+        }
+    }
+
+    fn submit_deposits(&mut self, cx: &mut Context<Self>) {
+        if self.busy(cx) || !self.drafts.is_empty() || self.batch.is_empty() {
+            return;
+        }
+        let Some(catalog) = &self.catalog else { return };
+        let now = Timestamp::now().to_string();
+        let mut lots = Vec::with_capacity(self.batch.len());
+        for row in &mut self.batch {
+            let result = row.lot(catalog, &self.member, &now, cx);
+            row.error = result.as_ref().err().map(|message| (*message).to_owned());
+            lots.push(result);
+        }
+        let Ok(lots) = lots.into_iter().collect::<Result<Vec<_>, _>>() else {
+            cx.notify();
+            return;
+        };
+        self.batch_location = None;
+        let mut pending = Vec::new();
+        self.batch = std::mem::take(&mut self.batch)
+            .into_iter()
+            .zip(lots)
+            .filter_map(|(mut row, lot)| {
+                let saved = self
+                    .queue
+                    .as_ref()
+                    .map_err(Clone::clone)
+                    .and_then(|queue| queue.save(&lot).map_err(|error| error.to_string()));
+                match saved {
+                    Ok(()) => {
+                        pending.push(lot);
+                        None
+                    }
+                    Err(error) => {
+                        row.error = Some(format!(
+                            "Impossible de conserver le dépôt en attente. {error}"
+                        ));
+                        Some(row)
+                    }
+                }
+            })
+            .collect();
+        self.drafts.extend(pending.iter().cloned().map(|lot| Draft {
+            lot,
             error: None,
             restored: false,
+        }));
+        self.deposit(pending, cx);
+        cx.notify();
+    }
+
+    fn deposit(&mut self, lots: Vec<StockLot>, cx: &mut Context<Self>) {
+        if lots.is_empty() || self.busy(cx) {
+            return;
+        }
+        self.error = None;
+        let ids: BTreeSet<_> = lots.iter().map(|lot| lot.id.clone()).collect();
+        for draft in &mut self.drafts {
+            if ids.contains(&draft.lot.id) {
+                draft.error = None;
+            }
+        }
+        let queue = self.queue.as_ref().ok().cloned();
+        let view = cx.weak_entity();
+        self.data.update(cx, |data, cx| {
+            data.deposit_stock(
+                lots,
+                move |result, cx| {
+                    let mut cleanup_error = None;
+                    if let (Ok(statuses), Some(queue)) = (&result, &queue) {
+                        for (id, status) in statuses {
+                            if status.is_ok()
+                                && let Err(error) = queue.remove(id)
+                            {
+                                cleanup_error = Some(format!(
+                                    "Dépôt confirmé. Impossible de nettoyer le brouillon. {error}"
+                                ));
+                            }
+                        }
+                    }
+                    cx.defer(move |cx| {
+                        let statuses: BTreeMap<_, _> = match result {
+                            Ok(statuses) => statuses.into_iter().collect(),
+                            Err(error) => {
+                                ids.into_iter().map(|id| (id, Err(error.clone()))).collect()
+                            }
+                        };
+                        let _ = view.update(cx, |this, cx| {
+                            this.error = cleanup_error;
+                            this.drafts
+                                .retain_mut(|draft| match statuses.get(&draft.lot.id) {
+                                    Some(Ok(())) => false,
+                                    Some(Err(error)) => {
+                                        draft.error = Some(error.clone());
+                                        draft.restored = true;
+                                        true
+                                    }
+                                    None => true,
+                                });
+                            cx.notify();
+                        });
+                    });
+                },
+                cx,
+            )
         });
-        self.change(StockChange::Deposit(lot), cx);
+        cx.notify();
     }
 
     fn change(&mut self, change: StockChange, cx: &mut Context<Self>) {
         if self.busy(cx) {
             return;
         }
-        let draft_id = match &change {
-            StockChange::Deposit(lot) => Some(lot.id.clone()),
-            _ => None,
-        };
         let editing = matches!(&change, StockChange::Edit(_));
         let moving = matches!(&change, StockChange::Move { .. });
         self.error = None;
-        if let Some(draft) = self
-            .drafts
-            .iter_mut()
-            .find(|draft| Some(&draft.lot.id) == draft_id.as_ref())
-        {
-            draft.error = None;
-        }
         let view = cx.weak_entity();
-        self.data.update(cx, |data, cx| data.change_stock(change, move |result, cx| {
-            cx.defer(move |cx| {
-                let _ = view.update(cx, |this, cx| {
-                    match (result, draft_id) {
-                        (Ok(()), Some(id)) => {
-                            if let Ok(queue) = &this.queue && let Err(error) = queue.remove(&id) {
-                                this.error = Some(format!("Dépôt confirmé. Impossible de nettoyer le brouillon. {error}"));
+        self.data.update(cx, |data, cx| {
+            data.change_stock(
+                change,
+                move |result, cx| {
+                    cx.defer(move |cx| {
+                        let _ = view.update(cx, |this, cx| {
+                            match result {
+                                Ok(()) => {
+                                    if editing {
+                                        this.form = None;
+                                    }
+                                    if moving {
+                                        this.relocation_open = false;
+                                        this.location = None;
+                                    }
+                                }
+                                Err(error) => this.error = Some(error),
                             }
-                            this.drafts.retain(|draft| draft.lot.id != id);
-                        }
-                        (Ok(()), None) => {
-                            if editing { this.form = None; }
-                            if moving {
-                                this.relocation_open = false;
-                                this.location = None;
-                            }
-                        }
-                        (Err(error), Some(id)) => {
-                            if let Some(draft) = this.drafts.iter_mut().find(|draft| draft.lot.id == id) {
-                                draft.error = Some(error);
-                                draft.restored = true;
-                            }
-                        }
-                        (Err(error), None) => this.error = Some(error),
-                    }
-                    cx.notify();
-                });
-            });
-        }, cx));
+                            cx.notify();
+                        });
+                    });
+                },
+                cx,
+            )
+        });
         cx.notify();
     }
 
@@ -568,9 +727,9 @@ impl Stock {
                         .small()
                         .ghost()
                         .label("Modifier")
-                        .disabled(busy)
+                        .disabled(busy || !self.batch.is_empty())
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_form(Some(edit.clone()), window, cx)
+                            this.open_form(edit.clone(), window, cx)
                         })),
                 )
                 .child(
@@ -614,11 +773,7 @@ impl Stock {
                     .flex()
                     .justify_between()
                     .items_center()
-                    .child(heading(if form.original.is_some() {
-                        "Modifier le lot"
-                    } else {
-                        "Ajouter un lot"
-                    }))
+                    .child(heading("Modifier le lot"))
                     .child(
                         Button::new("stock-close-form")
                             .ghost()
@@ -698,13 +853,156 @@ impl Stock {
                 Button::new("stock-submit")
                     .primary()
                     .disabled(busy)
-                    .label(if form.original.is_some() {
-                        "Enregistrer la modification"
-                    } else {
-                        "Ajouter au stock"
-                    })
+                    .label("Enregistrer la modification")
                     .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
             )
+    }
+
+    fn deposit_form(
+        &self,
+        locations: &BTreeMap<String, String>,
+        locked: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        card()
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(heading("Ajouter des lots"))
+                    .child(
+                        Button::new("stock-close-batch")
+                            .ghost()
+                            .label("Fermer")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.batch.clear();
+                                this.batch_location = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .children(self.batch.iter().map(|row| {
+                let id = row.id.clone();
+                let location_id = row.location.entity_id();
+                let location = row.location.clone();
+                let query = stock_key(&location.read(cx).value());
+                div()
+                    .id(format!("stock-deposit-{id}"))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .items_end()
+                            .child(
+                                div().flex_1().min_w_0().child(muted("Marchandise")).child(
+                                    Select::new(&row.commodity)
+                                        .w_full()
+                                        .placeholder(if self.catalog_loading {
+                                            "Chargement…"
+                                        } else {
+                                            "Choisir une marchandise"
+                                        })
+                                        .search_placeholder("Rechercher une marchandise…")
+                                        .accessibility_label("Marchandise")
+                                        .disabled(locked || self.catalog.is_none()),
+                                ),
+                            )
+                            .child(div().w(px(110.)).child(field(
+                                "Quantité (SCU)",
+                                &row.quantity,
+                                locked,
+                            )))
+                            .child(
+                                div()
+                                    .w(px(90.))
+                                    .child(field("Qualité", &row.quality, locked)),
+                            )
+                            .child(field("Lieu", &row.location, locked))
+                            .child(
+                                Button::new("stock-remove-deposit-row")
+                                    .ghost()
+                                    .label("Retirer")
+                                    .accessibility_label("Retirer cette ligne")
+                                    .disabled(locked || self.batch.len() == 1)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.remove_deposit_row(location_id, cx);
+                                    })),
+                            ),
+                    )
+                    .when(
+                        !locked && self.batch_location == Some(location_id),
+                        |line| {
+                            line.child(
+                                div().flex().flex_wrap().justify_end().gap_1().children(
+                                    locations
+                                        .iter()
+                                        .filter(|(key, _)| key.contains(&query))
+                                        .take(8)
+                                        .map(|(key, label)| {
+                                            let value = label.clone();
+                                            let input = location.clone();
+                                            Button::new(format!("stock-deposit-location-{key}"))
+                                                .small()
+                                                .ghost()
+                                                .label(value.clone())
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        input.update(cx, |input, cx| {
+                                                            input.set_value(
+                                                                value.clone(),
+                                                                window,
+                                                                cx,
+                                                            )
+                                                        });
+                                                        this.batch_location = None;
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                        }),
+                                ),
+                            )
+                        },
+                    )
+                    .children(
+                        row.error
+                            .as_ref()
+                            .map(|error| data_error("stock-deposit-error", error.clone())),
+                    )
+            }))
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("stock-add-deposit-row")
+                            .ghost()
+                            .label("+ Ajouter une ligne")
+                            .disabled(locked)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.add_deposit_row(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("stock-submit-deposits")
+                            .primary()
+                            .label("Enregistrer les lots")
+                            .disabled(locked || self.catalog.is_none())
+                            .on_click(cx.listener(|this, _, _, cx| this.submit_deposits(cx))),
+                    ),
+            )
+    }
+
+    fn remove_deposit_row(&mut self, location_id: EntityId, cx: &mut Context<Self>) {
+        self.batch
+            .retain(|row| row.location.entity_id() != location_id);
+        if self.batch_location == Some(location_id) {
+            self.batch_location = None;
+        }
+        cx.notify();
     }
 }
 
@@ -783,8 +1081,10 @@ impl Render for Stock {
             )
             .children(self.drafts.iter().map(|draft| {
                 let prefix = format!(
-                    "Dépôt de {} SCU",
-                    format_quantity(thousandths(draft.lot.scu))
+                    "{} · {} SCU · {}",
+                    material_name(&draft.lot.name),
+                    format_quantity(thousandths(draft.lot.scu)),
+                    draft.lot.location
                 );
                 let lot = draft.lot.clone();
                 match &draft.error {
@@ -796,7 +1096,7 @@ impl Render for Stock {
                                 .label("Réessayer")
                                 .disabled(busy)
                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.change(StockChange::Deposit(lot.clone()), cx)
+                                    this.deposit(vec![lot.clone()], cx)
                                 })),
                         ),
                     None => card().child(muted(format!("{prefix} en cours d’enregistrement…"))),
@@ -828,10 +1128,10 @@ impl Render for Stock {
                     .child(
                         Button::new("stock-add")
                             .primary()
-                            .label("+ Ajouter un lot")
-                            .disabled(locked)
+                            .label("+ Ajouter des lots")
+                            .disabled(locked || !self.batch.is_empty())
                             .on_click(
-                                cx.listener(|this, _, window, cx| this.open_form(None, window, cx)),
+                                cx.listener(|this, _, window, cx| this.add_deposit_row(window, cx)),
                             ),
                     )
                     .child(
@@ -861,10 +1161,10 @@ impl Render for Stock {
                             .ghost()
                             .label("Actualiser")
                             .disabled(busy)
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.error = None;
                                 this.data.update(cx, |data, cx| data.load(true, cx));
-                                this.load_catalog(cx);
+                                this.load_catalog(window, cx);
                             })),
                     ),
             )
@@ -922,6 +1222,9 @@ impl Render for Stock {
                     .as_ref()
                     .map(|form| self.form(form, &locations, busy, cx)),
             )
+            .when(!self.batch.is_empty(), |view| {
+                view.child(self.deposit_form(&locations, locked, cx))
+            })
             .child(
                 div().flex().gap_2().children(
                     [
@@ -1101,6 +1404,200 @@ fn deposit_date(lot: &StockLot, time: bool) -> String {
 fn quality_label(lot: &StockLot) -> String {
     lot.quality
         .map_or_else(|| "—".into(), |value| format!("q{value}"))
+}
+
+fn stock_fields(
+    quantity: &Entity<InputState>,
+    quality: &Entity<InputState>,
+    location: &Entity<InputState>,
+    cx: &App,
+) -> Result<(f64, Option<f64>, String), &'static str> {
+    let scu = parse_stock_quantity(&quantity.read(cx).value())
+        .ok_or("Saisis une quantité positive avec au plus trois décimales.")?;
+    let quality_input = quality.read(cx).value();
+    let quality = if quality_input.trim().is_empty() {
+        None
+    } else {
+        Some(
+            quality_input
+                .trim()
+                .replace(',', ".")
+                .parse::<f64>()
+                .ok()
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .ok_or("Saisis une qualité positive ou laisse le champ vide.")?,
+        )
+    };
+    let location = location.read(cx).value().trim().to_owned();
+    if location.is_empty() {
+        return Err("Saisis un lieu de stockage.");
+    }
+    Ok((scu, quality, location))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use std::{rc::Rc, time::Duration};
+
+    use gpui_kit::{AppContext, Context, Window, WindowOptions};
+    use serde_json::json;
+
+    use super::{CommodityId, Corporation, SelectItem, Stock};
+    use crate::{backend::tests::fixture, connection::Connection, corporation::View};
+
+    #[test]
+    #[ignore = "requires the Windows desktop and a temporary LOCALAPPDATA directory"]
+    fn stock_form_validates_the_batch_before_sending_and_preserves_edit_notes() {
+        run_stock_form_case();
+    }
+
+    fn run_stock_form_case() {
+        let profile = json!({"id": "pilot-1", "handle": "Ada", "display_name": "Ada"});
+        let saved_lot = |id, location, note| {
+            json!({"ok": true, "item": {
+                "id": id, "owner": "Ada", "owner_id": "pilot-1", "commodity_uuid": "gold",
+                "name": "Gold", "scu": 1.125, "location": location, "note": note
+            }})
+        };
+        let (api, server) = fixture(vec![
+            json!({"ok": true, "member": profile}),
+            json!({"ok": true, "items": []}),
+            saved_lot("lot-1", "Orison", "Note historique"),
+            saved_lot("lot-2", "Area18", ""),
+            json!({"ok": true, "items": [
+                saved_lot("lot-1", "Orison", "Note historique")["item"],
+                saved_lot("lot-2", "Area18", "")["item"]
+            ]}),
+        ]);
+        let member = api.member().map_err(|error| error.message()).unwrap();
+        let finished = Rc::new(std::cell::Cell::new(false));
+        let completed = finished.clone();
+        gpui_kit::application()
+            .with_assets(gpui_kit::assets::Assets)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    let handle = window.window_handle();
+                    let account = cx.new(|cx| Connection::new(window, cx));
+                    account.update(cx, |account, cx| {
+                        account.install_test_session(api, member.clone(), cx)
+                    });
+                    let api = account.read(cx).api().unwrap().clone();
+                    let data = cx.new(|_| Corporation::new(api, account.downgrade()));
+                    let view = cx.new(|cx| {
+                        let mut view =
+                            Stock::new(data.clone(), "stock-form-fixture", member, window, cx);
+                        view.catalog = Some(vec![CommodityId {
+                            uuid: "gold".into(),
+                            name: "Gold".into(),
+                        }]);
+                        view
+                    });
+                    data.update(cx, |data, cx| data.visit(Some(View::Stock), cx));
+                    let executor = cx.background_executor().clone();
+                    let stock = view.clone();
+                    cx.spawn(async move |cx| {
+                        let _account = account;
+                        let mut step = 0;
+                        for _ in 0..200 {
+                            executor.timer(Duration::from_millis(25)).await;
+                            if cx.update(|cx| stock.read(cx).busy(cx)) {
+                                continue;
+                            }
+                            cx.update(|cx| {
+                                cx.update_window(handle, |_, window, cx| {
+                                    stock.update(cx, |stock, cx| {
+                                        assert!(stock.drafts.is_empty());
+                                        match step {
+                                            0 => {
+                                                for _ in 0..3 {
+                                                    stock.add_deposit_row(window, cx);
+                                                }
+                                            }
+                                            1 => enter_incomplete_batch(stock, window, cx),
+                                            2 => {
+                                                stock.batch[1].location.update(cx, |input, cx| {
+                                                    input.set_value("Area18", window, cx)
+                                                });
+                                                stock.batch[1].quality.update(cx, |input, cx| {
+                                                    input.set_value("0", window, cx)
+                                                });
+                                                stock.submit_deposits(cx);
+                                            }
+                                            3 => check_edit_note(stock, window, cx),
+                                            _ => completed.set(true),
+                                        };
+                                        step += 1;
+                                    });
+                                })
+                                .unwrap()
+                            });
+                            if completed.get() {
+                                cx.update(|cx| cx.quit());
+                                return;
+                            }
+                        }
+                        cx.update(|cx| cx.quit());
+                    })
+                    .detach();
+                    view
+                })
+                .unwrap();
+            });
+        assert!(finished.get());
+        let calls = server.join().unwrap();
+        assert_eq!(calls[2]["data"]["location"], "Orison");
+        assert_eq!(calls[2]["data"]["quality"], serde_json::Value::Null);
+        assert_eq!(calls[3]["data"]["location"], "Area18");
+        assert_eq!(calls[3]["data"]["quality"], 0.0);
+    }
+
+    fn enter_incomplete_batch(stock: &mut Stock, window: &mut Window, cx: &mut Context<Stock>) {
+        let removed = stock.batch[1].location.entity_id();
+        stock.remove_deposit_row(removed, cx);
+        for row in &stock.batch {
+            row.commodity.update(cx, |select, cx| {
+                select.set_selected_value(&"gold".into(), window, cx)
+            });
+            row.quantity
+                .update(cx, |input, cx| input.set_value("1,125", window, cx));
+        }
+        stock.batch[0]
+            .location
+            .update(cx, |input, cx| input.set_value("Orison", window, cx));
+        stock.submit_deposits(cx);
+        assert_eq!(stock.batch.len(), 2);
+        assert!(stock.batch[0].error.is_none());
+        assert!(stock.batch[1].error.is_some());
+        assert!(stock.drafts.is_empty());
+    }
+
+    fn check_edit_note(stock: &mut Stock, window: &mut Window, cx: &mut Context<Stock>) {
+        assert!(stock.batch.is_empty());
+        assert_eq!(stock.rows(cx).len(), 2);
+        let row = stock
+            .rows(cx)
+            .iter()
+            .find(|row| row.location == "Orison")
+            .unwrap()
+            .clone();
+        stock.open_form(row, window, cx);
+        assert_eq!(
+            stock.form.as_ref().unwrap().note.read(cx).value(),
+            "Note historique"
+        );
+    }
+
+    #[test]
+    fn stock_commodity_search_matches_catalogue_names_and_display_labels() {
+        let gold = CommodityId {
+            uuid: "gold".into(),
+            name: "Gold (Ore)".into(),
+        };
+        assert!(gold.matches(" ORE "));
+        assert!(gold.matches("Minerai"));
+        assert!(!gold.matches("Copper"));
+    }
 }
 
 fn field(label: &'static str, input: &Entity<InputState>, disabled: bool) -> Div {

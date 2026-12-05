@@ -12,7 +12,7 @@ use gpui_kit::{
     },
     *,
 };
-use reqwest::Url;
+use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 
 use super::{REPO, Release, StartupGate, VERSION, client, read_small};
@@ -21,9 +21,18 @@ use crate::{
     theme::{Preferences, heading},
 };
 
+#[derive(Clone)]
 pub(crate) struct ReleaseNotes {
-    markdown: String,
+    markdown: SharedString,
     marker: PathBuf,
+}
+
+pub(crate) enum ReleaseNotesState {
+    Idle,
+    Pending(ReleaseNotes),
+    Ready(ReleaseNotes),
+    Empty,
+    Unavailable,
 }
 
 #[derive(Deserialize)]
@@ -39,28 +48,35 @@ fn marker_path(directory: &Path, version: &str) -> PathBuf {
         .join(format!("{version}.json"))
 }
 
-fn unseen_notes(marker: PathBuf, fetch: impl FnOnce() -> Option<String>) -> Option<ReleaseNotes> {
-    if marker.try_exists().ok()? {
-        return None;
+fn load_notes(
+    marker: PathBuf,
+    manual: bool,
+    fetch: impl FnOnce() -> Result<Option<String>, ()>,
+) -> Result<Option<ReleaseNotes>, ()> {
+    if !manual && marker.try_exists().map_err(|_| ())? {
+        return Ok(None);
     }
-    Some(ReleaseNotes {
-        markdown: fetch()?,
+    Ok(fetch()?.map(|markdown| ReleaseNotes {
+        markdown: markdown.into(),
         marker,
-    })
+    }))
 }
 
-fn fetch_notes() -> Option<String> {
+fn fetch_notes() -> Result<Option<String>, ()> {
     let tag = format!("v{VERSION}");
     let response = client()
-        .ok()?
+        .map_err(|_| ())?
         .get(format!(
             "https://api.github.com/repos/{REPO}/releases/tags/{tag}"
         ))
         .timeout(Duration::from_secs(8))
         .send()
-        .ok()?;
-    let bytes = read_small(response, 512 * 1024).ok()?;
-    parse_notes(&bytes, &tag)
+        .map_err(|_| ())?;
+    if response.status() == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let bytes = read_small(response, 512 * 1024)?;
+    Ok(parse_notes(&bytes, &tag))
 }
 
 fn parse_notes(bytes: &[u8], tag: &str) -> Option<String> {
@@ -85,34 +101,69 @@ fn mark_seen(marker: &Path) {
 }
 
 impl Shell {
-    pub(crate) fn load_release_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn load_release_notes(
+        &mut self,
+        manual: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.checking_release_notes {
+            return;
+        }
+        if manual && let ReleaseNotesState::Ready(notes) = &self.release_notes {
+            self.open_release_notes(notes.clone(), window, cx);
+            return;
+        }
         self.checking_release_notes = true;
-        let task = cx.background_spawn(async {
-            let directory = Preferences::directory().ok()?;
-            unseen_notes(marker_path(&directory, VERSION), fetch_notes)
+        let task = cx.background_spawn(async move {
+            let directory = Preferences::directory().map_err(|_| ())?;
+            load_notes(marker_path(&directory, VERSION), manual, fetch_notes)
         });
         cx.spawn_in(window, async move |view, cx| {
             let notes = task.await;
             let _ = cx.update(|window, cx| {
                 let _ = view.update(cx, |shell, cx| {
                     shell.checking_release_notes = false;
-                    shell.release_notes = notes;
+                    shell.release_notes = match notes {
+                        Ok(Some(notes)) => ReleaseNotesState::Pending(notes),
+                        Ok(None) if manual => ReleaseNotesState::Empty,
+                        Err(()) if manual => ReleaseNotesState::Unavailable,
+                        _ => ReleaseNotesState::Idle,
+                    };
                     shell.show_release_notes(window, cx);
                     shell.sync_invitations(window, cx);
+                    cx.notify();
                 });
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn release_notes_feedback(&self) -> Option<&'static str> {
+        if self.checking_release_notes {
+            return Some("Chargement des nouveautés…");
+        }
+        match self.release_notes {
+            ReleaseNotesState::Empty => Some("Aucune note de publication pour cette version."),
+            ReleaseNotesState::Unavailable => Some("Nouveautés indisponibles. Réessaie."),
+            _ => None,
+        }
     }
 
     pub(crate) fn show_release_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.intro.is_some() || self.startup_update != StartupGate::Open {
             return;
         }
-        let Some(notes) = self.release_notes.take() else {
+        let ReleaseNotesState::Pending(notes) = &self.release_notes else {
             return;
         };
-        let markdown = SharedString::from(notes.markdown);
+        let notes = notes.clone();
+        self.release_notes = ReleaseNotesState::Ready(notes.clone());
+        self.open_release_notes(notes, window, cx);
+    }
+
+    fn open_release_notes(&self, notes: ReleaseNotes, window: &mut Window, cx: &mut Context<Self>) {
         let shell = cx.weak_entity();
         window.open_dialog(cx, move |dialog, _, _| {
             let after_close = shell.clone();
@@ -135,7 +186,7 @@ impl Shell {
                         .max_h(px(320.))
                         .overflow_y_scroll()
                         .child(
-                            TextView::markdown("release-notes-markdown", markdown.clone())
+                            TextView::markdown("release-notes-markdown", notes.markdown.clone())
                                 .markdown_raw_html(false)
                                 .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
                                 .link(|link, _| {
@@ -164,7 +215,7 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{mark_seen, marker_path, parse_notes, unseen_notes};
+    use super::{load_notes, mark_seen, marker_path, parse_notes};
     use serde_json::json;
 
     #[test]
@@ -206,18 +257,37 @@ mod tests {
     fn dismissal_persists_for_one_version_and_missing_notes_are_retried() {
         let directory = tempfile::tempdir().unwrap();
         let marker = marker_path(directory.path(), "0.3.0");
-        assert!(unseen_notes(marker.clone(), || None).is_none());
-        let notes = unseen_notes(marker.clone(), || Some("Nouveautés".into())).unwrap();
+        assert!(
+            load_notes(marker.clone(), false, || Ok(None))
+                .unwrap()
+                .is_none()
+        );
+        let notes = load_notes(marker.clone(), false, || Ok(Some("Nouveautés".into())))
+            .unwrap()
+            .unwrap();
         mark_seen(&notes.marker);
-        assert!(unseen_notes(marker, || panic!("notes already read")).is_none());
+        assert!(
+            load_notes(marker.clone(), false, || panic!("notes already read"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            load_notes(marker, true, || Ok(Some("Nouveautés".into())))
+                .unwrap()
+                .is_some()
+        );
         let next = marker_path(directory.path(), "0.3.1");
-        assert!(unseen_notes(next, || Some("Correction".into())).is_some());
+        assert!(
+            load_notes(next, false, || Ok(Some("Correction".into())))
+                .unwrap()
+                .is_some()
+        );
     }
 
     #[test]
     #[ignore = "requires the Windows desktop and a temporary LOCALAPPDATA directory"]
     fn notes_wait_for_startup_and_escape_records_the_version() {
-        use super::{ReleaseNotes, StartupGate};
+        use super::{ReleaseNotes, ReleaseNotesState, StartupGate};
         use crate::Shell;
         use gpui_kit::{AppContext, Keystroke, WindowOptions, component::WindowExt};
         use std::{
@@ -243,7 +313,7 @@ mod tests {
                 let shell = cx.new(|cx| {
                     let mut shell = Shell::new(window, cx);
                     shell.startup_update = StartupGate::Update;
-                    shell.release_notes = Some(notes);
+                    shell.release_notes = ReleaseNotesState::Pending(notes);
                     shell
                 });
                 view = Some(shell.clone());
@@ -270,6 +340,10 @@ mod tests {
                         window.dispatch_keystroke(Keystroke::parse("escape").unwrap(), cx);
                         assert!(!window.has_active_dialog(cx));
                         assert!(marker.is_file());
+                        shell.update(cx, |shell, cx| {
+                            shell.load_release_notes(true, window, cx);
+                            assert!(window.has_active_dialog(cx));
+                        });
                     })
                     .unwrap();
                     completed.store(true, Ordering::Relaxed);

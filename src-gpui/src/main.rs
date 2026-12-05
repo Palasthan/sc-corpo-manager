@@ -143,7 +143,7 @@ struct Shell {
     #[cfg(windows)]
     startup_update: updates::StartupGate,
     #[cfg(windows)]
-    release_notes: Option<updates::ReleaseNotes>,
+    release_notes: updates::ReleaseNotesState,
     page: Page,
     focused: FocusHandle,
     hovered: Option<usize>,
@@ -199,7 +199,7 @@ impl Shell {
             #[cfg(windows)]
             startup_update: updates::StartupGate::Open,
             #[cfg(windows)]
-            release_notes: None,
+            release_notes: updates::ReleaseNotesState::Idle,
             page: Page::Dashboard,
             focused,
             hovered: None,
@@ -255,7 +255,7 @@ impl Shell {
         if self.intro.is_some()
             || self.startup_update != updates::StartupGate::Open
             || self.checking_release_notes
-            || self.release_notes.is_some()
+            || matches!(self.release_notes, updates::ReleaseNotesState::Pending(_))
         {
             return;
         }
@@ -811,7 +811,7 @@ fn main() {
                                 .detach();
                             shell.check_for_update(false, window, cx);
                         }
-                        shell.load_release_notes(window, cx);
+                        shell.load_release_notes(false, window, cx);
                     }
                     shell
                 })

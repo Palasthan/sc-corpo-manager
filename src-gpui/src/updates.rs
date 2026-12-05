@@ -8,6 +8,7 @@ use std::{
 
 use async_channel::Sender;
 use gpui_kit::{
+    base::Disableable,
     component::button::{Button, ButtonVariants},
     *,
 };
@@ -23,7 +24,7 @@ use crate::{
 };
 
 mod release_notes;
-pub(crate) use release_notes::ReleaseNotes;
+pub(crate) use release_notes::ReleaseNotesState;
 
 const REPO: &str = "Palasthan/sc-corpo-manager";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -505,7 +506,7 @@ impl Shell {
             ),
             State::Checking => ("Recherche de mises à jour…".into(), None),
             State::Current => (
-                format!("Version {VERSION} · À jour"),
+                "À jour".into(),
                 Some(check_button("Vérifier les mises à jour", cx)),
             ),
             State::CheckFailed => (
@@ -513,7 +514,7 @@ impl Shell {
                 Some(check_button("Réessayer", cx)),
             ),
             _ => (
-                format!("Version {VERSION}"),
+                String::new(),
                 Some(check_button("Vérifier les mises à jour", cx)),
             ),
         };
@@ -522,7 +523,34 @@ impl Shell {
             .flex_row()
             .items_center()
             .justify_between()
-            .child(div().child(heading("Mises à jour")).child(message))
+            .gap_3()
+            .child(
+                div()
+                    .child(heading("Mises à jour"))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(format!("Version {VERSION}"))
+                            .child(
+                                Button::new("app-release-notes")
+                                    .ghost()
+                                    .label("Nouveautés")
+                                    .disabled(self.checking_release_notes)
+                                    .on_click(cx.listener(|shell, _, window, cx| {
+                                        shell.load_release_notes(true, window, cx);
+                                    })),
+                            ),
+                    )
+                    .children((!message.is_empty()).then_some(message))
+                    .children(self.release_notes_feedback().map(|message| {
+                        div()
+                            .id("release-notes-status")
+                            .role(Role::Status)
+                            .child(message)
+                    })),
+            )
             .children(button)
     }
 }

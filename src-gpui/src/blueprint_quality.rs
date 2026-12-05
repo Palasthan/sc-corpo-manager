@@ -62,7 +62,7 @@ impl QualityData {
                             parsed.value_segments =
                                 serde_json::from_value(source["value_segments"].clone()).ok();
                         }
-                        Some(parsed)
+                        (!parsed.is_placeholder()).then_some(parsed)
                     })
                     .collect();
                 slot
@@ -199,6 +199,14 @@ pub(super) struct Effect {
 }
 
 impl Effect {
+    pub fn apply(self, base: f64) -> (f64, f64) {
+        if self.additive {
+            (base + self.baseline, base + self.current)
+        } else {
+            (base * self.baseline, base * self.current)
+        }
+    }
+
     pub fn percent(self) -> Option<f64> {
         if self.additive {
             return None;
@@ -225,6 +233,14 @@ impl Effect {
 }
 
 impl Modifier {
+    fn is_placeholder(&self) -> bool {
+        self.value_range_type.is_none()
+            && self.value_segments.as_ref().is_none_or(Vec::is_empty)
+            && self.modifier_range.as_ref().is_none_or(|range| {
+                range.at_min_quality.is_none() && range.at_max_quality.is_none()
+            })
+    }
+
     pub fn key(&self) -> &str {
         if self.property_key.is_empty() {
             &self.label
@@ -300,39 +316,105 @@ impl Modifier {
             "quantum_speed" => "Vitesse quantique",
             "quantum_fuelrequirement" => "Consommation quantique",
             "itemresource_powergeneration" => "Power Pips",
+            "armor_damagemitigation" => "Réduction des dégâts",
+            "armor_temperaturemax" => "Température maximale",
+            "armor_temperaturemin" => "Température minimale",
             _ if self.label.is_empty() => self.key(),
             _ => &self.label,
         }
     }
 
     pub fn direction(&self) -> &str {
-        if self.key() == "itemresource_powergeneration" {
-            "higher"
-        } else {
-            &self.better_when
+        match self.key() {
+            "armor_temperaturemin" => "lower",
+            "armor_temperaturemax" | "armor_damagemitigation" | "itemresource_powergeneration" => {
+                "higher"
+            }
+            _ => &self.better_when,
         }
     }
 
     pub fn base_value(&self, item: &Value) -> Option<(f64, &'static str)> {
-        let (raw, unit, scale) = match self.key() {
-            "health_maxhealth" => (&item["durability"]["health"], "PV", 1.),
+        let clothing = &item["clothing"];
+        if self.key() == "armor_damagemitigation" {
+            let received = clothing["damage_resistance_map"]["physical"]
+                .as_f64()
+                .or_else(|| clothing["damage_resistance"]["physical"]["multiplier"].as_f64())?;
+            return (0. ..=1.)
+                .contains(&received)
+                .then_some(((1. - received) * 100., "%"));
+        }
+        let number = |path| item.pointer(path).and_then(Value::as_f64);
+        let (value, unit) = match self.key() {
+            "health_maxhealth" => (number("/durability/health")?, "PV"),
             "quantum_speed" => (
-                &item["quantum_drive"]["standard_jump"]["drive_speed"],
+                number("/quantum_drive/standard_jump/drive_speed")? / 1e6,
                 "Mm/s",
-                1e-6,
             ),
             "quantum_fuelrequirement" => (
-                &item["quantum_drive"]["fuel_consumption_scu_per_gm"],
+                number("/quantum_drive/fuel_consumption_scu_per_gm")?,
                 "SCU/Gm",
-                1.,
             ),
-            "itemresource_powergeneration" => {
-                (&item["power_plant"]["power_segment_generation"], "pips", 1.)
+            "itemresource_powergeneration" => (
+                number("/power_plant/power_segment_generation")
+                    .or_else(|| number("/resource_network/generation/power"))?,
+                "pips",
+            ),
+            "itemresource_coolantgeneration" => (
+                number("/cooler/coolant_segment_generation")
+                    .or_else(|| number("/resource_network/generation/coolant"))?,
+                "pips",
+            ),
+            "armor_temperaturemax" => (
+                number("/clothing/temp_resistance_max")
+                    .or_else(|| number("/temperature_resistance/max"))?,
+                "°C",
+            ),
+            "armor_temperaturemin" => (
+                number("/clothing/temp_resistance_min")
+                    .or_else(|| number("/temperature_resistance/min"))?,
+                "°C",
+            ),
+            "shield_maxhealth" => (number("/shield/max_health")?, "PV"),
+            "shield_regenrate" => (number("/shield/regen_rate")?, "PV/s"),
+            "radar_minaimassistdistance" => {
+                (number("/radar/aim_assist/distance_min_assignment")?, "m")
             }
+            "radar_maxaimassistdistance" => {
+                (number("/radar/aim_assist/distance_max_assignment")?, "m")
+            }
+            "weapon_damage" if item["type"] == "WeaponMining" => {
+                (number("/mining_laser/laser_power/max")?, "")
+            }
+            "weapon_damage" => (
+                number("/personal_weapon/damage_per_shot")
+                    .or_else(|| number("/vehicle_weapon/damage_per_shot"))?,
+                "par tir",
+            ),
+            "weapon_firerate" => (
+                number("/personal_weapon/rpm").or_else(|| number("/vehicle_weapon/rpm"))?,
+                "tr/min",
+            ),
+            "weapon_tractor_fullstrengthdist" => {
+                (number("/tractor_beam/full_strength_distance")?, "m")
+            }
+            "weapon_tractor_maxdist" => (number("/tractor_beam/max_distance")?, "m"),
+            "weapon_tractor_force" => (number("/tractor_beam/max_force")?, "N"),
+            "weapon_tractor_maxvolume" => (number("/tractor_beam/max_volume")?, "m³"),
+            "weapon_hullscraping_efficiency" => (
+                100. * number("/weapon_modifier/salvage/extraction_efficiency")?,
+                "%",
+            ),
+            "weapon_hullscraping_radius" => {
+                (number("/weapon_modifier/salvage/radius_multiplier")?, "×")
+            }
+            "weapon_hullscraping_speed" => (
+                number("/weapon_modifier/salvage/salvage_speed_multiplier")?,
+                "×",
+            ),
             _ => return None,
         };
-        let value = raw.as_f64()? * scale;
-        (value.is_finite() && value > 0.).then_some((value, unit))
+        value.is_finite().then_some((value, unit))
     }
 }
 
@@ -388,13 +470,106 @@ mod tests {
     }
 
     #[test]
+    fn armor_uses_item_stats_and_ignores_duplicate_placeholders() {
+        let empty_mitigation = json!({
+            "property_key": "armor_damagemitigation", "better_when": "neutral",
+            "modifier_range": {"at_min_quality": null, "at_max_quality": null}
+        });
+        let data = QualityData::from_wiki(
+            &json!({"aspects": [
+                {"modifiers": [empty_mitigation]},
+                {"modifiers": [curve("armor_damagemitigation", 0.9, 1.1)]},
+                {"modifiers": [
+                    curve("armor_temperaturemax", 0.8, 1.2),
+                    curve("armor_temperaturemin", 0.8, 1.2)
+                ]},
+            {"input": {"name": "Stileron"}, "modifiers": [empty_mitigation]}
+            ]}),
+            &Value::Null,
+        );
+        assert!(data.slots[3].modifiers.is_empty());
+        for (physical, max, min, expected) in [
+            (0.7, 91., -61., [33., 109.2, -73.2]),
+            (0.6, 120., -95., [44., 144., -114.]),
+        ] {
+            let item = json!({"clothing": {
+                "damage_resistance_map": {"physical": physical},
+                "temp_resistance_max": max, "temp_resistance_min": min
+            }});
+            let stats: Vec<_> = data.summary(&[0, 1000, 1000, 0], &[true; 4]).collect();
+            assert_eq!(stats.len(), 3);
+            assert_eq!(stats[2].0.direction(), "lower");
+            for ((modifier, effect), expected) in stats.into_iter().zip(expected) {
+                let (base, _) = modifier.base_value(&item).unwrap();
+                let (baseline, current) = effect.unwrap().apply(base);
+                assert!((baseline - base).abs() < 1e-8);
+                assert!((current - expected).abs() < 1e-8, "{}", modifier.key());
+            }
+        }
+    }
+
+    #[test]
+    fn reads_base_stats_from_the_output_family() {
+        for (key, item, expected) in [
+            (
+                "weapon_damage",
+                json!({"personal_weapon": {"damage_per_shot": 18.5}}),
+                (18.5, "par tir"),
+            ),
+            (
+                "weapon_damage",
+                json!({"vehicle_weapon": {"damage_per_shot": 145.8}}),
+                (145.8, "par tir"),
+            ),
+            (
+                "weapon_damage",
+                json!({"type": "WeaponMining", "mining_laser": {"laser_power": {"max": 3900}}, "vehicle_weapon": {"damage_per_shot": 0}}),
+                (3900., ""),
+            ),
+            (
+                "weapon_firerate",
+                json!({"personal_weapon": {"rpm": 600}}),
+                (600., "tr/min"),
+            ),
+            (
+                "shield_maxhealth",
+                json!({"shield": {"max_health": 194400}}),
+                (194400., "PV"),
+            ),
+            (
+                "itemresource_coolantgeneration",
+                json!({"cooler": {"coolant_segment_generation": 32}}),
+                (32., "pips"),
+            ),
+            (
+                "radar_minaimassistdistance",
+                json!({"radar": {"aim_assist": {"distance_min_assignment": 780}}}),
+                (780., "m"),
+            ),
+            (
+                "weapon_tractor_force",
+                json!({"tractor_beam": {"max_force": 2100000}}),
+                (2100000., "N"),
+            ),
+            (
+                "weapon_hullscraping_efficiency",
+                json!({"weapon_modifier": {"salvage": {"extraction_efficiency": 0.6}}}),
+                (60., "%"),
+            ),
+        ] {
+            let modifier: Modifier = serde_json::from_value(curve(key, 0.9, 1.1)).unwrap();
+            assert_eq!(modifier.base_value(&item), Some(expected), "{key}");
+        }
+    }
+
+    #[test]
     fn multiplies_selected_slots_and_marks_incomplete_effects() {
         let damage = curve("weapon_damage", 0.95, 1.05);
         let data = QualityData::from_wiki(
             &json!({"aspects": [
                 {"modifiers": [damage]},
                 {"modifiers": [damage], "is_selected": false},
-                {"modifiers": [damage, {"property_key": "unknown", "modifier_range": {
+                {"modifiers": [damage, {"property_key": "unknown", "value_range_type": "linear", "modifier_range": {
                     "at_min_quality": null, "at_max_quality": null
                 }}], "is_selected": true}
             ], "aspect_groups": [

@@ -274,7 +274,12 @@ impl Authenticated {
         payload["action"] = json!("blueprints_import");
         let response = self.call(payload)?;
         match (response.player, response.added, response.existing) {
-            (Some(player), Some(added), Some(existing)) => Ok(BlueprintImportResult { player, added, existing }),
+            (Some(player), Some(added), Some(existing)) => Ok(BlueprintImportResult {
+                player,
+                added,
+                existing,
+                wishlist_removed: response.wishlist_removed.unwrap_or_default(),
+            }),
             _ => Err(ApiError::Backend("Réponse incomplète après l’envoi des blueprints. Actualise le catalogue pour vérifier l’import.".into())),
         }
     }
@@ -376,6 +381,7 @@ pub(crate) struct ApiResponse {
     player: Option<String>,
     added: Option<usize>,
     existing: Option<usize>,
+    wishlist_removed: Option<usize>,
     metrics: Option<ServerMetrics>,
 }
 
@@ -413,6 +419,7 @@ pub struct BlueprintImportResult {
     pub player: String,
     pub added: usize,
     pub existing: usize,
+    pub wishlist_removed: usize,
 }
 
 #[derive(Clone, Deserialize)]
@@ -585,7 +592,7 @@ pub(crate) mod tests {
     #[test]
     fn blueprint_import_sends_versioned_recipes_and_reads_updated_possessions() {
         let (api, server) = fixture(vec![
-            json!({"ok":true,"player":"Ada","added":1,"existing":0}),
+            json!({"ok":true,"player":"Ada","added":1,"existing":0,"wishlist_removed":1}),
             json!({"ok":true,"blueprints":[{"category":"Radar","name":"Surveyor","count":1,"holders":"Ada"}]}),
         ]);
         let recipes = json!([{ "name": "Surveyor", "category": "Radar" }]);
@@ -597,6 +604,7 @@ pub(crate) mod tests {
             (result.player.as_str(), result.added, result.existing),
             ("Ada", 1, 0)
         );
+        assert_eq!(result.wishlist_removed, 1);
         let rows = api.blueprints().ok().unwrap();
         assert_eq!(
             (

@@ -308,7 +308,7 @@ impl LiveBlueprints {
         cx.spawn(async move |view, cx| {
             let result = request.await;
             let _ = view.update(cx, |this, cx| {
-                let message;
+                let mut message: String;
                 match result {
                     Ok(result) => {
                         message = if result.added > 0 {
@@ -317,6 +317,9 @@ impl LiveBlueprints {
                             "Déjà recensé dans tes blueprints."
                         }
                         .into();
+                        if result.wishlist_removed > 0 {
+                            message.push_str(" Retiré de ta wishlist.");
+                        }
                         // The backend deduplicates possession if cleanup fails or the app exits mid-request.
                         if let Some(outbox) = &this.outbox {
                             let _ = outbox.remove(&entry.id);
@@ -324,7 +327,9 @@ impl LiveBlueprints {
                         this.pending.pop_front();
                         this.sending = false;
                         this.backoff = Duration::from_secs(3);
-                        cx.emit(Imported);
+                        cx.emit(Imported {
+                            wishlist_removed: result.wishlist_removed,
+                        });
                     }
                     Err(ApiError::InvalidToken) => {
                         let _ = this
@@ -583,7 +588,7 @@ mod tests {
         let (api, server) = fixture_with_timeout(
             vec![
                 json!({"ok":false,"error":"temporary"}),
-                ok(1, 0),
+                json!({"ok":true,"player":"Ada","added":1,"existing":0,"wishlist_removed":1}),
                 ok(0, 1),
                 ok(1, 0),
             ],
@@ -612,8 +617,6 @@ mod tests {
                     })
                     .unwrap();
                 let (account, live) = entities.unwrap();
-                cx.update_window(handle, |_, w, _| w.minimize_window())
-                    .unwrap();
                 live.update(cx, |v,cx| v.watch(Some(folder.to_string_lossy().into_owned()),cx));
                 let executor = cx.background_executor().clone();
                 cx.spawn(async move |cx| {
@@ -622,6 +625,7 @@ mod tests {
                         if cx.update(|cx| account.read(cx).journal_status.is_some()) { break; }
                     }
                     assert!(cx.update(|cx| account.read(cx).journal_status.is_some()));
+                    cx.update(|cx| cx.update_window(handle, |_, window, _| window.minimize_window()).unwrap());
                     let notices = ["Received Blueprint: Surveyor", "Received Blueprint: Surveyor", "Plan Reçu : Mon radar"]
                         .map(|label| format!("<time> [Notice] <SHUDEvent_OnNotification> Added notification \"{label}: \" [42] to queue.\n")).concat();
                     fs::write(folder.join("Game.log"), notices).unwrap();
@@ -645,7 +649,7 @@ mod tests {
                         cx.update_window(handle, |_, window, cx| {
                             live.update(cx, |v, cx| {
                                 assert!(!window.is_window_active());
-                                assert_eq!(v.cards[0].status, "Ajouté à tes blueprints.");
+                                assert_eq!(v.cards[0].status, "Ajouté à tes blueprints. Retiré de ta wishlist.");
                                 assert_eq!(v.cards[1].status, "Déjà recensé dans tes blueprints.");
                                 v.dismiss(window, cx);
                                 v.dismiss(window, cx);

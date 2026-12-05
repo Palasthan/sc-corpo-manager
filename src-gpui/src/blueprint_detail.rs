@@ -27,7 +27,36 @@ pub(super) fn open(name: &str, id: Option<Uuid>, holders: &str, window: &mut Win
         let request = cx.background_spawn(async move { blueprint_wiki::recipe(&name, id) });
         cx.spawn(async move |view: WeakEntity<Detail>, cx| {
             let result = request.await;
-            let _ = view.update(cx, |detail, cx| detail.set_result(result, cx));
+            let mission_request = match &result {
+                Ok(Some(recipe)) if !recipe.available_by_default && !recipe.missions.is_empty() => {
+                    Some((
+                        recipe.name.clone(),
+                        recipe.game_version.clone(),
+                        recipe.missions.clone(),
+                    ))
+                }
+                _ => None,
+            };
+            if view
+                .update(cx, |detail, cx| detail.set_result(result, cx))
+                .is_err()
+            {
+                return;
+            }
+            if let Some((name, version, mut missions)) = mission_request {
+                let missions = cx
+                    .background_spawn(async move {
+                        blueprint_wiki::enrich_missions(&name, version.as_deref(), &mut missions);
+                        missions
+                    })
+                    .await;
+                let _ = view.update(cx, |detail, cx| {
+                    if let Some(Ok(Some(recipe))) = &mut detail.result {
+                        recipe.missions = missions;
+                        cx.notify();
+                    }
+                });
+            }
         })
         .detach();
         Detail {
@@ -174,9 +203,12 @@ impl Detail {
                                             .flex_col()
                                             .min_w_0()
                                             .child(mission.title.clone())
-                                            .when_some(mission.scope.clone(), |mission, scope| {
-                                                mission.child(muted(scope).text_sm())
-                                            })
+                                            .when_some(
+                                                mission_metadata(mission),
+                                                |mission, text| {
+                                                    mission.child(muted(text).text_sm())
+                                                },
+                                            )
                                             .when_some(
                                                 mission.chance.filter(|chance| *chance < 1.0),
                                                 |mission, chance| {
@@ -395,10 +427,14 @@ impl Detail {
             .when(selected, |row| match slot {
                 Some(slot) if !slot.modifiers.is_empty() => {
                     row.children(slot.modifiers.iter().map(|modifier| {
-                        effect_line(modifier, modifier.effect(slot.baseline(), quality), None)
+                        effect_line(
+                            modifier,
+                            modifier.effect(slot.baseline(), quality),
+                            recipe.base_stats.get(modifier.key()).copied(),
+                        )
                     }))
                 }
-                _ => row.child(muted("Effet non disponible").text_sm()),
+                _ => row.child(muted("Aucun effet").text_sm()),
             })
             .when(!ingredient.locations.is_empty(), |row| {
                 let expanded = self.expanded.contains(&index);
@@ -486,6 +522,35 @@ impl Detail {
                     }),
             )
     }
+}
+
+fn mission_metadata(mission: &blueprint_wiki::Mission) -> Option<String> {
+    let mut parts = Vec::new();
+    if !mission.systems.is_empty() {
+        parts.push(mission.systems.join(", "));
+    }
+    parts.extend(mission.giver.iter().chain(mission.scope.iter()).cloned());
+    if let Some(seconds) = mission.cooldown_seconds {
+        let duration = [
+            (seconds / 3600, "h"),
+            ((seconds / 60) % 60, "min"),
+            (seconds % 60, "s"),
+        ]
+        .into_iter()
+        .filter(|&(value, _)| value > 0)
+        .map(|(value, unit)| format!("{value} {unit}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+        parts.push(format!(
+            "Cooldown : {}",
+            if duration.is_empty() {
+                "0 s"
+            } else {
+                &duration
+            }
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" - "))
 }
 
 fn mining_location(location: &Location) -> Div {
@@ -600,52 +665,15 @@ fn effect_line(
     effect: Option<Effect>,
     reference: Option<(f64, &'static str)>,
 ) -> Div {
-    let mut color = crate::theme::MUTED;
-    let value = match effect.and_then(|effect| {
-        let variation = if effect.additive {
-            effect.current - effect.baseline
-        } else {
-            effect.percent()?
-        };
-        Some((effect, variation))
-    }) {
-        Some((effect, variation)) => {
-            let rounded = (variation * 100.).round() / 100.;
-            color = match (modifier.direction(), rounded) {
-                ("higher", value) if value > 0. => 0x67dca0,
-                ("lower", value) if value < 0. => 0x67dca0,
-                ("higher", value) if value < 0. => 0xff7787,
-                ("lower", value) if value > 0. => 0xff7787,
-                _ => color,
-            };
-            let sign = if rounded > 0. {
-                "+"
-            } else if rounded < 0. {
-                "−"
-            } else {
-                ""
-            };
-            let suffix = if effect.additive { "" } else { " %" };
-            let delta = format!("{sign}{}{suffix}", decimal(rounded.abs()));
-            if let Some((base, unit)) = reference {
-                let apply = |value| {
-                    if effect.additive {
-                        base + value
-                    } else {
-                        base * value
-                    }
-                };
-                format!(
-                    "{} → {} {unit} ({delta})",
-                    decimal(apply(effect.baseline)),
-                    decimal(apply(effect.current))
-                )
-            } else {
-                delta
-            }
-        }
-        None => "Effet non disponible".into(),
-    };
+    let (value, color) = effect
+        .and_then(|effect| effect_display(effect, reference, modifier.direction()))
+        .unwrap_or_else(|| {
+            let value = reference.map_or_else(
+                || "Effet non disponible".into(),
+                |(base, unit)| format!("{} · effet non disponible", measured(base, unit)),
+            );
+            (value, crate::theme::MUTED)
+        });
     div()
         .flex()
         .justify_between()
@@ -653,6 +681,63 @@ fn effect_line(
         .text_sm()
         .child(div().min_w_0().child(modifier.caption().to_owned()))
         .child(div().text_right().text_color(rgb(color)).child(value))
+}
+
+fn effect_display(
+    effect: Effect,
+    reference: Option<(f64, &'static str)>,
+    direction: &str,
+) -> Option<(String, u32)> {
+    let absolute = reference.map(|(base, unit)| {
+        let (baseline, current) = effect.apply(base);
+        (baseline, current, unit)
+    });
+    let (variation, unit) = match absolute {
+        Some((baseline, current, "°C")) => (current - baseline, "°C"),
+        _ if effect.additive => (effect.current - effect.baseline, ""),
+        Some((0., current, unit)) => (current, unit),
+        Some((baseline, current, _)) => (100. * (current - baseline) / baseline.abs(), "%"),
+        None => (effect.percent()?, "%"),
+    };
+    if !variation.is_finite() {
+        return None;
+    }
+    let rounded = (variation * 100.).round() / 100.;
+    let color = match (direction, rounded) {
+        ("higher", value) if value > 0. => 0x67dca0,
+        ("lower", value) if value < 0. => 0x67dca0,
+        ("higher", value) if value < 0. => 0xff7787,
+        ("lower", value) if value > 0. => 0xff7787,
+        _ => crate::theme::MUTED,
+    };
+    let sign = if rounded > 0. {
+        "+"
+    } else if rounded < 0. {
+        "−"
+    } else {
+        ""
+    };
+    let delta = format!("{sign}{}", measured(rounded.abs(), unit));
+    let value = absolute.map_or_else(
+        || delta.clone(),
+        |(baseline, current, unit)| {
+            format!(
+                "{} → {} ({delta})",
+                measured(baseline, unit),
+                measured(current, unit)
+            )
+        },
+    );
+    Some((value, color))
+}
+
+fn measured(value: f64, unit: &str) -> String {
+    let number = decimal(value);
+    match unit {
+        "" => number,
+        "×" => format!("×{number}"),
+        _ => format!("{number} {unit}"),
+    }
 }
 
 fn decimal(value: f64) -> String {
@@ -669,7 +754,7 @@ fn decimal(value: f64) -> String {
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::{Detail, Recipe, SliderValue};
+    use super::{Detail, Effect, Recipe, SliderValue, effect_display};
     use crate::{blueprint_quality::QualityData, theme};
     use gpui_kit::{
         AppContext, Bounds, KeyUpEvent, Keystroke, PlatformInput, WindowBounds, WindowOptions,
@@ -678,6 +763,23 @@ mod tests {
     };
     use serde_json::json;
     use std::{collections::BTreeMap, time::Duration};
+
+    #[test]
+    fn temperatures_show_final_degrees_and_color_a_lower_minimum_green() {
+        let effect = Effect {
+            baseline: 1.,
+            current: 1.2,
+            additive: false,
+        };
+        assert_eq!(
+            effect_display(effect, Some((-61., "°C")), "lower"),
+            Some(("-61 °C → -73,2 °C (−12,2 °C)".into(), 0x67dca0))
+        );
+        assert_eq!(
+            effect_display(effect, Some((91., "°C")), "higher"),
+            Some(("91 °C → 109,2 °C (+18,2 °C)".into(), 0x67dca0))
+        );
+    }
 
     #[test]
     #[ignore = "requires the Windows desktop"]
@@ -690,6 +792,7 @@ mod tests {
                 theme::load_fonts(cx).unwrap();
                 let recipe = Recipe {
                     name: "Blueprint de test".into(),
+                    game_version: None,
                     craft_time: None,
                     image: None,
                     url: None,

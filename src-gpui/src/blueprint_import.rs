@@ -23,7 +23,9 @@ use crate::{
     theme::{card, heading},
 };
 
-pub struct Imported;
+pub struct Imported {
+    pub wishlist_removed: usize,
+}
 
 pub struct BlueprintImport {
     api: Arc<Authenticated>,
@@ -266,11 +268,20 @@ impl BlueprintImport {
                 this.progress = None;
                 match result {
                     Ok(result) => {
-                        this.status = Some(format!(
+                        let mut status = format!(
                             "{} · {} ajoutée(s) · {} déjà présente(s).",
                             result.player, result.added, result.existing
-                        ));
-                        cx.emit(Imported);
+                        );
+                        if result.wishlist_removed > 0 {
+                            status.push_str(&format!(
+                                " {} souhait(s) retiré(s) de ta wishlist.",
+                                result.wishlist_removed
+                            ));
+                        }
+                        this.status = Some(status);
+                        cx.emit(Imported {
+                            wishlist_removed: result.wishlist_removed,
+                        });
                     }
                     Err(ApiError::InvalidToken) => {
                         let _ = this

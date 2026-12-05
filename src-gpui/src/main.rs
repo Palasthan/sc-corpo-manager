@@ -355,9 +355,11 @@ impl Shell {
                 cx.subscribe_in(
                     &live,
                     window,
-                    |shell, _, _: &blueprint_import::Imported, window, cx| {
+                    |shell, _, event: &blueprint_import::Imported, window, cx| {
                         if let Some(catalog) = &shell.catalog {
-                            catalog.update(cx, |catalog, cx| catalog.load(true, window, cx));
+                            catalog.update(cx, |catalog, cx| {
+                                catalog.refresh_after_import(event, window, cx)
+                            });
                         }
                     },
                 )

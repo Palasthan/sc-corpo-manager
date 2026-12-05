@@ -233,10 +233,10 @@ function readBlueprintInventory(player, version, blueprints) {
   return {player, recipes};
 }
 
-function persistBlueprintInventory(book, player, version, blueprints) {
+function persistBlueprintInventory(book, sheet, rows, member, version, blueprints) {
   let batch;
   try {
-    batch = readBlueprintInventory(player, version, blueprints);
+    batch = readBlueprintInventory(member.handle, version, blueprints);
   } catch (error) {
     return {ok: false, message: error.message, error: error.message};
   }
@@ -244,7 +244,15 @@ function persistBlueprintInventory(book, player, version, blueprints) {
   const existing = readCatalogRows(catalog);
   const result = mergeInventory(existing, batch);
   if (result.changed) writeCatalog(catalog, existing.length, result.rows);
-  return {ok: true, added: result.added, existing: result.existing, player: batch.player};
+  // The import identifies recipes by their canonical name, including when a retry finds them already owned.
+  const fulfilled = rows.filter(({table, data}) =>
+    table === WISHLIST_BP && data.owner_id === member.id &&
+    typeof data.name === 'string' && batch.recipes.has(recipeKey(data.name)));
+  for (const wish of fulfilled.sort((a, b) => b.row - a.row)) sheet.deleteRow(wish.row);
+  return {
+    ok: true, added: result.added, existing: result.existing,
+    player: batch.player, wishlist_removed: fulfilled.length,
+  };
 }
 
 function verifyBlueprintImportSetup() {

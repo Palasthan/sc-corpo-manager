@@ -213,8 +213,8 @@ impl Catalog {
         });
         let import = cx.new(|cx| BlueprintImport::new(api.clone(), account.clone(), window, cx));
         let import_subscription =
-            cx.subscribe_in(&import, window, |this, _, _: &Imported, window, cx| {
-                this.load(true, window, cx);
+            cx.subscribe_in(&import, window, |this, _, event: &Imported, window, cx| {
+                this.refresh_after_import(event, window, cx);
             });
         let catalog = cx.weak_entity();
         let wishlist = cx.new(|_| Wishlist::new(api.clone(), account.clone(), catalog));
@@ -279,6 +279,19 @@ impl Catalog {
         self.holders_by_name
             .get(&blueprint_wiki::normalized(name))
             .map_or("", String::as_str)
+    }
+
+    pub(super) fn refresh_after_import(
+        &mut self,
+        event: &Imported,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.load(true, window, cx);
+        if event.wishlist_removed > 0 {
+            self.wishlist
+                .update(cx, |wishlist, cx| wishlist.load(true, cx));
+        }
     }
 
     pub fn load(&mut self, refresh: bool, window: &mut Window, cx: &mut Context<Self>) {

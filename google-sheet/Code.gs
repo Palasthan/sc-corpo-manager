@@ -133,7 +133,7 @@ function handleCorpoRequest(body, book, sheet, rows, member, tokens) {
       return { ok: true, blueprints };
     }
     case 'blueprints_import':
-      return persistBlueprintInventory(book, member.handle, body.version, body.blueprints);
+      return persistBlueprintInventory(book, sheet, rows, member, body.version, body.blueprints);
     case 'stock_deposit':
       return depositCorpoStock(body, sheet, rows, member);
     case 'stock_edit':

@@ -23,6 +23,7 @@ HANDOFF.md
 !.vscode/extensions.json
 .idea/
 .vs/
+./.github/release notes/
 .DS_Store
 Thumbs.db
 Desktop.ini

@@ -1,4 +1,8 @@
-use std::{collections::BTreeMap, sync::Arc, thread};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    sync::Arc,
+    thread,
+};
 
 use gpui_kit::Image;
 use reqwest::{Url, blocking::Client};
@@ -27,6 +31,7 @@ pub(super) struct Page {
 
 pub(super) struct Recipe {
     pub name: String,
+    pub game_version: Option<String>,
     pub craft_time: Option<String>,
     pub image: Option<Arc<Image>>,
     pub url: Option<Url>,
@@ -37,11 +42,15 @@ pub(super) struct Recipe {
     pub base_stats: BTreeMap<String, (f64, &'static str)>,
 }
 
+#[derive(Clone)]
 pub(super) struct Mission {
     pub title: String,
     pub scope: Option<String>,
     pub chance: Option<f64>,
     pub url: Option<Url>,
+    pub systems: Vec<String>,
+    pub giver: Option<String>,
+    pub cooldown_seconds: Option<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -150,6 +159,7 @@ pub(super) fn recipe(name: &str, recipe_id: Option<Uuid>) -> Result<Option<Recip
     });
     Ok(Some(Recipe {
         name: output_name,
+        game_version: string(&data["game_version"]),
         craft_time: string(&data["craft_time_label"]),
         image,
         url: string(&data["web_url"]).and_then(|url| wiki_link(&url)),
@@ -163,12 +173,80 @@ pub(super) fn recipe(name: &str, recipe_id: Option<Uuid>) -> Result<Option<Recip
                 scope: string(&mission["reward_scope"]),
                 chance: mission["chance"].as_f64(),
                 url: string(&mission["web_url"]).and_then(|url| wiki_link(&url)),
+                systems: Vec::new(),
+                giver: None,
+                cooldown_seconds: None,
             })
             .collect(),
         ingredients,
         quality,
         base_stats,
     }))
+}
+
+pub(super) fn enrich_missions(name: &str, version: Option<&str>, missions: &mut [Mission]) {
+    if let Ok(client) = wiki_client() {
+        fill_missions(name, version, missions, |url| get(&client, url));
+    }
+}
+
+fn fill_missions(
+    name: &str,
+    version: Option<&str>,
+    missions: &mut [Mission],
+    mut request: impl FnMut(Url) -> Result<Value, String>,
+) {
+    let mission_id = |mission: &Mission| {
+        Uuid::parse_str(mission.url.as_ref()?.path().strip_prefix("/missions/")?).ok()
+    };
+    let mut remaining: HashSet<_> = missions.iter().filter_map(mission_id).collect();
+    let mut details = HashMap::new();
+    let mut url = api_url("/api/missions");
+    url.query_pairs_mut()
+        .append_pair("filter[blueprint_name]", name)
+        .append_pair("page[size]", "100");
+    if let Some(version) = version {
+        url.query_pairs_mut().append_pair("version", version);
+    }
+    let page_url = |page: usize| {
+        let mut url = url.clone();
+        url.query_pairs_mut()
+            .append_pair("page[number]", &page.to_string());
+        url
+    };
+    for page in 1.. {
+        if remaining.is_empty() {
+            break;
+        }
+        let Ok(response) = request(page_url(page)) else {
+            break;
+        };
+        let last = usize_field(&response["meta"]["last_page"]).unwrap_or(page);
+        for row in rows(&response["data"]) {
+            if let Some(uuid) = id(&row["uuid"])
+                && remaining.remove(&uuid)
+            {
+                details.insert(uuid, row.clone());
+            }
+        }
+        if page >= last {
+            break;
+        }
+    }
+    for mission in missions {
+        let Some(row) = mission_id(mission).and_then(|uuid| details.get(&uuid)) else {
+            continue;
+        };
+        mission.systems = rows(&row["star_systems"])
+            .iter()
+            .filter_map(string)
+            .collect();
+        mission.giver = string(&row["mission_giver"]).or_else(|| string(&row["faction"]["name"]));
+        if mission.scope.is_none() {
+            mission.scope = string(&row["mission_type"]);
+        }
+        mission.cooldown_seconds = row["cooldown"]["personal_seconds"].as_u64();
+    }
 }
 
 fn find_recipe(
@@ -355,6 +433,38 @@ pub(super) fn normalized(name: &str) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn adds_mission_metadata_by_uuid_across_pages_without_overwriting_blueprint_rewards() {
+        let wanted = "d3375f81-dd66-491c-bb6c-7c3eb3915766";
+        let mut missions = [Mission {
+            title: "Entry Level Courier".into(),
+            scope: Some("Hauling".into()),
+            chance: Some(0.5),
+            url: Some(api_url(&format!("/missions/{wanted}"))),
+            systems: Vec::new(),
+            giver: None,
+            cooldown_seconds: None,
+        }];
+        fill_missions("Colossus", Some("test-LIVE"), &mut missions, |url| {
+            let query: HashMap<_, _> = url.query_pairs().collect();
+            assert_eq!(query["filter[blueprint_name]"], "Colossus");
+            assert_eq!(query["version"], "test-LIVE");
+            let row = if query["page[number]"] == "1" {
+                json!({"title": "Entry Level Courier", "uuid": Uuid::nil(), "mission_giver": "Other"})
+            } else {
+                json!({"uuid": wanted, "mission_giver": "FTL Courier", "mission_type": "Courier",
+                    "star_systems": ["Nyx"], "cooldown": {"personal_seconds": 65, "abandoned_seconds": 1}})
+            };
+            Ok(json!({"data": [row], "meta": {"last_page": 2}}))
+        });
+        let mission = &missions[0];
+        assert_eq!(mission.systems, ["Nyx"]);
+        assert_eq!(mission.giver.as_deref(), Some("FTL Courier"));
+        assert_eq!(mission.scope.as_deref(), Some("Hauling"));
+        assert_eq!(mission.cooldown_seconds, Some(65));
+        assert_eq!(mission.chance, Some(0.5));
+    }
 
     #[test]
     fn resolves_the_exact_blueprint_search_result_with_a_slug() {

@@ -150,7 +150,7 @@ test('Corpo Manager imports authenticated inventories once and shares the catalo
   assert.equal(post({ ...request, token: legacyToken, blueprints: [] }).ok, false);
   assert.equal(post({ ...request, token: legacyToken, blueprints: Array(3000).fill(payload.blueprints[0]) }).ok, false);
   assert.equal(writes(), 0);
-  assert.deepEqual(post({ ...request, token: legacyToken }), { ok: true, added: 1, existing: 0, player: 'Aurore' });
+  assert.deepEqual(post({ ...request, token: legacyToken }), { ok: true, added: 1, existing: 0, player: 'Aurore', wishlist_removed: 0 });
   assert.equal(post({ ...request, token: legacyToken }).added, 0);
   assert.equal(writes(), 1);
   assert.equal(post({ action: 'blueprints_list', token: legacyToken }).ok, true);
@@ -205,6 +205,34 @@ test('blueprint wishes are shared, deduplicated and deletable only by the authen
   assert.notEqual(recreated.id, first.id);
   assert.equal(post(remove).ok, true);
   assert.deepEqual(post(list).items, [second, recreated]);
+});
+
+test('importing blueprints removes only the importing member’s corresponding wishes', () => {
+  const { post } = deployment();
+  const wish = (name, uuid, token = legacyToken) => post({
+    action: 'upsert', table: 'wishlist_bp', token, data: { name, blueprint_uuid: uuid },
+  }).item;
+  const uuid = '47f1994d-373b-4ade-b03e-c62f1eaa3538';
+  const otherUuid = '47f1994d-373b-4ade-b03e-c62f1eaa3539';
+  const request = {
+    action: 'blueprints_import', token: legacyToken, version: 2,
+    blueprints: [{ name: 'Surveyor', category: 'Radar' }, { name: 'LumaCore' }],
+  };
+  const first = wish('SURVEYOR [BP]', uuid);
+  const otherMember = wish('Surveyor', uuid, secondToken);
+  const second = wish('LumaCore', otherUuid);
+  const kept = wish('Colossus', '47f1994d-373b-4ade-b03e-c62f1eaa353a');
+  const list = () => post({ action: 'list', table: 'wishlist_bp', token: legacyToken }).items;
+  assert.equal(post({ ...request, version: 1 }).ok, false);
+  assert.deepEqual(list(), [first, otherMember, second, kept]);
+  assert.equal(post(request).wishlist_removed, 2);
+  assert.deepEqual(list(), [otherMember, kept]);
+  assert.equal(post(request).wishlist_removed, 0);
+  wish('Surveyor', uuid);
+  const retried = post(request);
+  assert.equal(retried.added, 0);
+  assert.equal(retried.wishlist_removed, 1);
+  assert.deepEqual(list(), [otherMember, kept]);
 });
 
 test('batched reads read the sheet once and retrying a fleet write keeps one row', () => {

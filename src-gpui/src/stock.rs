@@ -1,3 +1,5 @@
+mod import;
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     rc::Rc,
@@ -6,7 +8,7 @@ use std::{
 use gpui_kit::{
     base::Disableable,
     component::{
-        Sizable,
+        IndexPath, Sizable,
         button::{Button, ButtonVariants},
         input::{Input, InputEvent, InputState},
         menu::{DropdownMenu, PopupMenuItem},
@@ -226,7 +228,7 @@ impl Stock {
         }
         self.catalog_loading = true;
         self.catalog_error = None;
-        let request = cx.background_spawn(async { list_commodity_ids(&wiki_client()?, Some(3)) });
+        let request = cx.background_spawn(async { list_commodity_ids(&wiki_client()?, None) });
         cx.spawn_in(window, async move |view, cx| {
             let result = request.await;
             let _ = cx.update(|window, cx| {
@@ -420,12 +422,47 @@ impl Stock {
         self.form = None;
         self.error = None;
         self.batch_location = None;
+        let row = self.make_deposit_row(None, "", window, cx);
+        row.commodity.read(cx).focus_handle(cx).focus(window, cx);
+        self.batch.push(row);
+        self.load_catalog(window, cx);
+        cx.notify();
+    }
+
+    fn make_deposit_row(
+        &self,
+        imported: Option<&import::ImportedLot>,
+        place: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> DepositRow {
         let catalog = self.catalog.clone().unwrap_or_default();
+        let selected = imported.map(|lot| IndexPath::new(lot.catalog_index));
         let commodity =
-            cx.new(|cx| SelectState::new(catalog.into(), None, window, cx).searchable(true));
-        let quantity = cx.new(|cx| InputState::new(window, cx).placeholder("Ex. 1,125"));
-        let quality = cx.new(|cx| InputState::new(window, cx).placeholder("Optionnel"));
-        let location = cx.new(|cx| InputState::new(window, cx).placeholder("Ex. Orison"));
+            cx.new(|cx| SelectState::new(catalog.into(), selected, window, cx).searchable(true));
+        let quantity = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(
+                    imported
+                        .map(|lot| lot.quantity.to_string())
+                        .unwrap_or_default(),
+                )
+                .placeholder("Ex. 1,125")
+        });
+        let quality = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(
+                    imported
+                        .map(|lot| lot.quality.to_string())
+                        .unwrap_or_default(),
+                )
+                .placeholder("Optionnel")
+        });
+        let location = cx.new(|cx| {
+            InputState::new(window, cx)
+                .default_value(place.to_owned())
+                .placeholder("Ex. Orison")
+        });
         let subscriptions = [
             cx.subscribe(&location, |this, input, event, cx| {
                 if matches!(event, InputEvent::Focus | InputEvent::Change) {
@@ -443,18 +480,15 @@ impl Stock {
                 },
             ),
         ];
-        self.batch.push(DepositRow {
+        DepositRow {
             id: format!("st_{}", uuid::Uuid::new_v4()),
-            commodity: commodity.clone(),
+            commodity,
             quantity,
             quality,
             location,
             error: None,
             _subscriptions: subscriptions.into(),
-        });
-        commodity.read(cx).focus_handle(cx).focus(window, cx);
-        self.load_catalog(window, cx);
-        cx.notify();
+        }
     }
 
     fn close_batch_locations_on_focus(
@@ -987,6 +1021,17 @@ impl Stock {
                             ),
                     )
                     .child(
+                        Button::new("stock-open-json")
+                            .ghost()
+                            .label("Importer un JSON")
+                            .disabled(locked || self.catalog.is_none())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_json_import(window, cx)
+                                }),
+                            ),
+                    )
+                    .child(
                         Button::new("stock-submit-deposits")
                             .primary()
                             .label("Enregistrer les lots")
@@ -1439,7 +1484,7 @@ fn stock_fields(
 mod tests {
     use std::{rc::Rc, time::Duration};
 
-    use gpui_kit::{AppContext, Context, Window, WindowOptions};
+    use gpui_kit::{AppContext, Context, Window, WindowOptions, component::WindowExt};
     use serde_json::json;
 
     use super::{CommodityId, Corporation, SelectItem, Stock};
@@ -1513,15 +1558,27 @@ mod tests {
                                                 for _ in 0..3 {
                                                     stock.add_deposit_row(window, cx);
                                                 }
+                                                stock.open_json_import(window, cx);
                                             }
-                                            1 => enter_incomplete_batch(stock, window, cx),
+                                            1 => {
+                                                assert!(window.has_active_dialog(cx));
+                                                window.close_dialog(cx);
+                                                enter_incomplete_batch(stock, window, cx);
+                                            }
                                             2 => {
-                                                stock.batch[1].location.update(cx, |input, cx| {
-                                                    input.set_value("Area18", window, cx)
-                                                });
-                                                stock.batch[1].quality.update(cx, |input, cx| {
-                                                    input.set_value("0", window, cx)
-                                                });
+                                                let removed = stock.batch[1].location.entity_id();
+                                                stock.remove_deposit_row(removed, cx);
+                                                stock.add_deposit_row(window, cx);
+                                                let json = r#"[{"cls":"gold","q":0}]"#;
+                                                assert!(
+                                                    stock
+                                                        .import_json(json, " ", window, cx)
+                                                        .is_err()
+                                                );
+                                                stock
+                                                    .import_json(json, " Area18 ", window, cx)
+                                                    .unwrap();
+                                                assert_eq!(stock.batch.len(), 2);
                                                 stock.submit_deposits(cx);
                                             }
                                             3 => check_edit_note(stock, window, cx),
@@ -1550,6 +1607,7 @@ mod tests {
         assert_eq!(calls[2]["data"]["quality"], serde_json::Value::Null);
         assert_eq!(calls[3]["data"]["location"], "Area18");
         assert_eq!(calls[3]["data"]["quality"], 0.0);
+        assert_eq!(calls[3]["data"]["scu"], 1.0);
     }
 
     fn enter_incomplete_batch(stock: &mut Stock, window: &mut Window, cx: &mut Context<Stock>) {

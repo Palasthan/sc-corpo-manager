@@ -1,0 +1,226 @@
+use gpui_kit::{
+    component::{
+        WindowExt,
+        button::{Button, ButtonVariants},
+        input::{Input, InputState, Textarea, TextareaState},
+    },
+    *,
+};
+use serde::Deserialize;
+
+use super::{CommodityId, Stock, data_error, heading, muted, parse_stock_quantity, stock_key};
+
+pub(super) struct ImportedLot {
+    pub catalog_index: usize,
+    pub quality: f64,
+    pub quantity: f64,
+}
+
+#[derive(Deserialize)]
+struct JsonLot {
+    cls: String,
+    q: f64,
+    #[serde(default = "one")]
+    qty: f64,
+}
+
+fn one() -> f64 {
+    1.0
+}
+
+fn parse_lots(source: &str, catalog: &[CommodityId]) -> Result<Vec<ImportedLot>, String> {
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_str(source).map_err(|error| format!("Tableau JSON invalide. {error}"))?;
+    if rows.is_empty() {
+        return Err("Le tableau JSON est vide.".into());
+    }
+    rows.into_iter()
+        .enumerate()
+        .map(|(index, value)| {
+            let line = index + 1;
+            let lot: JsonLot = serde_json::from_value(value).map_err(|error| {
+                format!("Lot {line} — vérifie les champs cls, q et qty. {error}")
+            })?;
+            let key = stock_key(&lot.cls);
+            let find = |name: &str| {
+                catalog
+                    .iter()
+                    .position(|item| stock_key(&item.name) == name)
+            };
+            let catalog_index = find(&key)
+                .or_else(|| {
+                    if key == "glacosyte" {
+                        find("glacosite")
+                    } else {
+                        None
+                    }
+                })
+                .ok_or_else(|| format!("Lot {line} — marchandise inconnue « {} ».", lot.cls))?;
+            if lot.q < 0.0 {
+                return Err(format!(
+                    "Lot {line} — la qualité doit être positive ou nulle."
+                ));
+            }
+            let quantity = parse_stock_quantity(&lot.qty.to_string()).ok_or_else(|| {
+                format!("Lot {line} — la quantité doit être positive avec au plus trois décimales.")
+            })?;
+            Ok(ImportedLot {
+                catalog_index,
+                quality: lot.q,
+                quantity,
+            })
+        })
+        .collect()
+}
+
+impl Stock {
+    pub(super) fn open_json_import(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let stock = cx.weak_entity();
+        let dialog = cx.new(|cx| ImportDialog {
+            stock,
+            json: cx.new(|cx| {
+                TextareaState::new(window, cx)
+                    .rows(7)
+                    .placeholder(r#"[{"cls":"glacosyte","q":724,"qty":99}]"#)
+            }),
+            location: cx.new(|cx| InputState::new(window, cx).placeholder("Ex. Orison")),
+            error: None,
+        });
+        window.open_dialog(cx, move |popup, _, _| {
+            popup
+                .title(heading("Importer des lots JSON"))
+                .width(px(560.))
+                .overlay_closable(false)
+                .on_ok(|_, _, _| false)
+                .child(dialog.clone())
+        });
+    }
+
+    pub(super) fn import_json(
+        &mut self,
+        source: &str,
+        location: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.batch.is_empty() || self.busy(cx) || !self.drafts.is_empty() {
+            return Err("Le formulaire est indisponible. Réessaie dans un instant.".into());
+        }
+        let location = location.trim();
+        if location.is_empty() {
+            return Err("Indique le lieu de stockage des lots.".into());
+        }
+        let catalog = self
+            .catalog
+            .as_deref()
+            .ok_or("Le catalogue est indisponible.")?;
+        let lots = parse_lots(source, catalog)?;
+        self.batch.retain(|row| {
+            row.commodity.read(cx).selected_value().is_some()
+                || [&row.quantity, &row.quality, &row.location]
+                    .iter()
+                    .any(|field| !field.read(cx).value().trim().is_empty())
+        });
+        for lot in lots {
+            let row = self.make_deposit_row(Some(&lot), location, window, cx);
+            self.batch.push(row);
+        }
+        self.batch_location = None;
+        cx.notify();
+        Ok(())
+    }
+}
+
+struct ImportDialog {
+    stock: WeakEntity<Stock>,
+    json: Entity<TextareaState>,
+    location: Entity<InputState>,
+    error: Option<String>,
+}
+
+impl Render for ImportDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(muted("JSON des lots"))
+            .child(Textarea::new(&self.json).h(px(155.)))
+            .child(muted("Lieu de stockage pour tous les lots"))
+            .child(Input::new(&self.location).w_full())
+            .children(
+                self.error
+                    .as_ref()
+                    .map(|error| data_error("stock-json-error", error.clone())),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("stock-json-cancel")
+                            .ghost()
+                            .label("Annuler")
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("stock-json-apply")
+                            .primary()
+                            .label("Ajouter au formulaire")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let source = this.json.read(cx).value();
+                                let location = this.location.read(cx).value();
+                                let result = this.stock.update(cx, |stock, cx| {
+                                    stock.import_json(&source, &location, window, cx)
+                                });
+                                match result {
+                                    Ok(Err(error)) => {
+                                        this.error = Some(error);
+                                        cx.notify();
+                                    }
+                                    _ => window.close_dialog(cx),
+                                }
+                            })),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CommodityId, parse_lots};
+
+    #[test]
+    fn imports_duplicates_aliases_and_missing_quantities_in_order() {
+        let catalog = vec![
+            CommodityId {
+                uuid: "corundum".into(),
+                name: "Corundum".into(),
+            },
+            CommodityId {
+                uuid: "ice".into(),
+                name: "Glacosite".into(),
+            },
+        ];
+        let lots = parse_lots(r#"[{"cls":"glacosyte","q":360,"qty":99},{"cls":"glacosyte","q":360,"qty":99},{"cls":"corundum","q":0}]"#, &catalog).unwrap();
+        let values: Vec<_> = lots
+            .iter()
+            .map(|lot| (lot.catalog_index, lot.quality, lot.quantity))
+            .collect();
+        assert_eq!(values, [(1, 360., 99.), (1, 360., 99.), (0, 0., 1.)]);
+        for row in [
+            r#"{"cls":"unknown","q":1}"#,
+            r#"{"cls":"corundum","q":-1}"#,
+            r#"{"cls":"corundum","q":1,"qty":null}"#,
+            r#"{"cls":"corundum","q":1,"qty":1.1234}"#,
+        ] {
+            assert!(
+                parse_lots(&format!(r#"[{{"cls":"corundum","q":1}},{row}]"#), &catalog)
+                    .err()
+                    .unwrap()
+                    .contains("Lot 2")
+            );
+        }
+    }
+}

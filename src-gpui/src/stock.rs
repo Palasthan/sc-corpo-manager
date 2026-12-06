@@ -89,8 +89,26 @@ impl SelectItem for CommodityId {
 
     fn matches(&self, query: &str) -> bool {
         let query = stock_key(query);
-        stock_key(&self.name).contains(&query) || stock_key(&self.title()).contains(&query)
+        stock_key(&self.name).contains(&query)
+            || stock_key(&self.title()).contains(&query)
+            || self.aliases.iter().any(|alias| alias.contains(&query))
     }
+}
+
+fn commodity_index(catalog: &[CommodityId], key: &str) -> Option<usize> {
+    catalog
+        .iter()
+        .position(|row| stock_key(&row.name) == key)
+        .or_else(|| {
+            catalog
+                .iter()
+                .position(|row| stock_key(&row.title()) == key)
+        })
+        .or_else(|| {
+            catalog
+                .iter()
+                .position(|row| row.aliases.iter().any(|alias| alias == key))
+        })
 }
 
 impl DepositRow {
@@ -228,7 +246,15 @@ impl Stock {
         }
         self.catalog_loading = true;
         self.catalog_error = None;
-        let request = cx.background_spawn(async { list_commodity_ids(&wiki_client()?, None) });
+        let request = cx.background_spawn(async {
+            let mut rows = list_commodity_ids(&wiki_client()?, None)?;
+            let names: Vec<_> = rows.iter().map(|row| row.name.as_str()).collect();
+            let aliases = corpo_core::commodity_labels::commodity_aliases(&names);
+            for (row, aliases) in rows.iter_mut().zip(aliases) {
+                row.aliases = aliases;
+            }
+            Ok(rows)
+        });
         cx.spawn_in(window, async move |view, cx| {
             let result = request.await;
             let _ = cx.update(|window, cx| {
@@ -379,13 +405,9 @@ impl Stock {
             .filter(|(_, picked)| stock_key(picked) == name)
             .cloned()
             .or_else(|| {
-                self.catalog
-                    .iter()
-                    .flatten()
-                    .find(|row| {
-                        stock_key(&row.name) == name || stock_key(&material_name(&row.name)) == name
-                    })
-                    .map(|row| (row.uuid.clone(), row.name.clone()))
+                let catalog = self.catalog.as_deref()?;
+                let row = &catalog[commodity_index(catalog, &name)?];
+                Some((row.uuid.clone(), row.name.clone()))
             });
         let Some((commodity_uuid, name)) = commodity else {
             self.error = Some("Choisis une marchandise du catalogue.".into());
@@ -789,15 +811,12 @@ impl Stock {
         busy: bool,
         cx: &Context<Self>,
     ) -> Div {
-        let query = stock_key(&form.commodity.read(cx).value());
+        let query = form.commodity.read(cx).value();
         let matching: Vec<_> = self
             .catalog
             .iter()
             .flatten()
-            .filter(|choice| {
-                stock_key(&choice.name).contains(&query)
-                    || stock_key(&material_name(&choice.name)).contains(&query)
-            })
+            .filter(|choice| choice.matches(&query))
             .take(8)
             .collect();
         let probe = stock_key(&form.location.read(cx).value());
@@ -1535,6 +1554,7 @@ mod tests {
                         view.catalog = Some(vec![CommodityId {
                             uuid: "gold".into(),
                             name: "Gold".into(),
+                            aliases: vec![],
                         }]);
                         view
                     });
@@ -1651,9 +1671,11 @@ mod tests {
         let gold = CommodityId {
             uuid: "gold".into(),
             name: "Gold (Ore)".into(),
+            aliases: vec!["golderz".into()],
         };
         assert!(gold.matches(" ORE "));
         assert!(gold.matches("Minerai"));
+        assert!(gold.matches("Golderz"));
         assert!(!gold.matches("Copper"));
     }
 }

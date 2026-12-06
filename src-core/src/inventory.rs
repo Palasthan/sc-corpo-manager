@@ -343,7 +343,7 @@ fn known_label_keys<'a>(labels: &'a Labels, catalog: &'a Catalog) -> HashMap<&'a
         .collect()
 }
 
-fn resource_paths(directory: &Path) -> Vec<PathBuf> {
+pub(crate) fn resource_paths(directory: &Path) -> Vec<PathBuf> {
     let mut paths: Vec<_> = fs::read_dir(directory)
         .into_iter()
         .flatten()
@@ -355,26 +355,25 @@ fn resource_paths(directory: &Path) -> Vec<PathBuf> {
     paths
 }
 
+pub(crate) fn ini_entries(data: &[u8]) -> impl Iterator<Item = (&str, &[u8])> {
+    data.strip_prefix(b"\xef\xbb\xbf")
+        .unwrap_or(data)
+        .split(|&b| b == b'\n')
+        .filter_map(|line| {
+            let split = line.iter().position(|&byte| byte == b'=')?;
+            let key = std::str::from_utf8(&line[..split]).ok()?.trim();
+            let value = &line[split + 1..];
+            Some((key, value.strip_suffix(b"\r").unwrap_or(value)))
+        })
+}
+
 fn index_translations<'a>(
     data: &[u8],
     known_keys: &HashMap<&str, &'a str>,
     templates: &mut Templates,
     index: &mut TranslationIndex<'a>,
 ) {
-    for line in data
-        .strip_prefix(b"\xef\xbb\xbf")
-        .unwrap_or(data)
-        .split(|&b| b == b'\n')
-    {
-        let Some(split) = line.iter().position(|&byte| byte == b'=') else {
-            continue;
-        };
-        let Ok(key) = std::str::from_utf8(&line[..split]) else {
-            continue;
-        };
-        let key = key.trim();
-        let value = &line[split + 1..];
-        let value = value.strip_suffix(b"\r").unwrap_or(value);
+    for (key, value) in ini_entries(data) {
         if key
             .split(',')
             .next()

@@ -8,7 +8,10 @@ use gpui_kit::{
 };
 use serde::Deserialize;
 
-use super::{CommodityId, Stock, data_error, heading, muted, parse_stock_quantity, stock_key};
+use super::{
+    CommodityId, Stock, commodity_index, data_error, heading, muted, parse_stock_quantity,
+    stock_key,
+};
 
 pub(super) struct ImportedLot {
     pub catalog_index: usize,
@@ -42,11 +45,7 @@ fn parse_lots(source: &str, catalog: &[CommodityId]) -> Result<Vec<ImportedLot>,
                 format!("Lot {line} — vérifie les champs cls, q et qty. {error}")
             })?;
             let key = stock_key(&lot.cls);
-            let find = |name: &str| {
-                catalog
-                    .iter()
-                    .position(|item| stock_key(&item.name) == name)
-            };
+            let find = |name: &str| commodity_index(catalog, name);
             let catalog_index = find(&key)
                 .or_else(|| {
                     if key == "glacosyte" {
@@ -197,13 +196,15 @@ mod tests {
             CommodityId {
                 uuid: "corundum".into(),
                 name: "Corundum".into(),
+                aliases: vec!["korund".into()],
             },
             CommodityId {
                 uuid: "ice".into(),
                 name: "Glacosite".into(),
+                aliases: vec![],
             },
         ];
-        let lots = parse_lots(r#"[{"cls":"glacosyte","q":360,"qty":99},{"cls":"glacosyte","q":360,"qty":99},{"cls":"corundum","q":0}]"#, &catalog).unwrap();
+        let lots = parse_lots(r#"[{"cls":"glacosyte","q":360,"qty":99},{"cls":"glacosyte","q":360,"qty":99},{"cls":"Korund","q":0}]"#, &catalog).unwrap();
         let values: Vec<_> = lots
             .iter()
             .map(|lot| (lot.catalog_index, lot.quality, lot.quantity))

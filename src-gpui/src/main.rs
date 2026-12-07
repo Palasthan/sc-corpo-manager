@@ -633,15 +633,16 @@ impl Render for Shell {
             root.child(div().relative().size_full().child(self.account.clone()))
         })
         .when_some(member, |root, member| {
-            root.child(self.workspace(member, cx)).child(
-                div()
-                    .absolute()
-                    .bottom(px(18.0))
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .child(self.dock(cx)),
-            )
+            root.child(self.workspace(member, window.viewport_size().width, cx))
+                .child(
+                    div()
+                        .absolute()
+                        .bottom(px(18.0))
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(self.dock(cx)),
+                )
         })
         .when_some(self.live_blueprints.clone(), |root, live| {
             root.child(deferred(live).with_priority(12))
@@ -651,11 +652,16 @@ impl Render for Shell {
 }
 
 impl Shell {
-    fn workspace(&self, member: backend::Member, cx: &mut Context<Self>) -> impl IntoElement {
+    fn workspace(
+        &self,
+        member: backend::Member,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let display_name = member.display_name.clone();
         let handle = member.handle.clone();
         let content = match self.page {
-            Page::Hangar => self.hangar(&member, cx),
+            Page::Hangar => self.hangar(&member, width, cx),
             Page::Dashboard => self.dashboard(&display_name, cx).into_any_element(),
             Page::Members => self.members(cx).into_any_element(),
             Page::News => self.news.as_ref().map_or_else(

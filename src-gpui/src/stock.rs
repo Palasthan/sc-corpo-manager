@@ -30,7 +30,7 @@ use crate::{
     stock_data::{
         StockChange, StockLot, format_quantity, parse_stock_quantity, stock_key, thousandths,
     },
-    theme::{BORDER, HEADING, card, heading},
+    theme::{BORDER, HEADING, card, heading, panel_columns},
     wiki::wiki_client,
 };
 
@@ -1058,6 +1058,48 @@ impl Stock {
             )
     }
 
+    fn group_card(
+        &self,
+        group: &StockGroup<'_>,
+        pending_rows: &BTreeSet<String>,
+        locked: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        card()
+            .min_w_0()
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .gap_2()
+                    .child(heading(group.label.clone()))
+                    .child(muted(format!("{} SCU", format_quantity(group.total)))),
+            )
+            .children(group.lots.iter().map(|lot| {
+                table_row()
+                    .px_0()
+                    .items_start()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .child(row_title(lot, pending_rows))
+                            .child(muted(format!(
+                                "{} SCU · {} · {}",
+                                format_quantity(thousandths(lot.scu)),
+                                quality_label(lot),
+                                deposit_date(lot, false)
+                            )))
+                            .child(muted(if self.tab == Tab::Location {
+                                lot.owner.clone()
+                            } else {
+                                lot.location.clone()
+                            })),
+                    )
+                    .child(self.actions(lot, locked, cx))
+            }))
+    }
+
     fn remove_deposit_row(&mut self, location_id: EntityId, cx: &mut Context<Self>) {
         self.batch
             .retain(|row| row.location.entity_id() != location_id);
@@ -1117,11 +1159,6 @@ impl Render for Stock {
             Vec::new()
         } else {
             stock_groups(&filtered, self.tab)
-        };
-        let columns = if window.viewport_size().width < px(1050.0) {
-            1
-        } else {
-            2
         };
         let stock = div()
             .id("stock-scroll")
@@ -1345,52 +1382,12 @@ impl Render for Stock {
                         })),
                 )
             })
-            .children(groups.chunks(columns).map(|chunk| {
-                div()
-                    .flex()
-                    .gap_3()
-                    .items_start()
-                    .children(chunk.iter().map(|group| {
-                        card()
-                            .min_w_0()
-                            .w(if columns == 1 {
-                                relative(1.0)
-                            } else {
-                                relative(0.49)
-                            })
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(heading(group.label.clone()))
-                                    .child(muted(format!("{} SCU", format_quantity(group.total)))),
-                            )
-                            .children(group.lots.iter().map(|lot| {
-                                table_row()
-                                    .px_0()
-                                    .items_start()
-                                    .child(
-                                        div()
-                                            .min_w_0()
-                                            .flex_1()
-                                            .child(row_title(lot, &pending_rows))
-                                            .child(muted(format!(
-                                                "{} SCU · {} · {}",
-                                                format_quantity(thousandths(lot.scu)),
-                                                quality_label(lot),
-                                                deposit_date(lot, false)
-                                            )))
-                                            .child(muted(if self.tab == Tab::Location {
-                                                lot.owner.clone()
-                                            } else {
-                                                lot.location.clone()
-                                            })),
-                                    )
-                                    .child(self.actions(lot, locked, cx))
-                            }))
-                    }))
-            }))
+            .when(!groups.is_empty(), |view| {
+                view.child(panel_columns(
+                    window.viewport_size().width,
+                    groups.iter().map(|group| self.group_card(group, &pending_rows, locked, cx)),
+                ))
+            })
             .when(filtered.is_empty() && !depositing, |view| {
                 view.child(muted(if data.reading {
                     "Chargement des lots…"

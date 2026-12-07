@@ -24,7 +24,7 @@ use crate::{
     refinery_data::{
         Refinable, RefineryChange, RefineryJob, RefineryStatus, material_name, refinables,
     },
-    theme::{BORDER, HEADING, Preferences, card, heading},
+    theme::{BORDER, HEADING, Preferences, card, heading, panel_columns},
 };
 
 #[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
@@ -562,11 +562,6 @@ impl Render for Refinery {
             },
         );
         let now = Timestamp::now();
-        let columns = if window.viewport_size().width < px(1050.0) {
-            1
-        } else {
-            2
-        };
         let jobs_message = if data.reading {
             "Chargement des dépôts…"
         } else {
@@ -698,20 +693,14 @@ impl Render for Refinery {
             )
             .child(heading("En cours"))
             .when(running.is_empty(), |view| view.child(muted(jobs_message)))
-            .children(running.chunks(columns).map(|group| {
-                div()
-                    .flex()
-                    .gap_3()
-                    .items_start()
-                    .children(group.iter().map(|(job, draft)| {
-                        self.running_card(job, *draft, now, busy, cx)
-                            .w(if columns == 1 {
-                                relative(1.0)
-                            } else {
-                                relative(0.49)
-                            })
-                    }))
-            }))
+            .when(!running.is_empty(), |view| {
+                view.child(panel_columns(
+                    window.viewport_size().width,
+                    running
+                        .iter()
+                        .map(|(job, draft)| self.running_card(job, *draft, now, busy, cx)),
+                ))
+            })
             .when(!done.is_empty(), |view| {
                 view.child(heading("Terminés")).child(
                     card()

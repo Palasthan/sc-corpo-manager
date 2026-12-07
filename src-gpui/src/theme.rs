@@ -134,3 +134,28 @@ pub fn card() -> Div {
         .border_color(rgba(BORDER))
         .bg(rgba(CARD))
 }
+
+pub fn panel_columns(width: Pixels, panels: impl IntoIterator<Item = Div>) -> Div {
+    let column = || div().flex().flex_col().min_w_0().gap_3();
+    let panels = panels.into_iter().map(|panel| panel.flex_shrink_0());
+    if width < px(1050.0) {
+        return column().flex_shrink_0().children(panels);
+    }
+
+    let mut left = column().flex_1();
+    let mut right = column().flex_1();
+    for (index, panel) in panels.enumerate() {
+        if index % 2 == 0 {
+            left = left.child(panel);
+        } else {
+            right = right.child(panel);
+        }
+    }
+    div()
+        .flex()
+        .flex_shrink_0()
+        .items_start()
+        .gap_3()
+        .child(left)
+        .child(right)
+}

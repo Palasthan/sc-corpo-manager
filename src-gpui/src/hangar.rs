@@ -18,13 +18,18 @@ use crate::{
     dashboard::{data_error, muted},
     expenses::{auec, balances, name, settlements},
     refinery_data::{RefineryStatus, material_name},
-    theme::{BORDER, HEADING, card, heading},
+    theme::{BORDER, HEADING, card, heading, panel_columns},
 };
 
 const SUMMARY_LIMIT: usize = 8;
 
 impl Shell {
-    pub(super) fn hangar(&self, member: &Member, cx: &mut Context<Self>) -> AnyElement {
+    pub(super) fn hangar(
+        &self,
+        member: &Member,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let Some(corporation) = self.corporation.as_ref().map(|entity| entity.read(cx)) else {
             return muted("Chargement du hangar…").into_any_element();
         };
@@ -138,7 +143,6 @@ impl Shell {
         });
 
         let money = card()
-            .flex_1()
             .min_w_0()
             .child(panel_header(
                 panel_title("Mon argent (Tricount)", "Solde"),
@@ -264,30 +268,16 @@ impl Shell {
             .when_some(corporation.error.clone(), |page, error| {
                 page.child(data_error("hangar-error", error))
             })
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_3()
-                    .child(money)
-                    .child(ships_panel),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_3()
-                    .child(blueprints_panel)
-                    .child(operations_panel),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .gap_3()
-                    .child(jobs_panel)
-                    .child(div().flex_1()),
-            )
+            .child(panel_columns(
+                width,
+                [
+                    money,
+                    ships_panel,
+                    blueprints_panel,
+                    operations_panel,
+                    jobs_panel,
+                ],
+            ))
             .into_any_element()
     }
 }
@@ -359,7 +349,6 @@ fn summary_panel<T>(
         None => title,
     };
     card()
-        .flex_1()
         .min_w_0()
         .child(panel_header(label, button, page, cx))
         .children(

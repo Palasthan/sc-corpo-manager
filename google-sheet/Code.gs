@@ -136,6 +136,8 @@ function handleCorpoRequest(body, book, sheet, rows, member, tokens) {
       return persistBlueprintInventory(book, sheet, rows, member, body.version, body.blueprints);
     case 'stock_deposit':
       return depositCorpoStock(body, sheet, rows, member);
+    case 'stock_deposit_many':
+      return depositCorpoStockMany(body, sheet, rows, member);
     case 'stock_edit':
       return editCorpoStock(body, sheet, rows, member);
     case 'stock_move':
@@ -472,7 +474,28 @@ function publicStockLot(id, data) {
   return { ...lot, id };
 }
 
-function depositCorpoStock(body, sheet, rows, member) {
+function depositCorpoStockMany(body, sheet, rows, member) {
+  if (!Array.isArray(body.deposits) || !body.deposits.length) {
+    return { ok: false, error: 'Liste de dépôts invalide.' };
+  }
+  let nextRow = sheet.getLastRow() + 1;
+  try {
+    const results = body.deposits.map((deposit) => {
+      const request = deposit ?? {};
+      const result = depositCorpoStock(request, sheet, rows, member, (id, lot, previous) => {
+        if (previous) previous.data = lot;
+        else rows.push({ table: 'stock', id, data: lot, row: nextRow++ });
+      });
+      return { requestId: request.requestId ?? null, ...result };
+    });
+    return { ok: true, results };
+  } finally {
+    // Commit completed rows before releasing the lock, even if a later write fails.
+    SpreadsheetApp.flush();
+  }
+}
+
+function depositCorpoStock(body, sheet, rows, member, onWritten) {
   const { requestId, data } = body;
   if (typeof requestId !== 'string' || !/^st_[a-f0-9-]{36}$/.test(requestId)) {
     return { ok: false, error: 'Identifiant de dépôt invalide.' };
@@ -507,6 +530,7 @@ function depositCorpoStock(body, sheet, rows, member) {
   };
   // The receipt and quantity are committed together in one row write.
   writeCorpoRow(sheet, 'stock', id, lot, previous);
+  if (onWritten) onWritten(id, lot, previous);
   return { ok: true, item: publicStockLot(id, lot) };
 }
 

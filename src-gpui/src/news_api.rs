@@ -1,218 +1,283 @@
-use std::collections::BTreeSet;
+use std::{cmp::Reverse, collections::HashSet, time::Duration};
 
-use reqwest::Url;
+use jiff::Timestamp;
+use reqwest::{Url, blocking::Client};
 use serde::Deserialize;
+use serde_json::Value;
 
-use crate::wiki::{api_url, get, is_rsi_url, wiki_client};
+const FEED_URL: &str = "https://sc-feed.subliminal.gg/api/sc-feed";
 
-const PAGE_SIZE: usize = 30;
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Category {
+    ScMotd,
+    EvoMotd,
+    PatchNews,
+    ScNews,
+    ScLeaks,
+}
 
-#[derive(Deserialize)]
+impl Category {
+    pub const ALL: [Self; 5] = [
+        Self::ScMotd,
+        Self::EvoMotd,
+        Self::PatchNews,
+        Self::ScNews,
+        Self::ScLeaks,
+    ];
+
+    fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "sc-motd" => Some(Self::ScMotd),
+            "evo-motd" => Some(Self::EvoMotd),
+            "patch-news" => Some(Self::PatchNews),
+            "sc-news" => Some(Self::ScNews),
+            "sc-leaks" => Some(Self::ScLeaks),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ScMotd => "MOTD",
+            Self::EvoMotd => "EVO-MOTD",
+            Self::PatchNews => "PATCHS",
+            Self::ScNews => "NEWS",
+            Self::ScLeaks => "LEAKS",
+        }
+    }
+}
+
 pub struct Article {
-    pub id: u64,
+    pub category: Category,
+    pub id: String,
     pub title: String,
-    pub channel: Option<String>,
-    created_at_human: Option<String>,
-    created_at: Option<String>,
+    pub published_at: Option<Timestamp>,
+    pub body: Option<String>,
+    pub url: Option<Url>,
+    pub media: Vec<Media>,
 }
 
-impl Article {
-    pub fn channel(&self) -> &str {
-        self.channel.as_deref().unwrap_or("—")
-    }
-
-    pub fn date(&self) -> &str {
-        self.created_at_human
-            .as_deref()
-            .or(self.created_at.as_deref())
-            .unwrap_or("—")
-    }
-
-    pub fn matches(&self, query: &str) -> bool {
-        query.is_empty()
-            || self.title.to_lowercase().contains(query)
-            || self.channel().to_lowercase().contains(query)
-    }
+pub enum Media {
+    Image(Url),
+    Video(Url),
 }
 
-#[derive(Deserialize)]
-pub struct ArticleDetail {
-    #[serde(flatten)]
-    pub article: Article,
-    pub category: Option<String>,
-    translations: Option<Translations>,
-    rsi_url: Option<String>,
-}
-
-impl ArticleDetail {
-    pub fn text(&self) -> &str {
-        self.translations
-            .as_ref()
-            .and_then(|texts| {
-                texts
-                    .french
-                    .as_deref()
-                    .filter(|text| !text.trim().is_empty())
-                    .or(texts.english.as_deref())
-            })
-            .unwrap_or("")
-    }
-
-    pub fn rsi_url(&self) -> Option<Url> {
-        Url::parse(self.rsi_url.as_deref()?).ok().filter(is_rsi_url)
+impl Media {
+    fn from_url(value: &Value) -> Option<Self> {
+        let url = https_url(value.as_str()?)?;
+        let extension = url.path().rsplit_once('.').map(|(_, extension)| extension);
+        if extension.is_some_and(|extension| {
+            ["mp4", "webm", "ogv"]
+                .iter()
+                .any(|video| extension.eq_ignore_ascii_case(video))
+        }) {
+            Some(Self::Video(url))
+        } else {
+            Some(Self::Image(url))
+        }
     }
 }
 
 #[derive(Deserialize)]
-struct Translations {
-    #[serde(rename = "fr_FR")]
-    french: Option<String>,
-    #[serde(rename = "en_EN")]
-    english: Option<String>,
-}
-
-pub struct NewsPage {
-    pub articles: Vec<Article>,
-    pub number: usize,
-    pub total: usize,
-    pub has_next: bool,
+struct FeedChannel {
+    id: String,
+    messages: Vec<Value>,
 }
 
 #[derive(Deserialize)]
-struct Envelope<T> {
-    data: T,
-    meta: Option<PageMetadata>,
+struct FeedMessage {
+    id: String,
+    title: String,
+    timestamp: Option<String>,
+    ts_raw: Option<String>,
+    body: Option<String>,
+    url: Option<String>,
+    #[serde(default)]
+    image: Value,
 }
 
-#[derive(Deserialize)]
-struct PageMetadata {
-    total: Option<usize>,
-    current_page: Option<usize>,
-    last_page: Option<usize>,
+pub fn fetch() -> Result<Vec<Article>, String> {
+    let client = Client::builder()
+        .https_only(true)
+        .timeout(Duration::from_secs(12))
+        .build()
+        .map_err(|_| "Impossible d’initialiser la connexion à SC Feed.")?;
+    let response = client
+        .get(FEED_URL)
+        .send()
+        .map_err(|_| "Impossible de joindre SC Feed.")?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "SC Feed a renvoyé HTTP {}.",
+            response.status().as_u16()
+        ));
+    }
+
+    let channels = response
+        .json()
+        .map_err(|_| "SC Feed a renvoyé une réponse illisible.")?;
+    Ok(articles_from(channels))
 }
 
-pub fn list(number: usize, channel: Option<&str>) -> Result<NewsPage, String> {
-    let query = list_url(number, PAGE_SIZE, channel);
-    get::<Envelope<Vec<Article>>>(&wiki_client()?, query)
-        .map(|response| decode_page(response, number))
+fn articles_from(channels: Vec<FeedChannel>) -> Vec<Article> {
+    let mut articles = Vec::new();
+    for channel in channels {
+        let Some(category) = Category::from_id(&channel.id) else {
+            continue;
+        };
+        articles.extend(
+            channel
+                .messages
+                .into_iter()
+                .filter_map(|message| serde_json::from_value::<FeedMessage>(message).ok())
+                .map(|message| message.into_article(category)),
+        );
+    }
+
+    articles.sort_by_key(|article| Reverse(article.published_at));
+    let mut seen = HashSet::new();
+    articles.retain(|article| seen.insert((article.category, article.id.clone())));
+    articles
 }
 
-fn decode_page(response: Envelope<Vec<Article>>, requested_page: usize) -> NewsPage {
-    let metadata = response.meta.as_ref();
-    let number = metadata
-        .and_then(|meta| meta.current_page)
-        .filter(|page| *page > 0)
-        .unwrap_or(requested_page);
-    let total = metadata.and_then(|meta| meta.total);
-    let last = metadata
-        .and_then(|meta| meta.last_page)
-        .or_else(|| total.map(|total| total.div_ceil(PAGE_SIZE)));
-    let has_next = last.map_or_else(|| response.data.len() >= PAGE_SIZE, |last| number < last);
-    NewsPage {
-        total: total.unwrap_or(response.data.len()),
-        articles: response.data,
-        number,
-        has_next,
+impl FeedMessage {
+    fn into_article(self, category: Category) -> Article {
+        let published_at = [self.timestamp, self.ts_raw]
+            .into_iter()
+            .flatten()
+            .find_map(|date| date.parse().ok());
+        Article {
+            category,
+            id: self.id,
+            title: self.title,
+            published_at,
+            body: self.body.filter(|body| !body.trim().is_empty()),
+            url: self.url.as_deref().and_then(https_url),
+            media: parse_media(self.image),
+        }
     }
 }
 
-pub fn channels() -> Result<Vec<String>, String> {
-    let response: Envelope<Vec<Article>> = get(&wiki_client()?, list_url(1, 200, None))?;
-    Ok(response
-        .data
-        .into_iter()
-        .filter_map(|article| article.channel)
-        .filter(|channel| !channel.trim().is_empty())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect())
-}
-
-pub fn detail(id: u64) -> Result<ArticleDetail, String> {
-    let response: Envelope<ArticleDetail> =
-        get(&wiki_client()?, api_url(&format!("/api/comm-links/{id}")))?;
-    Ok(response.data)
-}
-
-fn list_url(number: usize, size: usize, channel: Option<&str>) -> Url {
-    let mut url = api_url("/api/comm-links");
-    let mut query = url.query_pairs_mut();
-    query
-        .append_pair("page[number]", &number.to_string())
-        .append_pair("page[size]", &size.to_string());
-    if let Some(channel) = channel {
-        query.append_pair("filter[channel]", channel);
+fn parse_media(value: Value) -> Vec<Media> {
+    match value {
+        Value::Array(values) => values.iter().filter_map(Media::from_url).collect(),
+        Value::String(ref string) if string.trim_start().starts_with('[') => {
+            serde_json::from_str::<Vec<Value>>(string)
+                .unwrap_or_default()
+                .iter()
+                .filter_map(Media::from_url)
+                .collect()
+        }
+        single => Media::from_url(&single).into_iter().collect(),
     }
-    drop(query);
-    url
+}
+
+pub fn https_url(value: &str) -> Option<Url> {
+    let url = Url::parse(value.trim()).ok()?;
+    (url.scheme() == "https" && url.username().is_empty() && url.password().is_none())
+        .then_some(url)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Article, ArticleDetail, Envelope, channels, decode_page, detail, list, list_url};
+    use super::{Category, FeedChannel, Media, articles_from, fetch};
 
     #[test]
-    fn channel_queries_and_pagination_follow_the_wiki_contract() {
-        let url = list_url(2, 30, Some("News & Updates"));
-        assert_eq!(url.path(), "/api/comm-links");
+    fn flattens_only_supported_categories_in_publication_order() {
+        let channels: Vec<FeedChannel> = serde_json::from_str(
+            r#"[
+                {"id":"sc-news","messages":[
+                    {"id":"1578491637426950330","title":"News","timestamp":"2026-12-01T10:11:12.319Z"},
+                    {"id":"undated","title":"Sans date","timestamp":"?"}
+                ]},
+                {"id":"cig-news","messages":[
+                    {"id":"ignored","title":"Autre canal","timestamp":"2026-12-05T00:00:00Z"}
+                ]},
+                {"id":"sc-leaks","messages":[
+                    {"id":"1578491637426950330","title":"Leak","timestamp":"2026-12-04T10:11:12Z"}
+                ]},
+                {"id":"patch-news","messages":[
+                    {"id":"patch","title":"Patch","timestamp":"2026-12-03T10:11:12Z"}
+                ]},
+                {"id":"sc-motd","messages":[
+                    {"id":"motd","title":"Motd","timestamp":"?","ts_raw":"2026-12-02T10:11:12Z"}
+                ]},
+                {"id":"evo-motd","messages":[
+                    {"id":"evo","title":"Evo","timestamp":"2026-12-03T20:11:12Z"}
+                ]}
+            ]"#,
+        )
+        .unwrap();
+        let articles = articles_from(channels);
+
         assert_eq!(
-            url.query_pairs()
-                .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            articles
+                .iter()
+                .map(|article| article.category)
                 .collect::<Vec<_>>(),
             [
-                ("page[number]".into(), "2".into()),
-                ("page[size]".into(), "30".into()),
-                ("filter[channel]".into(), "News & Updates".into()),
+                Category::ScLeaks,
+                Category::EvoMotd,
+                Category::PatchNews,
+                Category::ScMotd,
+                Category::ScNews,
+                Category::ScNews,
             ],
         );
-        let response: Envelope<Vec<Article>> = serde_json::from_str(r#"{
-            "data":[{"id":1,"title":"Inside Star Citizen","channel":"Transmission","created_at":"2026-11-22"}],
-            "meta":{"total":31,"current_page":2,"last_page":2}
-        }"#).unwrap();
-        let page = decode_page(response, 2);
-        assert_eq!((page.number, page.total, page.has_next), (2, 31, false));
-        assert!(page.articles[0].matches("transmission"));
-        assert_eq!(page.articles[0].date(), "2026-11-22");
+        assert_eq!(articles[0].id, "1578491637426950330");
+        assert_eq!(articles[4].id, articles[0].id);
+        assert!(articles[3].published_at.is_some());
+        assert!(articles[5].published_at.is_none());
     }
 
     #[test]
-    fn detail_prefers_available_french_and_accepts_only_rsi_links() {
-        let article = |french: &str, url: &str| {
-            serde_json::from_value::<ArticleDetail>(serde_json::json!({
-                "id": 1, "title": "Article", "translations": {"fr_FR": french, "en_EN": "English"},
-                "rsi_url": url,
-            }))
-            .unwrap()
-        };
-        let detail = article(
-            "Français",
-            "https://robertsspaceindustries.com/en/comm-link/1",
-        );
-        assert_eq!(detail.text(), "Français");
-        assert!(detail.rsi_url().is_some());
-        let fallback = article("", "https://robertsspaceindustries.com.other.test/article");
-        assert_eq!(fallback.text(), "English");
-        assert!(fallback.rsi_url().is_none());
+    fn extracts_zero_one_or_several_media_in_feed_order() {
+        let channels = serde_json::from_str(
+            r####"[{"id":"sc-leaks","messages":[
+                {"id":"1","title":"Single","body":"### Leak","url":"","image":"https://example.test/one.png"},
+                {"id":"2","title":"Gallery","url":"https://example.test/source","image":"[\"https://example.test/two.jpg\",null,\"https://example.test/clip.MP4?ex=123&token=abc\",\"https://example.test/three.webp\",\"file:///ignored.png\"]"},
+                {"id":"3","title":"Title only","body":null,"url":"javascript:alert(0)"},
+                {"id":"4","title":"Bad image","image":"[not JSON]"},
+                {"id":"5","title":"Array","image":["https://example.test/asset","https://example.test/clip.webm"]},
+                {"id":"6","title":"Null","image":null}
+            ]}]"####,
+        )
+        .unwrap();
+        let articles = articles_from(channels);
+        assert_eq!(articles[0].body.as_deref(), Some("### Leak"));
+        assert!(articles[0].url.is_none());
+        assert!(matches!(&articles[0].media[..], [Media::Image(url)] if url.path() == "/one.png"));
+        assert_eq!(articles[1].url.as_ref().unwrap().path(), "/source");
+        assert!(matches!(
+            &articles[1].media[..],
+            [Media::Image(first), Media::Video(second), Media::Image(third)]
+                if first.path() == "/two.jpg"
+                    && second.path() == "/clip.MP4"
+                    && second.query() == Some("ex=123&token=abc")
+                    && third.path() == "/three.webp"
+        ));
+        assert!(articles[2].body.is_none());
+        assert!(articles[2].url.is_none());
+        assert!(articles[2].media.is_empty());
+        assert!(articles[3].media.is_empty());
+        assert!(matches!(
+            &articles[4].media[..],
+            [Media::Image(_), Media::Video(_)]
+        ));
+        assert!(articles[5].media.is_empty());
     }
 
     #[test]
-    #[ignore = "requires access to the public Star Citizen Wiki"]
-    fn live_wiki_channel_page_and_article_are_compatible() {
-        let available_channels = channels().unwrap();
+    #[ignore = "requires access to the public SC Feed API"]
+    fn live_feed_contains_supported_categories() {
+        let articles = fetch().unwrap();
+        for category in Category::ALL {
+            assert!(articles.iter().any(|article| article.category == category));
+        }
         assert!(
-            available_channels
-                .iter()
-                .any(|channel| channel == "Transmission")
+            articles
+                .windows(2)
+                .all(|pair| pair[0].published_at >= pair[1].published_at)
         );
-        let page = list(2, Some("Transmission")).unwrap();
-        assert_eq!(page.number, 2);
-        assert!(!page.articles.is_empty());
-        assert!(
-            page.articles
-                .iter()
-                .all(|article| article.channel() == "Transmission")
-        );
-        let first = &page.articles[0];
-        assert_eq!(detail(first.id).unwrap().article.id, first.id);
     }
 }

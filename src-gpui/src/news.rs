@@ -1,30 +1,34 @@
+use std::sync::Arc;
+
 use gpui_kit::{
-    base::Disableable,
+    base::{Disableable, text::TextView},
     component::{
         Placement, WindowExt,
         button::{Button, ButtonVariants},
+        dialog::Dialog,
         input::{Input, InputEvent, InputState},
         menu::{DropdownMenu, PopupMenuItem},
     },
     prelude::FluentBuilder,
     *,
 };
+use jiff::{Timestamp, tz::TimeZone};
+use reqwest::Url;
 
 use crate::{
     dashboard::{data_error, muted},
-    news_api::{self, Article, ArticleDetail, NewsPage},
+    news_api::{self, Article, Category, Media},
     theme::{BORDER, HEADING, card, heading},
+    vehicles::thumbnail_at,
 };
+
+const TAG_COLUMN_WIDTH: f32 = 96.0;
+const DATE_COLUMN_WIDTH: f32 = 112.0;
 
 pub struct News {
     query: Entity<InputState>,
-    channel: Option<String>,
-    channels: Vec<String>,
-    channel_loading: bool,
-    channel_error: Option<String>,
-    page: Option<NewsPage>,
-    pending_page: usize,
-    generation: u64,
+    category: Option<Category>,
+    articles: Vec<Arc<Article>>,
     loading: bool,
     error: Option<String>,
     _query_subscription: Subscription,
@@ -40,13 +44,8 @@ impl News {
         });
         Self {
             query,
-            channel: None,
-            channels: Vec::new(),
-            channel_loading: false,
-            channel_error: None,
-            page: None,
-            pending_page: 1,
-            generation: 0,
+            category: None,
+            articles: Vec::new(),
             loading: false,
             error: None,
             _query_subscription: query_subscription,
@@ -54,68 +53,22 @@ impl News {
     }
 
     pub fn open(&mut self, cx: &mut Context<Self>) {
-        self.load_channels(cx);
-        self.load_page(1, cx);
+        self.refresh(cx);
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.channels.is_empty() {
-            self.load_channels(cx);
-        }
-        self.load_page(self.pending_page, cx);
-    }
-
-    fn load_channels(&mut self, cx: &mut Context<Self>) {
-        if self.channel_loading {
+        if self.loading {
             return;
         }
-        self.channel_loading = true;
-        self.channel_error = None;
-        let task = cx.background_spawn(async { news_api::channels() });
-        cx.spawn(async move |view, cx| {
-            let result = task.await;
-            let _ = view.update(cx, |this, cx| {
-                this.channel_loading = false;
-                match result {
-                    Ok(channels) => this.channels = channels,
-                    Err(error) => this.channel_error = Some(error),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn set_channel(&mut self, channel: Option<String>, cx: &mut Context<Self>) {
-        if self.channel == channel {
-            return;
-        }
-        self.channel = channel;
-        self.page = None;
-        self.load_page(1, cx);
-    }
-
-    fn load_page(&mut self, number: usize, cx: &mut Context<Self>) {
-        self.generation += 1;
-        self.pending_page = number;
         self.loading = true;
         self.error = None;
-        let generation = self.generation;
-        let channel = self.channel.clone();
-        let task = cx.background_spawn(async move { news_api::list(number, channel.as_deref()) });
+        let task = cx.background_spawn(async { news_api::fetch() });
         cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |this, cx| {
-                if this.generation != generation {
-                    return;
-                }
                 this.loading = false;
                 match result {
-                    Ok(page) => {
-                        this.pending_page = page.number;
-                        this.page = Some(page);
-                    }
+                    Ok(articles) => this.articles = articles.into_iter().map(Arc::new).collect(),
                     Err(error) => this.error = Some(error),
                 }
                 cx.notify();
@@ -125,33 +78,29 @@ impl News {
         cx.notify();
     }
 
-    fn channel_menu(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn category_menu(&self, cx: &Context<Self>) -> impl IntoElement {
         let view = cx.weak_entity();
-        let current = self.channel.clone();
-        let choices: Vec<_> = std::iter::once(None)
-            .chain(self.channels.iter().cloned().map(Some))
-            .collect();
-        Button::new("news-channel")
+        let current = self.category;
+        let label = current.map_or("Toutes les catégories", Category::label);
+        Button::new("news-category")
             .ghost()
             .dropdown_caret(true)
-            .label(current.as_deref().unwrap_or("Tous les canaux").to_owned())
-            .accessibility_label(format!(
-                "Canal · {}",
-                current.as_deref().unwrap_or("Tous les canaux")
-            ))
-            .disabled(self.channels.is_empty())
+            .label(label)
+            .accessibility_label(format!("Catégorie · {label}"))
             .dropdown_menu(move |mut menu, _, _| {
-                for choice in &choices {
+                for choice in std::iter::once(None).chain(Category::ALL.into_iter().map(Some)) {
                     let view = view.clone();
-                    let checked = *choice == current;
-                    let label = choice.as_deref().unwrap_or("Tous les canaux").to_owned();
-                    let choice = choice.clone();
-                    menu = menu.item(PopupMenuItem::new(label).checked(checked).on_click(
-                        move |_, _, cx| {
-                            let _ =
-                                view.update(cx, |this, cx| this.set_channel(choice.clone(), cx));
-                        },
-                    ));
+                    let label = choice.map_or("Toutes les catégories", Category::label);
+                    menu = menu.item(
+                        PopupMenuItem::new(label)
+                            .checked(choice == current)
+                            .on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |this, cx| {
+                                    this.category = choice;
+                                    cx.notify();
+                                });
+                            }),
+                    );
                 }
                 menu
             })
@@ -161,41 +110,33 @@ impl News {
 impl Render for News {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.query.read(cx).value().trim().to_lowercase();
-        let page = self.page.as_ref();
-        let visible: Vec<_> = page
-            .into_iter()
-            .flat_map(|page| &page.articles)
-            .filter(|article| article.matches(&query))
+        let visible: Vec<_> = self
+            .articles
+            .iter()
+            .filter(|article| {
+                self.category
+                    .is_none_or(|category| category == article.category)
+            })
+            .filter(|article| query.is_empty() || article.title.to_lowercase().contains(&query))
             .collect();
-        let number = page.map_or(1, |page| page.number);
-        let pagination = page.map_or_else(
-            || format!("Page {}", self.pending_page),
-            |page| {
-                format!(
-                    "Page {} — {} comm-links au total",
-                    page.number,
-                    french_count(page.total)
-                )
-            },
-        );
-        let empty = if self.loading {
+        let empty = if self.articles.is_empty() && self.loading {
             "Chargement des actualités…"
-        } else if self.error.is_some() {
+        } else if self.articles.is_empty() && self.error.is_some() {
             "Actualités indisponibles."
         } else if !query.is_empty() {
-            "Aucune actualité ne correspond à la recherche sur cette page."
+            "Aucune actualité ne correspond à la recherche."
         } else {
             "Aucune actualité."
         };
+        let now = Timestamp::now();
+        let zone = TimeZone::system();
+
         div()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
             .gap_3()
-            .child(muted(
-                "Comm-links et annonces officielles Star Citizen (via star-citizen.wiki).",
-            ))
             .child(
                 div()
                     .flex()
@@ -207,7 +148,7 @@ impl Render for News {
                                 .accessibility_id("news.search"),
                         ),
                     )
-                    .child(self.channel_menu(cx))
+                    .child(self.category_menu(cx))
                     .child(
                         Button::new("news-refresh")
                             .ghost()
@@ -225,11 +166,6 @@ impl Render for News {
                     .iter()
                     .map(|error| data_error("news-error", error.clone())),
             )
-            .children(
-                self.channel_error
-                    .iter()
-                    .map(|error| muted(format!("Canaux indisponibles · {error}"))),
-            )
             .child(
                 card()
                     .flex_1()
@@ -239,53 +175,79 @@ impl Render for News {
                     .overflow_hidden()
                     .child(
                         div()
+                            .flex()
+                            .flex_shrink_0()
+                            .items_center()
+                            .gap_3()
+                            .border_b_1()
+                            .border_color(rgba(BORDER))
+                            .px_4()
+                            .py_2()
+                            .text_sm()
+                            .child(muted("Tag").w(px(TAG_COLUMN_WIDTH)).flex_shrink_0())
+                            .child(muted("Titre").flex_1().min_w_0())
+                            .child(
+                                muted("Publication")
+                                    .w(px(DATE_COLUMN_WIDTH))
+                                    .flex_shrink_0(),
+                            ),
+                    )
+                    .child(
+                        div()
                             .id("news-articles")
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scroll()
                             .when(visible.is_empty(), |list| list.child(muted(empty).p_3()))
-                            .children(visible.into_iter().map(article_row)),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("news-prev")
-                            .ghost()
-                            .label("‹ Précédent")
-                            .disabled(self.loading || number <= 1)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.load_page(number.saturating_sub(1).max(1), cx)
-                            })),
-                    )
-                    .child(muted(pagination))
-                    .child(
-                        Button::new("news-next")
-                            .ghost()
-                            .label("Suivant ›")
-                            .disabled(self.loading || !page.is_some_and(|page| page.has_next))
-                            .on_click(
-                                cx.listener(move |this, _, _, cx| this.load_page(number + 1, cx)),
+                            .children(
+                                visible
+                                    .into_iter()
+                                    .map(|article| article_row(article, now, &zone)),
                             ),
                     ),
             )
     }
 }
 
-fn article_row(article: &Article) -> Div {
-    let id = article.id;
-    let title = article.title.clone();
-    let accessible = format!("Lire · {}", article.title);
+fn category_tag(category: Category) -> Div {
+    let color = match category {
+        Category::ScMotd => 0x35c8ff,
+        Category::EvoMotd => 0x2dd4bf,
+        Category::PatchNews => 0xb69bff,
+        Category::ScNews => 0x3ddc97,
+        Category::ScLeaks => 0xff81b5,
+    };
+    div()
+        .text_sm()
+        .font_weight(FontWeight::SEMIBOLD)
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .bg(rgba((color << 8) | 0x33))
+        .text_color(rgb(color))
+        .child(category.label())
+}
+
+fn article_row(article: &Arc<Article>, now: Timestamp, zone: &TimeZone) -> Div {
+    let id = SharedString::from(format!(
+        "news-article-{}-{}",
+        article.category.label(),
+        article.id
+    ));
+    let date = publication_label(article.published_at, now, zone);
+    let accessible = format!(
+        "{} · {} · {}",
+        article.category.label(),
+        article.title,
+        date
+    );
+    let article = Arc::clone(article);
+
     div().border_b_1().border_color(rgba(BORDER)).px_2().child(
-        Button::new(("news-article", id))
+        Button::new(id)
             .ghost()
             .w_full()
-            .min_h(px(42.0))
-            .h_auto()
+            .h(px(42.0))
             .p_2()
             .accessibility_label(accessible)
             .child(
@@ -296,102 +258,425 @@ fn article_row(article: &Article) -> Div {
                     .gap_3()
                     .child(
                         div()
+                            .flex()
+                            .w(px(TAG_COLUMN_WIDTH))
                             .flex_shrink_0()
-                            .text_sm()
-                            .px_2()
-                            .py_1()
-                            .rounded_full()
-                            .bg(rgba(0x35c8ff22))
-                            .text_color(rgb(0x35c8ff))
-                            .child(article.channel().to_owned()),
+                            .child(category_tag(article.category)),
                     )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
+                            .truncate()
                             .text_color(rgb(HEADING))
-                            .child(title.clone()),
+                            .child(article.title.clone()),
                     )
-                    .child(muted(article.date().to_owned()).flex_shrink_0().text_sm()),
+                    .child(
+                        muted(date)
+                            .w(px(DATE_COLUMN_WIDTH))
+                            .flex_shrink_0()
+                            .text_sm(),
+                    ),
             )
-            .on_click(move |_, window, cx| open_article(id, &title, window, cx)),
+            .on_click(move |_, window, cx| open_article(Arc::clone(&article), window, cx)),
     )
 }
 
-fn open_article(id: u64, title: &str, window: &mut Window, cx: &mut App) {
+fn publication_label(published_at: Option<Timestamp>, now: Timestamp, zone: &TimeZone) -> String {
+    let Some(published_at) = published_at else {
+        return "—".into();
+    };
+    let days = now.duration_since(published_at).as_secs() / 86_400;
+    match days {
+        ..=0 => published_at
+            .to_zoned_datetime(zone.clone())
+            .strftime("%H:%M")
+            .to_string(),
+        1 => "1 day ago".into(),
+        2..=6 => format!("{days} days ago"),
+        7..=13 => "1 week ago".into(),
+        _ => format!("{} weeks ago", days / 7),
+    }
+}
+
+fn open_article(article: Arc<Article>, window: &mut Window, cx: &mut App) {
+    let title = article.title.clone();
     let detail = cx.new(|cx| {
-        let task = cx.background_spawn(async move { news_api::detail(id) });
-        cx.spawn(async move |view: WeakEntity<NewsDetail>, cx| {
-            let outcome = task.await;
-            let _ = view.update(cx, |this, cx| {
-                this.result = Some(outcome);
-                cx.notify();
-            });
-        })
-        .detach();
-        NewsDetail { result: None }
+        #[cfg(windows)]
+        if article
+            .media
+            .iter()
+            .any(|media| matches!(media, Media::Video(_)))
+        {
+            let (send, commands) = async_channel::bounded(4);
+            if let Some(gallery) = media_gallery(&article.media, send, window, cx) {
+                cx.spawn_in(window, async move |detail: WeakEntity<NewsDetail>, cx| {
+                    while let Ok(command) = commands.recv().await {
+                        let updated = cx.update(|window, cx| {
+                            detail.update(cx, |detail, cx| {
+                                detail.handle_gallery_command(command, window, cx);
+                            })
+                        });
+                        if !matches!(updated, Ok(Ok(()))) {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+                return NewsDetail {
+                    article,
+                    media: vec![MediaView::Gallery(gallery)],
+                    gallery_expansion: None,
+                };
+            }
+        }
+        let media = article
+            .media
+            .iter()
+            .enumerate()
+            .map(|(index, media)| match media {
+                Media::Image(url) => {
+                    let url = url.clone();
+                    let task = cx.background_spawn(async move { thumbnail_at(url) });
+                    cx.spawn(async move |view: WeakEntity<NewsDetail>, cx| {
+                        let image = task.await;
+                        let _ = view.update(cx, |this, cx| {
+                            this.media[index] = image
+                                .map(MediaView::Image)
+                                .unwrap_or(MediaView::ImageUnavailable);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                    MediaView::ImageLoading
+                }
+                Media::Video(url) => MediaView::VideoLink(url.clone()),
+            })
+            .collect();
+        NewsDetail {
+            article,
+            media,
+            #[cfg(windows)]
+            gallery_expansion: None,
+        }
     });
-    let title = title.to_owned();
     window.open_sheet_at(Placement::Right, cx, move |sheet, _, _| {
+        #[cfg(windows)]
+        let sheet = {
+            let detail = detail.downgrade();
+            sheet.on_close(move |_, window, cx| {
+                let _ = detail.update(cx, |detail, cx| {
+                    if detail.restore_gallery(window, cx) {
+                        window.close_dialog(cx);
+                    }
+                    if let [MediaView::Gallery(gallery)] = detail.media.as_slice() {
+                        gallery.update(cx, |gallery, _| gallery.hide());
+                        detail.media.clear();
+                    }
+                });
+            })
+        };
         sheet
             .size(px(530.0))
-            .title(heading(title.clone()))
+            .title(heading(title.clone()).min_w_0())
             .child(detail.clone())
     });
 }
 
 struct NewsDetail {
-    result: Option<Result<ArticleDetail, String>>,
+    article: Arc<Article>,
+    media: Vec<MediaView>,
+    #[cfg(windows)]
+    gallery_expansion: Option<GalleryExpansion>,
+}
+
+#[cfg(windows)]
+struct GalleryExpansion {
+    restore_window: bool,
+}
+
+#[cfg(windows)]
+enum GalleryCommand {
+    Image,
+    Video,
+    Close,
+}
+
+enum MediaView {
+    ImageLoading,
+    ImageUnavailable,
+    Image(Arc<Image>),
+    VideoLink(Url),
+    #[cfg(windows)]
+    Gallery(Entity<gpui_webview::WebView>),
+}
+
+impl MediaView {
+    fn render(&self, index: usize, _gallery_expanded: bool) -> AnyElement {
+        match self {
+            Self::ImageLoading => muted("Chargement de l’image…").into_any_element(),
+            Self::ImageUnavailable => muted("Image indisponible.").into_any_element(),
+            Self::Image(image) => {
+                let preview = image.clone();
+                Button::new(("news-enlarge-image", index))
+                    .ghost()
+                    .w_full()
+                    .h(px(300.0))
+                    .p_0()
+                    .accessibility_label("Agrandir l’image")
+                    .child(
+                        img(image.clone())
+                            .size_full()
+                            .object_fit(ObjectFit::Contain),
+                    )
+                    .on_click(move |_, window, cx| open_image(preview.clone(), window, cx))
+                    .into_any_element()
+            }
+            Self::VideoLink(url) => {
+                let url = url.clone();
+                div()
+                    .flex()
+                    .child(
+                        Button::new(("news-open-video", index))
+                            .ghost()
+                            .label("Ouvrir la vidéo dans le navigateur")
+                            .on_click(move |_, _, cx| cx.open_url(url.as_str())),
+                    )
+                    .into_any_element()
+            }
+            #[cfg(windows)]
+            Self::Gallery(gallery) => div()
+                .w_full()
+                .h(px(360.0))
+                .overflow_hidden()
+                .when(!_gallery_expanded, |row| row.child(gallery.clone()))
+                .into_any_element(),
+        }
+    }
 }
 
 impl Render for NewsDetail {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        match &self.result {
-            None => muted("Chargement du texte…").into_any_element(),
-            Some(Err(error)) => data_error("news-detail-error", error.clone()).into_any_element(),
-            Some(Ok(detail)) => {
-                let article = &detail.article;
-                let text = detail.text();
+        let article = &self.article;
+        #[cfg(windows)]
+        let gallery_expanded = self.gallery_expansion.is_some();
+        #[cfg(not(windows))]
+        let gallery_expanded = false;
+        let date = article.published_at.map_or_else(
+            || "—".into(),
+            |date| {
+                date.to_zoned_datetime(TimeZone::system())
+                    .strftime("%d/%m/%Y · %H:%M")
+                    .to_string()
+            },
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .pb_4()
+            .child(
                 div()
                     .flex()
-                    .flex_col()
+                    .items_center()
                     .gap_3()
-                    .child(muted(format!(
-                        "{} · {} · {}",
-                        article.channel(),
-                        detail.category.as_deref().unwrap_or("—"),
-                        article.date()
-                    )))
-                    .when(text.trim().is_empty(), |page| {
-                        page.child(muted("Texte indisponible."))
-                    })
-                    .children(
-                        text.lines()
-                            .filter(|line| !line.trim().is_empty())
-                            .map(|line| div().child(line.to_owned())),
-                    )
-                    .when_some(detail.rsi_url(), |page, url| {
-                        page.child(
-                            Button::new("news-open-rsi")
-                                .primary()
-                                .label("Ouvrir sur RSI")
-                                .on_click(move |_, _, cx| cx.open_url(url.as_str())),
-                        )
-                    })
-                    .into_any_element()
-            }
-        }
+                    .child(category_tag(article.category))
+                    .child(muted(date)),
+            )
+            .when_some(article.url.clone(), |page, url| {
+                page.child(
+                    div().flex().child(
+                        Button::new("news-open-source")
+                            .primary()
+                            .label("Ouvrir la source")
+                            .on_click(move |_, _, cx| cx.open_url(url.as_str())),
+                    ),
+                )
+            })
+            .when_some(article.body.as_ref(), |page, body| {
+                page.child(
+                    TextView::markdown("news-body", SharedString::from(body.clone()))
+                        .markdown_raw_html(false)
+                        .image_source(|_| ImageSource::Custom(Arc::new(|_, _| None)))
+                        .link(|link, _| {
+                            news_api::https_url(link.url.as_ref()).map(|_| link.clone())
+                        }),
+                )
+            })
+            .children(
+                self.media
+                    .iter()
+                    .enumerate()
+                    .map(|(index, media)| media.render(index, gallery_expanded)),
+            )
     }
 }
 
-fn french_count(count: usize) -> String {
-    let digits = count.to_string();
-    let mut formatted = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            formatted.push('\u{202f}');
+fn media_dialog(dialog: Dialog, window: &Window) -> Dialog {
+    dialog
+        .centered()
+        .width(window.viewport_size().width - px(36.0))
+        .pt(px(40.0))
+        .pb(px(10.0))
+        .px_3()
+        .bg(rgb(0x04070f))
+}
+
+fn media_height(window: &Window) -> Pixels {
+    (window.viewport_size().height - px(116.0)).max(px(80.0))
+}
+
+fn open_image(image: Arc<Image>, window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, move |dialog, window, _| {
+        media_dialog(dialog, window).child(
+            img(image.clone())
+                .w_full()
+                .h(media_height(window))
+                .object_fit(ObjectFit::Contain),
+        )
+    });
+}
+
+#[cfg(windows)]
+impl NewsDetail {
+    fn handle_gallery_command(
+        &mut self,
+        command: GalleryCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(command, GalleryCommand::Close) {
+            if self.restore_gallery(window, cx) {
+                window.close_dialog(cx);
+            }
+            return;
         }
-        formatted.push(digit);
+        let [MediaView::Gallery(gallery)] = self.media.as_slice() else {
+            return;
+        };
+        if self.gallery_expansion.is_some() {
+            return;
+        }
+        let gallery = gallery.clone();
+        let restore_window = matches!(command, GalleryCommand::Video) && !window.is_fullscreen();
+        self.gallery_expansion = Some(GalleryExpansion { restore_window });
+        if restore_window {
+            window.toggle_fullscreen();
+        }
+        let detail = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let open = detail
+                .upgrade()
+                .is_some_and(|detail| detail.read(cx).gallery_expansion.is_some());
+            let detail = detail.clone();
+            media_dialog(dialog, window)
+                .overlay_closable(false)
+                .on_close(move |_, window, cx| {
+                    let _ = detail.update(cx, |detail, cx| detail.restore_gallery(window, cx));
+                })
+                .when(open, |dialog| {
+                    dialog.child(
+                        div()
+                            .w_full()
+                            .h(media_height(window))
+                            .overflow_hidden()
+                            .child(gallery.clone()),
+                    )
+                })
+        });
+        cx.notify();
     }
-    formatted
+
+    fn restore_gallery(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(expansion) = self.gallery_expansion.take() else {
+            return false;
+        };
+        if let [MediaView::Gallery(gallery)] = self.media.as_slice() {
+            let _ = gallery
+                .read(cx)
+                .evaluate_script("window.restoreNewsGallery()");
+        }
+        if expansion.restore_window && window.is_fullscreen() {
+            window.toggle_fullscreen();
+        }
+        cx.notify();
+        true
+    }
+}
+
+#[cfg(windows)]
+fn media_gallery(
+    media: &[Media],
+    commands: async_channel::Sender<GalleryCommand>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Entity<gpui_webview::WebView>> {
+    use wry::{WebViewBuilderExtWindows, http::Response};
+
+    const GALLERY_URL: &str = "https://corpo-news.gallery.localhost/";
+    let mut attachments = String::new();
+    for attachment in media {
+        let url = match attachment {
+            Media::Image(url) | Media::Video(url) => url,
+        };
+        let src = url.as_str().replace('&', "&amp;").replace('"', "&quot;");
+        match attachment {
+            Media::Image(_) => attachments.push_str(&format!(
+                r#"<div class="attachment"><button class="image" aria-label="Agrandir l’image"><img alt="Image jointe" src="{src}"></button></div>"#,
+            )),
+            Media::Video(_) => attachments.push_str(&format!(
+                r#"<div class="attachment"><video controls playsinline preload="metadata" src="{src}"></video></div>"#,
+            )),
+        }
+    }
+    let page = include_str!("news_media.html").replace("<!-- attachments -->", &attachments);
+    let builder = wry::WebViewBuilder::new()
+        .with_https_scheme(true)
+        .with_custom_protocol("corpo-news".into(), move |_, _| {
+            Response::builder()
+                .header("Content-Type", "text/html; charset=utf-8")
+                .body(page.clone().into_bytes().into())
+                .expect("static media response headers are valid")
+        })
+        .with_url("corpo-news://gallery.localhost/")
+        .with_incognito(true)
+        .with_autoplay(false)
+        .with_background_color((0, 0, 0, 255))
+        .with_navigation_handler(|address| address == GALLERY_URL)
+        .with_ipc_handler(move |request| {
+            if request.uri() != GALLERY_URL {
+                return;
+            }
+            let command = match request.body().as_str() {
+                "image" => GalleryCommand::Image,
+                "video" => GalleryCommand::Video,
+                "close" => GalleryCommand::Close,
+                _ => return,
+            };
+            let _ = commands.try_send(command);
+        })
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny);
+    let player = gpui_webview::WebView::build(builder, window, cx).ok()?;
+    Some(cx.new(|_| player))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TimeZone, Timestamp, publication_label};
+
+    #[test]
+    fn publication_labels_use_local_time_and_whole_days_or_weeks() {
+        let now: Timestamp = "2026-12-15T12:00:00Z".parse().unwrap();
+        let zone = TimeZone::get("Europe/Paris").unwrap();
+        let label = |date: &str| publication_label(Some(date.parse().unwrap()), now, &zone);
+
+        assert_eq!(label("2026-12-15T08:30:00Z"), "09:30");
+        assert_eq!(label("2026-12-14T12:00:00.001Z"), "13:00");
+        assert_eq!(label("2026-12-14T12:00:00Z"), "1 day ago");
+        assert_eq!(label("2026-12-13T12:00:00Z"), "2 days ago");
+        assert_eq!(label("2026-12-08T12:00:00.001Z"), "6 days ago");
+        assert_eq!(label("2026-12-08T12:00:00Z"), "1 week ago");
+        assert_eq!(label("2026-12-01T12:00:00Z"), "2 weeks ago");
+        assert_eq!(publication_label(None, now, &zone), "—");
+    }
 }

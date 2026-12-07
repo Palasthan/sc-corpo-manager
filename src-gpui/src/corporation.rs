@@ -552,16 +552,16 @@ impl Corporation {
         cx: &mut Context<Self>,
     ) {
         self.run_change(
-            move |api| {
-                Ok(send_stock_deposits(lots, |lot| {
-                    StockChange::Deposit(lot).send(api)
-                }))
-            },
+            move |api| send_stock_deposits(api, lots),
             move |this, result, cx| {
                 let results = match result {
                     Ok(results) => results,
                     Err(error) => {
+                        let invalid_token = matches!(error, ApiError::InvalidToken);
                         on_finished(Err(error.message()), cx);
+                        if invalid_token {
+                            this.reject_token(cx);
+                        }
                         return;
                     }
                 };

@@ -21,6 +21,11 @@ function deployment(initialRows = []) {
   let locked = false;
   let corpoReads = 0;
   let corpoWrites = 0;
+  let lockAttempts = 0;
+  let failAtWrite = -1;
+  const checkWrite = () => {
+    if (corpoWrites === failAtWrite) throw new Error('Simulated spreadsheet write failure');
+  };
   const sheetReads = [];
   const menu = [];
   const catalog = {
@@ -47,13 +52,14 @@ function deployment(initialRows = []) {
     getLastRow: () => cells.length,
     getMaxRows: () => 1000,
     getDataRange: () => ({ getValues: () => { corpoReads++; return cells; } }),
-    appendRow(row) { assert.equal(locked, true); cells.push(row); corpoWrites++; },
+    appendRow(row) { assert.equal(locked, true); checkWrite(); cells.push(row); corpoWrites++; },
     deleteRow(row) { assert.equal(locked, true); cells.splice(row - 1, 1); },
     getRange(row, _column, count) {
       return {
         getValues: () => cells.slice(row - 1, row - 1 + count).map((values) => values.slice()),
         setValues(values) {
           assert.equal(locked, true);
+          checkWrite();
           cells.splice(row - 1, count, ...values);
           corpoWrites++;
         },
@@ -98,7 +104,7 @@ function deployment(initialRows = []) {
     },
     LockService: {
       getScriptLock: () => ({
-        tryLock() { assert.equal(locked, false); locked = true; return true; },
+        tryLock() { assert.equal(locked, false); lockAttempts++; locked = true; return true; },
         waitLock() { assert.equal(locked, false); locked = true; },
         releaseLock() { assert.equal(locked, true); locked = false; },
       }),
@@ -122,6 +128,8 @@ function deployment(initialRows = []) {
     writes: () => catalogWrites,
     corpoReads: () => corpoReads,
     corpoWrites: () => corpoWrites,
+    lockAttempts: () => lockAttempts,
+    failAtWrite: (count) => { failAtWrite = count; },
     setTokens: (tokens) => settings.set('ORGABLUEPRINT_MEMBERS', JSON.stringify(tokens)),
     storedTokens: () => JSON.parse(settings.get('ORGABLUEPRINT_MEMBERS')),
     migrateTokens: () => context.migrateMemberTokensToHashes(),
@@ -558,6 +566,46 @@ test('stock deposits merge per authenticated owner, retain thousandths, and surv
   assert.equal(post({ action: 'del', token: legacyToken, table: 'stock', id: merged.item.id }).ok, true);
   assert.equal(deposit(legacyToken, first).item, null);
   assert.equal(post({ action: 'list', token: legacyToken, table: 'stock' }).items.length, 2);
+});
+
+test('stock deposit batches share a read and lock, accumulate in order and retain per-row results', () => {
+  const { post, corpoReads, lockAttempts, failAtWrite } = deployment();
+  const row = (index, scu) => ({
+    requestId: 'st_018ee8fa-12f1-4317-a711-4a6cfa21300' + index,
+    data: { commodity_uuid: 'gold', name: 'Gold', location: 'Orison', scu },
+  });
+  const single = (deposit) => post({ action: 'stock_deposit', token: legacyToken, ...deposit });
+  const batch = (...deposits) => post({ action: 'stock_deposit_many', token: legacyToken, deposits });
+  const first = row(1, 0.123);
+  const second = row(2, 0.002);
+  const third = row(3, 0.001);
+  const invalid = row(4, 0.0001);
+  const reads = corpoReads();
+  const locks = lockAttempts();
+  const result = batch(first, invalid, second);
+  assert.equal(corpoReads() - reads, 1);
+  assert.equal(lockAttempts() - locks, 1);
+  assert.deepEqual(result.results.map((entry) => entry.requestId), [first, invalid, second].map((r) => r.requestId));
+  assert.deepEqual(result.results.map((entry) => entry.ok), [true, false, true]);
+  const id = result.results[0].item.id;
+  assert.equal(result.results[2].item.id, id);
+  assert.equal(result.results[2].item.scu, 0.125);
+  const replay = single(first);
+  assert.deepEqual(Object.keys(replay).sort(), ['item', 'ok']);
+  assert.equal(replay.item.scu, 0.125);
+  assert.equal(single(third).item.scu, 0.126);
+  assert.equal(batch(third).results[0].item.scu, 0.126);
+
+  const fourth = row(5, 0.005);
+  const fifth = row(6, 0.006);
+  failAtWrite(4);
+  assert.equal(batch(fourth, fifth).ok, false);
+  failAtWrite(-1);
+  const retried = batch(fourth, fifth).results;
+  assert.deepEqual(retried.map((entry) => entry.item.scu), [0.131, 0.137]);
+  assert.equal(post({ action: 'del', table: 'stock', token: legacyToken, id }).ok, true);
+  assert.deepEqual(batch(fifth).results[0], { requestId: fifth.requestId, ok: true, item: null, removedId: id });
+  assert.equal(batch().ok, false);
 });
 
 test('stock edits and moves merge quantities and preserve the replay receipts of both lots', () => {

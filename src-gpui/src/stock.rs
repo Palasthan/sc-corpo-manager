@@ -1467,7 +1467,7 @@ fn deposit_date(lot: &StockLot, time: bool) -> String {
 
 fn quality_label(lot: &StockLot) -> String {
     lot.quality
-        .map_or_else(|| "—".into(), |value| format!("q{value}"))
+        .map_or_else(|| "—".into(), |value| format!("{value} Q"))
 }
 
 fn stock_fields(
@@ -1526,6 +1526,7 @@ mod tests {
         let (api, server) = fixture(vec![
             json!({"ok": true, "member": profile}),
             json!({"ok": true, "items": []}),
+            json!({"ok": false, "error": "Action inconnue"}),
             saved_lot("lot-1", "Orison", "Note historique"),
             saved_lot("lot-2", "Area18", ""),
             json!({"ok": true, "items": [
@@ -1623,11 +1624,12 @@ mod tests {
             });
         assert!(finished.get());
         let calls = server.join().unwrap();
-        assert_eq!(calls[2]["data"]["location"], "Orison");
-        assert_eq!(calls[2]["data"]["quality"], serde_json::Value::Null);
-        assert_eq!(calls[3]["data"]["location"], "Area18");
-        assert_eq!(calls[3]["data"]["quality"], 0.0);
-        assert_eq!(calls[3]["data"]["scu"], 1.0);
+        assert_eq!(calls[2]["action"], "stock_deposit_many");
+        assert_eq!(calls[3]["data"]["location"], "Orison");
+        assert_eq!(calls[3]["data"]["quality"], serde_json::Value::Null);
+        assert_eq!(calls[4]["data"]["location"], "Area18");
+        assert_eq!(calls[4]["data"]["quality"], 0.0);
+        assert_eq!(calls[4]["data"]["scu"], 1.0);
     }
 
     fn enter_incomplete_batch(stock: &mut Stock, window: &mut Window, cx: &mut Context<Stock>) {

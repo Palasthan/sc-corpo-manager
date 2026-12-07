@@ -375,6 +375,8 @@ pub(crate) struct ApiResponse {
     #[serde(rename = "removedId")]
     pub(crate) removed_id: Option<String>,
     #[serde(default)]
+    pub(crate) results: Value,
+    #[serde(default)]
     items: Value,
     tables: Option<std::collections::HashMap<String, Value>>,
     blueprints: Option<Vec<SharedBlueprint>>,

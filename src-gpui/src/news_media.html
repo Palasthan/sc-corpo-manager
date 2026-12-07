@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="fr">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy"
+      content="default-src 'none'; img-src https:; media-src https:; style-src 'unsafe-inline'; script-src 'nonce-news-gallery'">
+<style>
+    html { color-scheme: dark; }
+    body { display: grid; gap: 12px; margin: 0; background: #0d162a; }
+    .attachment { position: relative; }
+    img, video { display: block; width: 100%; height: 320px; object-fit: contain; background: black; }
+    button { font: inherit; color: inherit; cursor: pointer; }
+    .image { display: block; width: 100%; border: 0; padding: 0; cursor: zoom-in; }
+    video:fullscreen { width: 100%; height: 100%; }
+    button:focus-visible { outline: 2px solid #35c8ff; outline-offset: -2px; }
+    body.expanded { display: block; overflow: hidden; }
+    .expanded .attachment:not(.selected) { display: none; }
+    .expanded img { height: 100dvh; }
+    .expanded .image { cursor: default; }
+</style>
+<!-- attachments -->
+<script nonce="news-gallery">
+    let selected;
+    let scrollBeforeExpansion;
+    let trigger;
+    let videoFullscreen = false;
+
+    document.addEventListener('click', event => {
+        const button = event.target.closest('button.image');
+        if (!button || selected) return;
+
+        trigger = button;
+        selected = button.closest('.attachment');
+        scrollBeforeExpansion = window.scrollY;
+        selected.classList.add('selected');
+        document.body.classList.add('expanded');
+        window.ipc.postMessage('image');
+    });
+
+    document.addEventListener('fullscreenchange', () => {
+        const fullscreen = document.fullscreenElement !== null;
+        if (fullscreen === videoFullscreen) return;
+        videoFullscreen = fullscreen;
+        window.ipc.postMessage(fullscreen ? 'video' : 'close');
+    });
+
+    window.restoreNewsGallery = () => {
+        if (videoFullscreen) {
+            videoFullscreen = false;
+            if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+        }
+        if (!selected) return;
+        selected.classList.remove('selected');
+        document.body.classList.remove('expanded');
+        selected = null;
+        trigger.focus({ preventScroll: true });
+        window.scrollTo(0, scrollBeforeExpansion);
+    };
+
+    window.addEventListener('keydown', event => {
+        if (event.key !== 'Escape' || !selected) return;
+        event.preventDefault();
+        event.stopPropagation();
+        window.ipc.postMessage('close');
+    }, true);
+</script>

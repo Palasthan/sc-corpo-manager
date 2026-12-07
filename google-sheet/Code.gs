@@ -119,6 +119,14 @@ function doPost(e) {
 
 function handleCorpoRequest(body, book, sheet, rows, member, tokens) {
   const { action, table } = body;
+  if ((action.startsWith('stock_') || table === 'stock' ||
+      (action === 'list_many' && Array.isArray(body.tables) && body.tables.includes('stock'))) &&
+      rows.some((row) => row.table === 'stock' && Object.hasOwn(row.data, 'scu'))) {
+    return { ok: false, code: 'stock_migration_required', error: 'Le stock doit être migré vers les quantités avec unité.' };
+  }
+  if ((action === 'stock_move' || (action === 'del' && table === 'stock')) && body.stockQuantityVersion !== 1) {
+    return { ok: false, code: 'stock_client_outdated', error: 'Mets à jour Corpo Manager pour modifier le stock.' };
+  }
   switch (action) {
     case 'operation_create':
       return createCorpoOperation(body, sheet, rows, member, tokens);
@@ -474,6 +482,122 @@ function publicStockLot(id, data) {
   return { ...lot, id };
 }
 
+function stockVolumeMilli(qty, unit) {
+  if (typeof qty !== 'number' || qty <= 0) return NaN;
+  if (unit === 'u') return Number.isSafeInteger(qty) ? qty : NaN;
+  if (unit !== 'scu') return NaN;
+  const milli = Math.round(qty * 1000);
+  return Number.isSafeInteger(milli) && milli / 1000 === qty ? milli : NaN;
+}
+
+function stockQuantity(milli, unit) {
+  return unit === 'u' ? milli : milli / 1000;
+}
+
+// Run these two functions from the Apps Script editor, never from doPost.
+const STOCK_MIGRATION_PREVIEW = 'CORPO_STOCK_MIGRATION_PREVIEW';
+const STOCK_MIGRATION_OVERRIDES = 'CORPO_STOCK_MIGRATION_OVERRIDES';
+
+function previewStockQuantityMigration() {
+  const known = new Set(), pieces = new Set();
+  for (let page = 1; ; page++) {
+    const url = 'https://api.star-citizen.wiki/api/commodities?page%5Bsize%5D=50&page%5Bnumber%5D=' + page;
+    const result = JSON.parse(UrlFetchApp.fetch(url).getContentText());
+    if (!Array.isArray(result.data) || !Number.isSafeInteger(result.meta?.last_page)) {
+      throw new Error('Le catalogue Wiki des marchandises est incomplet.');
+    }
+    for (const commodity of result.data) {
+      if (typeof commodity.uuid !== 'string' || !commodity.uuid) continue;
+      known.add(commodity.uuid);
+      const methods = commodity.methods ?? [];
+      if (!methods.includes('Ship') && (methods.includes('FPS') || methods.includes('Ground Vehicle'))) {
+        pieces.add(commodity.uuid);
+      }
+    }
+    if (page >= result.meta.last_page) break;
+  }
+  return withStockMigration((_sheet, rows, properties, bookId) => {
+    const draft = planStockQuantityMigration(rows, pieces, stockMigrationOverrides(properties));
+    const unknown = [...new Set(draft.changes.map(({ data }) => data.commodity_uuid)
+      .filter((id) => !known.has(id)))];
+    properties.setProperty(STOCK_MIGRATION_PREVIEW, draft.exceptions.length ? '' : JSON.stringify({
+      digest: draft.digest, pieces: [...pieces], book: bookId,
+    }));
+    const report = {
+      units: draft.changes.filter(({ data }) => data.unit === 'u').length,
+      scu: draft.changes.filter(({ data }) => data.unit === 'scu').length,
+      unknown, exceptions: draft.exceptions,
+    };
+    console.log(JSON.stringify(report));
+    return report;
+  });
+}
+
+function applyStockQuantityMigration() {
+  return withStockMigration((sheet, rows, properties, bookId) => {
+    if (!rows.some((row) => row.table === 'stock' && Object.hasOwn(row.data, 'scu'))) return 0;
+    const preview = JSON.parse(properties.getProperty(STOCK_MIGRATION_PREVIEW) || 'null');
+    if (!preview || preview.book !== bookId) {
+      throw new Error('Exécute un aperçu sans exception sur ce classeur avant la migration.');
+    }
+    const draft = planStockQuantityMigration(rows, new Set(preview.pieces), stockMigrationOverrides(properties));
+    if (draft.digest !== preview.digest || draft.exceptions.length) {
+      throw new Error('Le stock ou les corrections ont changé. Relance l’aperçu.');
+    }
+    const first = draft.changes[0].row;
+    const last = draft.changes[draft.changes.length - 1].row;
+    const range = sheet.getRange(first, 1, last - first + 1, 3);
+    const values = range.getValues();
+    for (const row of draft.changes) {
+      values[row.row - first] = [row.table, row.id, JSON.stringify(row.data)];
+    }
+    range.setValues(values);
+    SpreadsheetApp.flush();
+    properties.setProperty(STOCK_MIGRATION_PREVIEW, '');
+    return draft.changes.length;
+  });
+}
+
+function withStockMigration(run) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(5000);
+  try {
+    const book = openCorpoSpreadsheet();
+    const sheet = ensureCorpoSheet(book);
+    return run(sheet, readCorpoRows(sheet), PropertiesService.getScriptProperties(), book.getId());
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function stockMigrationOverrides(properties) {
+  const overrides = JSON.parse(properties.getProperty(STOCK_MIGRATION_OVERRIDES) || '{}');
+  if (!overrides || typeof overrides !== 'object' || Array.isArray(overrides)) {
+    throw new Error('Les corrections de migration doivent être un objet JSON indexé par ID de lot.');
+  }
+  return overrides;
+}
+
+function planStockQuantityMigration(rows, pieces, overrides) {
+  const legacy = rows.filter((row) => row.table === 'stock' && Object.hasOwn(row.data, 'scu'));
+  const digest = JSON.stringify([legacy, overrides, [...pieces].sort()]);
+  const hash = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, digest)
+    .map((byte) => (byte & 255).toString(16).padStart(2, '0')).join('');
+  const changes = [], exceptions = [];
+  for (const row of legacy) {
+    const { scu, ...data } = row.data;
+    const fallback = { qty: scu, unit: pieces.has(data.commodity_uuid) ? 'u' : 'scu' };
+    const corrected = Object.hasOwn(overrides, row.id) ? overrides[row.id] : fallback;
+    if ((corrected === fallback && (Object.hasOwn(data, 'qty') || Object.hasOwn(data, 'unit'))) ||
+        !Number.isSafeInteger(stockVolumeMilli(corrected?.qty, corrected?.unit))) {
+      exceptions.push({ id: row.id, commodity: data.name, qty: scu, unit: fallback.unit });
+      continue;
+    }
+    changes.push({ ...row, data: { ...data, qty: corrected.qty, unit: corrected.unit } });
+  }
+  return { changes, exceptions, digest: hash };
+}
+
 function depositCorpoStockMany(body, sheet, rows, member) {
   if (!Array.isArray(body.deposits) || !body.deposits.length) {
     return { ok: false, error: 'Liste de dépôts invalide.' };
@@ -506,24 +630,27 @@ function depositCorpoStock(body, sheet, rows, member, onWritten) {
     ? { ok: true, item: publicStockLot(replay.id, replay.data) }
     : { ok: true, item: null, removedId: replay.id };
 
-  const { commodity_uuid, name, location, quality = null, scu, note = '' } = data || {};
-  const milli = Math.round(scu * 1000);
+  const { commodity_uuid, name, location, quality = null, qty, unit, note = '' } = data || {};
+  const milli = stockVolumeMilli(qty, unit);
   if (typeof commodity_uuid !== 'string' || !commodity_uuid.trim() || typeof name !== 'string' || !name.trim() ||
       typeof location !== 'string' || !location.trim() || typeof note !== 'string' ||
       (quality !== null && (!Number.isFinite(quality) || quality < 0)) ||
-      typeof scu !== 'number' || !Number.isSafeInteger(milli) || milli <= 0 || milli / 1000 !== scu) {
+      !Number.isSafeInteger(milli) || milli <= 0) {
     return { ok: false, error: 'Dépôt invalide. Vérifie la quantité, le lieu et la marchandise.' };
   }
+  const key = stockMergeKey({ commodity_uuid, location, quality, unit });
   const previous = rows.find((r) => r.table === 'stock' && ownsCorpoStock(r.data, member) &&
-    r.data.commodity_uuid === commodity_uuid && stockKeyPart(r.data.location) === stockKeyPart(location) &&
-    (r.data.quality ?? null) === quality);
-  const total = Math.round((previous?.data.scu ?? 0) * 1000) + milli;
-  if (!Number.isSafeInteger(total)) return { ok: false, error: 'Quantité de stock trop élevée.' };
+    stockMergeKey(r.data) === key);
+  const total = (previous ? stockVolumeMilli(previous.data.qty, unit) : 0) + milli;
+  const combined = stockQuantity(total, unit);
+  if (!Number.isSafeInteger(total) || stockVolumeMilli(combined, unit) !== total) {
+    return { ok: false, error: 'Quantité de stock trop élevée.' };
+  }
   const now = new Date().toISOString();
   const id = previous?.id ?? 'id_' + Utilities.getUuid();
   const lot = {
     owner_id: member.id, owner: member.handle, commodity_uuid, name: name.trim(),
-    location: previous?.data.location ?? location.trim(), quality, scu: total / 1000,
+    location: previous?.data.location ?? location.trim(), quality, qty: combined, unit,
     deposited_at: now, created_at: previous?.data.created_at ?? now,
     note: note.trim() || previous?.data.note || '',
     _deposits: [...(previous?.data._deposits ?? []), requestId],
@@ -541,15 +668,15 @@ function editCorpoStock(body, sheet, rows, member) {
   const previous = rows.find((row) => row.table === 'stock' && row.id === body.id);
   if (!previous) return { ok: true, item: { rows: [], removed: [body.id] } };
   if (!ownsCorpoStock(previous.data, member)) return { ok: false, error: 'Accès refusé' };
-  const { commodity_uuid, name, location, quality = null, scu, note = '' } = body.data || {};
-  const milli = Math.round(scu * 1000);
+  const { commodity_uuid, name, location, quality = null, qty, unit, note = '' } = body.data || {};
+  const milli = stockVolumeMilli(qty, unit);
   if (typeof commodity_uuid !== 'string' || !commodity_uuid.trim() || typeof name !== 'string' || !name.trim() ||
       typeof location !== 'string' || !location.trim() || typeof note !== 'string' ||
       (quality !== null && (!Number.isFinite(quality) || quality < 0)) ||
-      typeof scu !== 'number' || !Number.isSafeInteger(milli) || milli <= 0 || milli / 1000 !== scu) {
+      !Number.isSafeInteger(milli) || milli <= 0) {
     return { ok: false, error: 'Modification de stock invalide.' };
   }
-  const edited = { commodity_uuid, name: name.trim(), location: location.trim(), quality, scu, note: note.trim() };
+  const edited = { commodity_uuid, name: name.trim(), location: location.trim(), quality, qty, unit, note: note.trim() };
   if (body.expectedDeposit !== (previous.data.deposited_at ?? '')) {
     if (Object.keys(edited).every((key) => (previous.data[key] ?? null) === edited[key])) {
       return { ok: true, item: { rows: [publicStockLot(previous.id, previous.data)], removed: [] } };
@@ -575,7 +702,7 @@ function moveCorpoStock(body, sheet, rows, member) {
 }
 
 function stockMergeKey(lot) {
-  return JSON.stringify([lot.commodity_uuid, stockKeyPart(lot.location), lot.quality ?? null]);
+  return JSON.stringify([lot.commodity_uuid, stockKeyPart(lot.location), lot.quality ?? null, lot.unit]);
 }
 
 function mergeCorpoStock(sheet, rows, member, changed, removed) {
@@ -596,11 +723,15 @@ function mergeCorpoStock(sheet, rows, member, changed, removed) {
   for (const { stationary, moved } of groups.values()) {
     const [target, ...sources] = [...stationary, ...moved];
     const group = [target, ...sources];
-    const total = group.reduce((sum, row) => sum + Math.round(row.data.scu * 1000), 0);
-    if (!Number.isSafeInteger(total) || total <= 0) return { ok: false, error: 'Quantité de stock invalide.' };
+    const unit = target.data.unit;
+    const total = group.reduce((sum, row) => sum + stockVolumeMilli(row.data.qty, unit), 0);
+    const qty = stockQuantity(total, unit);
+    if (!Number.isSafeInteger(total) || stockVolumeMilli(qty, unit) !== total) {
+      return { ok: false, error: 'Quantité de stock invalide.' };
+    }
     const deposits = new Set(group.flatMap((row) => row.data._deposits ?? []));
     const lot = {
-      ...target.data, owner: member.handle, owner_id: member.id, scu: total / 1000, deposited_at: now,
+      ...target.data, owner: member.handle, owner_id: member.id, qty, deposited_at: now,
       note: moved.slice().reverse().find((row) => row.data.note)?.data.note || target.data.note || '',
       _deposits: [...deposits],
     };

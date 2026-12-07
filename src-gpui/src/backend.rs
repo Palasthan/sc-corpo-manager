@@ -351,6 +351,12 @@ impl Authenticated {
             (Some("stock_changed"), _) => {
                 "Le lot a changé. Actualise le stock avant de le modifier."
             }
+            (Some("stock_migration_required"), _) => {
+                "Le stock doit être migré vers les quantités avec unité."
+            }
+            (Some("stock_client_outdated"), _) => {
+                "Mets à jour Corpo Manager pour modifier le stock."
+            }
             (Some("wishlist_invalid"), _) => {
                 "Le nom, le type ou l’identifiant du blueprint est invalide."
             }

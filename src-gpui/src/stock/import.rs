@@ -8,10 +8,7 @@ use gpui_kit::{
 };
 use serde::Deserialize;
 
-use super::{
-    CommodityId, Stock, commodity_index, data_error, heading, muted, parse_stock_quantity,
-    stock_key,
-};
+use super::{CommodityId, Stock, commodity_index, data_error, heading, muted, stock_key};
 
 pub(super) struct ImportedLot {
     pub catalog_index: usize,
@@ -60,13 +57,14 @@ fn parse_lots(source: &str, catalog: &[CommodityId]) -> Result<Vec<ImportedLot>,
                     "Lot {line} — la qualité doit être positive ou nulle."
                 ));
             }
-            let quantity = parse_stock_quantity(&lot.qty.to_string()).ok_or_else(|| {
-                format!("Lot {line} — la quantité doit être positive avec au plus trois décimales.")
-            })?;
+            catalog[catalog_index]
+                .stock_unit()
+                .parse(&lot.qty.to_string())
+                .map_err(|error| format!("Lot {line} — {error}"))?;
             Ok(ImportedLot {
                 catalog_index,
                 quality: lot.q,
-                quantity,
+                quantity: lot.qty,
             })
         })
         .collect()
@@ -196,25 +194,36 @@ mod tests {
             CommodityId {
                 uuid: "corundum".into(),
                 name: "Corundum".into(),
+                methods: None,
                 aliases: vec!["korund".into()],
             },
             CommodityId {
                 uuid: "ice".into(),
                 name: "Glacosite".into(),
+                methods: Some(vec!["Ground Vehicle".into()]),
                 aliases: vec![],
             },
         ];
-        let lots = parse_lots(r#"[{"cls":"glacosyte","q":360,"qty":99},{"cls":"glacosyte","q":360,"qty":99},{"cls":"Korund","q":0}]"#, &catalog).unwrap();
+        let lots = parse_lots(r#"[{"cls":"glacosyte","q":360,"qty":99},{"cls":"glacosyte","q":360,"qty":99},{"cls":"Korund","q":0,"qty":1.125},{"cls":"glacosyte","q":200}]"#, &catalog).unwrap();
         let values: Vec<_> = lots
             .iter()
             .map(|lot| (lot.catalog_index, lot.quality, lot.quantity))
             .collect();
-        assert_eq!(values, [(1, 360., 99.), (1, 360., 99.), (0, 0., 1.)]);
+        assert_eq!(
+            values,
+            [
+                (1, 360., 99.),
+                (1, 360., 99.),
+                (0, 0., 1.125),
+                (1, 200., 1.)
+            ]
+        );
         for row in [
             r#"{"cls":"unknown","q":1}"#,
             r#"{"cls":"corundum","q":-1}"#,
             r#"{"cls":"corundum","q":1,"qty":null}"#,
             r#"{"cls":"corundum","q":1,"qty":1.1234}"#,
+            r#"{"cls":"glacosyte","q":1,"qty":1.5}"#,
         ] {
             assert!(
                 parse_lots(&format!(r#"[{{"cls":"corundum","q":1}},{row}]"#), &catalog)

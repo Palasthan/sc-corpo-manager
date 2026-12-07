@@ -19,7 +19,9 @@ pub struct StockLot {
     pub location: String,
     #[serde(default)]
     pub quality: Option<f64>,
-    pub scu: f64,
+    #[serde(alias = "scu")]
+    pub qty: f64,
+    pub unit: Option<StockUnit>,
     #[serde(default)]
     pub deposited_at: String,
     #[serde(default)]
@@ -38,6 +40,22 @@ impl PendingEntry for StockLot {
 }
 
 impl StockLot {
+    pub fn volume_milli(&self) -> i128 {
+        self.unit.unwrap_or_default().volume_milli(self.qty)
+    }
+
+    pub fn quantity_label(&self) -> String {
+        self.unit.unwrap_or_default().display(self.qty)
+    }
+
+    pub fn classify_legacy_draft(&mut self, unit: StockUnit) -> Result<(), &'static str> {
+        if self.unit.is_none() {
+            unit.parse(&self.qty.to_string())?;
+            self.unit = Some(unit);
+        }
+        Ok(())
+    }
+
     pub fn owned_by(&self, member: &Member) -> bool {
         match self.owner_id.as_deref().filter(|id| !id.is_empty()) {
             Some(id) => id == member.id,
@@ -48,6 +66,7 @@ impl StockLot {
     pub fn same_deposit(&self, draft: &Self, member: &Member) -> bool {
         self.owned_by(member)
             && self.commodity_uuid == draft.commodity_uuid
+            && self.unit == draft.unit
             && stock_key(&self.location) == stock_key(&draft.location)
             && self.quality == draft.quality
     }
@@ -55,7 +74,7 @@ impl StockLot {
     fn deposit_data(&self) -> Value {
         json!({
             "commodity_uuid": self.commodity_uuid, "name": self.name, "location": self.location,
-            "quality": self.quality, "scu": self.scu, "note": self.note,
+            "quality": self.quality, "qty": self.qty, "unit": self.unit, "note": self.note,
         })
     }
 }
@@ -94,11 +113,87 @@ pub fn thousandths(quantity: f64) -> i128 {
     (quantity * 1_000.0).round() as i128
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Deserialize, Serialize)]
+pub enum StockUnit {
+    #[default]
+    #[serde(rename = "scu")]
+    Scu,
+    #[serde(rename = "u")]
+    Pieces,
+}
+
+impl StockUnit {
+    pub fn from_methods(methods: &[String]) -> Self {
+        if !methods.iter().any(|method| method == "Ship")
+            && methods
+                .iter()
+                .any(|method| matches!(method.as_str(), "FPS" | "Ground Vehicle"))
+        {
+            Self::Pieces
+        } else {
+            Self::Scu
+        }
+    }
+
+    pub fn field_label(self) -> &'static str {
+        match self {
+            Self::Scu => "Quantité (SCU)",
+            Self::Pieces => "Quantité (u)",
+        }
+    }
+
+    pub fn parse(self, input: &str) -> Result<f64, &'static str> {
+        match self {
+            Self::Scu => parse_stock_quantity(input)
+                .ok_or("Saisis une quantité positive avec au plus trois décimales (SCU)."),
+            Self::Pieces => {
+                let input = input.trim();
+                let units = input
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit())
+                    .then(|| input.parse::<u64>().ok())
+                    .flatten()
+                    .filter(|&units| (1..=9_007_199_254_740_991).contains(&units))
+                    .ok_or("Saisis un nombre entier positif d’unités (u).")?;
+                Ok(units as f64)
+            }
+        }
+    }
+
+    pub fn volume_milli(self, qty: f64) -> i128 {
+        match self {
+            Self::Scu => thousandths(qty),
+            Self::Pieces => qty as i128,
+        }
+    }
+
+    pub fn display(self, qty: f64) -> String {
+        let milli = self.volume_milli(qty);
+        match self {
+            Self::Scu => format!("{} SCU", format_quantity(milli)),
+            Self::Pieces => format!(
+                "{} u",
+                format_grouped_integer(milli.unsigned_abs(), milli < 0)
+            ),
+        }
+    }
+}
+
 pub fn format_quantity(milli: i128) -> String {
     let absolute = milli.unsigned_abs();
-    let digits = (absolute / 1_000).to_string();
+    let mut text = format_grouped_integer(absolute / 1_000, milli < 0);
+    if absolute % 1_000 > 0 {
+        let fraction = format!("{:03}", absolute % 1_000);
+        text.push(',');
+        text.push_str(fraction.trim_end_matches('0'));
+    }
+    text
+}
+
+fn format_grouped_integer(value: u128, negative: bool) -> String {
+    let digits = value.to_string();
     let mut text = String::new();
-    if milli < 0 {
+    if negative {
         text.push('-');
     }
     for (index, digit) in digits.chars().enumerate() {
@@ -106,11 +201,6 @@ pub fn format_quantity(milli: i128) -> String {
             text.push('\u{202f}');
         }
         text.push(digit);
-    }
-    if absolute % 1_000 > 0 {
-        let fraction = format!("{:03}", absolute % 1_000);
-        text.push(',');
-        text.push_str(fraction.trim_end_matches('0'));
     }
     text
 }
@@ -224,11 +314,13 @@ impl StockChange {
             Self::Move { ids, location } => stock_change(
                 api,
                 json!({
-                    "action": "stock_move", "ids": ids, "location": location,
+                    "action": "stock_move", "ids": ids, "location": location, "stockQuantityVersion": 1,
                 }),
             ),
             Self::Delete(id) => {
-                api.delete("stock", &id)?;
+                api.call(json!({
+                    "action": "del", "table": "stock", "id": id, "stockQuantityVersion": 1,
+                }))?;
                 Ok(StockUpdate {
                     rows: Vec::new(),
                     removed: vec![id],
@@ -280,7 +372,8 @@ mod tests {
             name: "Gold".into(),
             location: format!("Lieu {index}"),
             quality: None,
-            scu: 1.125,
+            qty: 1.125,
+            unit: Some(StockUnit::Scu),
             note: String::new(),
             deposited_at: String::new(),
             created_at: String::new(),
@@ -383,5 +476,44 @@ mod tests {
         assert_eq!(format_quantity(1234567), "1\u{202f}234,567");
         assert_eq!(format_quantity(10000), "10");
         assert_eq!(format_quantity(1020), "1,02");
+    }
+    #[test]
+    fn stock_units_preserve_volume_and_require_whole_pieces() {
+        let pieces = StockUnit::from_methods(&["Ground Vehicle".into()]);
+        let ship = StockUnit::from_methods(&["Ship".into(), "FPS".into()]);
+        let fps = StockUnit::from_methods(&["FPS".into()]);
+        assert_eq!(pieces.parse("99"), Ok(99.0));
+        assert_eq!(fps.parse("1"), Ok(1.0));
+        for invalid in ["0", "-1", "1,5", "1.5"] {
+            assert!(pieces.parse(invalid).is_err());
+        }
+        assert_eq!(ship.parse("1,125"), Ok(1.125));
+        assert_eq!(StockUnit::from_methods(&[]).parse("1,125"), Ok(1.125));
+        assert_eq!(pieces.display(99.0), "99 u");
+        assert_eq!(pieces.display(99000.0), "99\u{202f}000 u");
+        assert_eq!(ship.display(1.125), "1,125 SCU");
+        let total = pieces.volume_milli(pieces.parse("99").unwrap())
+            + ship.volume_milli(ship.parse("1,125").unwrap());
+        assert_eq!(format_quantity(total), "1,224");
+    }
+
+    #[test]
+    fn legacy_stock_draft_keeps_its_quantity_and_request_id_on_retry() {
+        let original = lot(1);
+        let mut old = serde_json::to_value(&original).unwrap();
+        let fields = old.as_object_mut().unwrap();
+        fields.remove("unit");
+        fields.remove("qty");
+        fields.insert("scu".into(), json!(99));
+        let mut draft: StockLot = serde_json::from_value(old).unwrap();
+        assert!(draft.unit.is_none());
+        draft.classify_legacy_draft(StockUnit::Pieces).unwrap();
+        let mut restored: StockLot =
+            serde_json::from_value(serde_json::to_value(draft).unwrap()).unwrap();
+        restored.classify_legacy_draft(StockUnit::Scu).unwrap();
+        assert_eq!(restored.id, original.id);
+        assert_eq!(restored.deposit_data()["qty"], 99.0);
+        assert_eq!(restored.deposit_data()["unit"], "u");
+        assert_eq!(restored.volume_milli(), 99);
     }
 }

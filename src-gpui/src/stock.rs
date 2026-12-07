@@ -8,7 +8,7 @@ use std::{
 use gpui_kit::{
     base::Disableable,
     component::{
-        IndexPath, Sizable,
+        IconName, IndexPath, Sizable,
         button::{Button, ButtonVariants},
         input::{Input, InputEvent, InputState},
         menu::{DropdownMenu, PopupMenuItem},
@@ -27,14 +27,12 @@ use crate::{
     expense_queue::PendingQueue,
     market::{CommodityId, list_commodity_ids},
     refinery_data::material_name,
-    stock_data::{
-        StockChange, StockLot, format_quantity, parse_stock_quantity, stock_key, thousandths,
-    },
+    stock_data::{StockChange, StockLot, StockUnit, format_quantity, stock_key},
     theme::{BORDER, HEADING, card, heading, panel_columns},
     wiki::wiki_client,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Tab {
     Location,
     Owner,
@@ -59,6 +57,7 @@ struct Form {
     location: Entity<InputState>,
     quality: Entity<InputState>,
     quantity: Entity<InputState>,
+    quantity_unit: StockUnit,
     note: Entity<InputState>,
     suggest_commodity: bool,
     suggest_location: bool,
@@ -69,6 +68,7 @@ struct DepositRow {
     id: String,
     commodity: Entity<SelectState<SearchableVec<CommodityId>>>,
     quantity: Entity<InputState>,
+    quantity_unit: StockUnit,
     quality: Entity<InputState>,
     location: Entity<InputState>,
     error: Option<String>,
@@ -91,6 +91,12 @@ impl SelectItem for CommodityId {
         stock_key(&self.name).contains(&query)
             || stock_key(&self.title()).contains(&query)
             || self.aliases.iter().any(|alias| alias.contains(&query))
+    }
+}
+
+impl CommodityId {
+    fn stock_unit(&self) -> StockUnit {
+        StockUnit::from_methods(self.methods.as_deref().unwrap_or_default())
     }
 }
 
@@ -124,8 +130,9 @@ impl DepositRow {
             .selected_value()
             .and_then(|id| catalog.iter().find(|row| row.uuid == *id))
             .ok_or("Choisis une marchandise du catalogue.")?;
-        let (scu, quality, location) =
-            stock_fields(&self.quantity, &self.quality, &self.location, cx)?;
+        let unit = commodity.stock_unit();
+        let (qty, quality, location) =
+            stock_fields(unit, &self.quantity, &self.quality, &self.location, cx)?;
         Ok(StockLot {
             id: self.id.clone(),
             owner: member.handle.clone(),
@@ -134,7 +141,8 @@ impl DepositRow {
             name: commodity.name.clone(),
             location,
             quality,
-            scu,
+            qty,
+            unit: Some(unit),
             note: String::new(),
             deposited_at: now.to_owned(),
             created_at: now.to_owned(),
@@ -151,6 +159,7 @@ pub struct Stock {
     catalog_loading: bool,
     catalog_error: Option<String>,
     tab: Tab,
+    collapsed_groups: BTreeSet<(Tab, String)>,
     query: Entity<InputState>,
     owner: Option<String>,
     location: Option<String>,
@@ -225,6 +234,7 @@ impl Stock {
             catalog_loading: false,
             catalog_error: None,
             tab: Tab::Location,
+            collapsed_groups: BTreeSet::new(),
             query,
             owner: None,
             location: None,
@@ -266,6 +276,7 @@ impl Stock {
                                 });
                             }
                             this.catalog = Some(rows);
+                            this.update_edit_unit(window, cx);
                         }
                         Err(error) => this.catalog_error = Some(error),
                     }
@@ -315,6 +326,14 @@ impl Stock {
         data.reading || data.saving
     }
 
+    fn commodity_unit(&self, id: &str) -> StockUnit {
+        self.catalog
+            .iter()
+            .flatten()
+            .find(|row| row.uuid == id)
+            .map_or(StockUnit::Scu, CommodityId::stock_unit)
+    }
+
     fn open_form(&mut self, lot: StockLot, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy(cx) || !self.drafts.is_empty() || !self.batch.is_empty() {
             return;
@@ -338,11 +357,8 @@ impl Stock {
                 )
                 .placeholder("Ex. 245")
         });
-        let quantity = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(lot.scu.to_string())
-                .placeholder("Ex. 1,125")
-        });
+        let quantity_unit = lot.unit.unwrap_or_default();
+        let quantity = cx.new(|cx| InputState::new(window, cx).default_value(lot.qty.to_string()));
         let note = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(lot.note.clone())
@@ -352,24 +368,31 @@ impl Stock {
             .into_iter()
             .enumerate()
             .map(|(index, field)| {
-                cx.subscribe_in(field, window, move |this, _, event, _, cx| match event {
-                    InputEvent::PressEnter { .. } => this.submit(cx),
-                    InputEvent::Focus | InputEvent::Change if index < 2 => {
-                        if let Some(form) = &mut this.form {
-                            form.suggest_commodity = index == 0;
-                            form.suggest_location = index == 1;
+                cx.subscribe_in(
+                    field,
+                    window,
+                    move |this, _, event, window, cx| match event {
+                        InputEvent::PressEnter { .. } => this.submit(cx),
+                        InputEvent::Focus | InputEvent::Change if index < 2 => {
+                            if index == 0 && matches!(event, InputEvent::Change) {
+                                this.update_edit_unit(window, cx);
+                            }
+                            if let Some(form) = &mut this.form {
+                                form.suggest_commodity = index == 0;
+                                form.suggest_location = index == 1;
+                            }
+                            cx.notify();
                         }
-                        cx.notify();
-                    }
-                    InputEvent::Focus => {
-                        if let Some(form) = &mut this.form {
-                            form.suggest_commodity = false;
-                            form.suggest_location = false;
+                        InputEvent::Focus => {
+                            if let Some(form) = &mut this.form {
+                                form.suggest_commodity = false;
+                                form.suggest_location = false;
+                            }
+                            cx.notify();
                         }
-                        cx.notify();
-                    }
-                    _ => {}
-                })
+                        _ => {}
+                    },
+                )
             })
             .collect();
         let choice = Some((lot.commodity_uuid.clone(), lot.name.clone()));
@@ -380,6 +403,7 @@ impl Stock {
             location,
             quality,
             quantity,
+            quantity_unit,
             note,
             suggest_commodity: false,
             suggest_location: false,
@@ -391,14 +415,9 @@ impl Stock {
         cx.notify();
     }
 
-    fn submit(&mut self, cx: &mut Context<Self>) {
-        if self.busy(cx) || !self.drafts.is_empty() {
-            return;
-        }
-        let Some(form) = &self.form else { return };
+    fn edit_commodity(&self, form: &Form, cx: &App) -> Option<(String, String)> {
         let name = stock_key(&form.commodity.read(cx).value());
-        let commodity = form
-            .choice
+        form.choice
             .as_ref()
             .filter(|(_, picked)| stock_key(picked) == name)
             .cloned()
@@ -406,21 +425,52 @@ impl Stock {
                 let catalog = self.catalog.as_deref()?;
                 let row = &catalog[commodity_index(catalog, &name)?];
                 Some((row.uuid.clone(), row.name.clone()))
-            });
-        let Some((commodity_uuid, name)) = commodity else {
+            })
+    }
+
+    fn update_edit_unit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = &self.form else { return };
+        let Some((id, _)) = self.edit_commodity(form, cx) else {
+            return;
+        };
+        let unit = if id == form.original.commodity_uuid {
+            form.original.unit.unwrap_or_default()
+        } else {
+            self.commodity_unit(&id)
+        };
+        let form = self.form.as_mut().unwrap();
+        if unit == form.quantity_unit {
+            return;
+        }
+        form.quantity_unit = unit;
+        form.quantity
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        if self.busy(cx) || !self.drafts.is_empty() {
+            return;
+        }
+        let Some(form) = &self.form else { return };
+        let Some((commodity_uuid, name)) = self.edit_commodity(form, cx) else {
             self.error = Some("Choisis une marchandise du catalogue.".into());
             cx.notify();
             return;
         };
-        let (scu, quality, location) =
-            match stock_fields(&form.quantity, &form.quality, &form.location, cx) {
-                Ok(fields) => fields,
-                Err(error) => {
-                    self.error = Some(error.into());
-                    cx.notify();
-                    return;
-                }
-            };
+        let (qty, quality, location) = match stock_fields(
+            form.quantity_unit,
+            &form.quantity,
+            &form.quality,
+            &form.location,
+            cx,
+        ) {
+            Ok(fields) => fields,
+            Err(error) => {
+                self.error = Some(error.into());
+                cx.notify();
+                return;
+            }
+        };
         let lot = StockLot {
             owner: self.member.handle.clone(),
             owner_id: Some(self.member.id.clone()),
@@ -428,7 +478,8 @@ impl Stock {
             name,
             location,
             quality,
-            scu,
+            qty,
+            unit: Some(form.quantity_unit),
             note: form.note.read(cx).value().trim().to_owned(),
             ..form.original.clone()
         };
@@ -458,16 +509,17 @@ impl Stock {
     ) -> DepositRow {
         let catalog = self.catalog.clone().unwrap_or_default();
         let selected = imported.map(|lot| IndexPath::new(lot.catalog_index));
+        let quantity_unit = imported.map_or(StockUnit::Scu, |lot| {
+            catalog[lot.catalog_index].stock_unit()
+        });
         let commodity =
             cx.new(|cx| SelectState::new(catalog.into(), selected, window, cx).searchable(true));
         let quantity = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(
-                    imported
-                        .map(|lot| lot.quantity.to_string())
-                        .unwrap_or_default(),
-                )
-                .placeholder("Ex. 1,125")
+            InputState::new(window, cx).default_value(
+                imported
+                    .map(|lot| lot.quantity.to_string())
+                    .unwrap_or_default(),
+            )
         });
         let quality = cx.new(|cx| {
             InputState::new(window, cx)
@@ -492,10 +544,25 @@ impl Stock {
             }),
             cx.subscribe(&quantity, Self::close_batch_locations_on_focus),
             cx.subscribe(&quality, Self::close_batch_locations_on_focus),
-            cx.subscribe(
+            cx.subscribe_in(
                 &commodity,
-                |this, _, _: &SelectEvent<SearchableVec<CommodityId>>, cx| {
+                window,
+                |this,
+                 select,
+                 SelectEvent::Confirm(id): &SelectEvent<SearchableVec<CommodityId>>,
+                 window,
+                 cx| {
                     this.batch_location = None;
+                    let unit = id
+                        .as_deref()
+                        .map_or(StockUnit::Scu, |id| this.commodity_unit(id));
+                    if let Some(row) = this.batch.iter_mut().find(|row| &row.commodity == select)
+                        && unit != row.quantity_unit
+                    {
+                        row.quantity_unit = unit;
+                        row.quantity
+                            .update(cx, |input, cx| input.set_value("", window, cx));
+                    }
                     cx.notify();
                 },
             ),
@@ -504,6 +571,7 @@ impl Stock {
             id: format!("st_{}", uuid::Uuid::new_v4()),
             commodity,
             quantity,
+            quantity_unit,
             quality,
             location,
             error: None,
@@ -629,6 +697,36 @@ impl Stock {
             )
         });
         cx.notify();
+    }
+
+    fn retry_deposit(&mut self, mut lot: StockLot, unit: StockUnit, cx: &mut Context<Self>) {
+        if self.busy(cx) {
+            return;
+        }
+        if lot.unit.is_none() {
+            if self.catalog.is_none() {
+                return;
+            }
+            if let Err(error) = lot.classify_legacy_draft(unit) {
+                self.error = Some(error.into());
+                cx.notify();
+                return;
+            }
+            let saved = self
+                .queue
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|queue| queue.save(&lot).map_err(|error| error.to_string()));
+            if let Err(error) = saved {
+                self.error = Some(format!("Impossible de reprendre le brouillon. {error}"));
+                cx.notify();
+                return;
+            }
+            if let Some(draft) = self.drafts.iter_mut().find(|draft| draft.lot.id == lot.id) {
+                draft.lot = lot.clone();
+            }
+        }
+        self.deposit(vec![lot], cx);
     }
 
     fn change(&mut self, change: StockChange, cx: &mut Context<Self>) {
@@ -858,6 +956,7 @@ impl Stock {
                                         });
                                         form.suggest_commodity = false;
                                     }
+                                    this.update_edit_unit(window, cx);
                                     cx.notify();
                                 }))
                         })),
@@ -896,7 +995,11 @@ impl Stock {
                 div()
                     .flex()
                     .gap_3()
-                    .child(field("Quantité (SCU)", &form.quantity, busy))
+                    .child(field(
+                        form.quantity_unit.field_label(),
+                        &form.quantity,
+                        busy,
+                    ))
                     .child(field("Qualité (optionnel)", &form.quality, busy)),
             )
             .child(field("Note", &form.note, busy))
@@ -963,7 +1066,7 @@ impl Stock {
                                 ),
                             )
                             .child(div().w(px(110.)).child(field(
-                                "Quantité (SCU)",
+                                row.quantity_unit.field_label(),
                                 &row.quantity,
                                 locked,
                             )))
@@ -1065,39 +1168,70 @@ impl Stock {
         locked: bool,
         cx: &Context<Self>,
     ) -> Div {
+        let group_key = (self.tab, stock_key(&group.label));
+        let expanded = !self.collapsed_groups.contains(&group_key);
+        let label = if group.label.trim().is_empty() {
+            "Non renseigné"
+        } else {
+            &group.label
+        };
+        let button_id = format!("stock-group-{}", group_key.1);
         card()
             .min_w_0()
             .child(
                 div()
                     .flex()
-                    .justify_between()
+                    .items_center()
                     .gap_2()
-                    .child(heading(group.label.clone()))
-                    .child(muted(format!("{} SCU", format_quantity(group.total)))),
-            )
-            .children(group.lots.iter().map(|lot| {
-                table_row()
-                    .px_0()
-                    .items_start()
+                    .child(div().min_w_0().flex_1().child(heading(label.to_owned())))
+                    .child(muted(format!("{} SCU", format_quantity(group.total))))
                     .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .child(row_title(lot, pending_rows))
-                            .child(muted(format!(
-                                "{} SCU · {} · {}",
-                                format_quantity(thousandths(lot.scu)),
-                                quality_label(lot),
-                                deposit_date(lot, false)
-                            )))
-                            .child(muted(if self.tab == Tab::Location {
-                                lot.owner.clone()
+                        Button::new(button_id)
+                            .ghost()
+                            .small()
+                            .icon(if expanded {
+                                IconName::ChevronDown
                             } else {
-                                lot.location.clone()
+                                IconName::ChevronRight
+                            })
+                            .accessibility_label(if expanded {
+                                format!("Replier {label}")
+                            } else {
+                                format!("Déployer {label}")
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.collapsed_groups.remove(&group_key) {
+                                    this.collapsed_groups.insert(group_key.clone());
+                                }
+                                cx.notify();
                             })),
-                    )
-                    .child(self.actions(lot, locked, cx))
-            }))
+                    ),
+            )
+            .when(expanded, |panel| {
+                panel.children(group.lots.iter().map(|lot| {
+                    table_row()
+                        .px_0()
+                        .items_start()
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .child(row_title(lot, pending_rows))
+                                .child(muted(format!(
+                                    "{} · {} · {}",
+                                    lot.quantity_label(),
+                                    quality_label(lot),
+                                    deposit_date(lot, false)
+                                )))
+                                .child(muted(if self.tab == Tab::Location {
+                                    lot.owner.clone()
+                                } else {
+                                    lot.location.clone()
+                                })),
+                        )
+                        .child(self.actions(lot, locked, cx))
+                }))
+            })
     }
 
     fn remove_deposit_row(&mut self, location_id: EntityId, cx: &mut Context<Self>) {
@@ -1142,7 +1276,7 @@ impl Render for Stock {
                     1 => Key::text(material_name(&lot.name)),
                     2 => Key::text(lot.location.as_str()),
                     3 => lot.quality.map_or(Key::Missing, Key::float),
-                    4 => Key::integer(thousandths(lot.scu)),
+                    4 => Key::integer(lot.volume_milli()),
                     5 => Key::time(parse_time(&lot.deposited_at)),
                     _ => unreachable!(),
                 },
@@ -1154,7 +1288,7 @@ impl Render for Stock {
             .iter()
             .filter(|row| row.owned_by(&self.member))
             .count();
-        let total: i128 = lots.iter().map(|row| thousandths(row.scu)).sum();
+        let total: i128 = lots.iter().map(StockLot::volume_milli).sum();
         let groups = if self.tab == Tab::Table {
             Vec::new()
         } else {
@@ -1169,7 +1303,7 @@ impl Render for Stock {
             .gap_3()
             .overflow_y_scroll()
             .child(muted(
-                "Les dépôts de même membre, marchandise, lieu et qualité fusionnent automatiquement.",
+                "Les dépôts de même membre, marchandise, lieu, qualité et unité fusionnent automatiquement.",
             ))
             .children(
                 self.error
@@ -1178,22 +1312,30 @@ impl Render for Stock {
                     .map(|error| data_error("stock-error", error.clone())),
             )
             .children(failed_drafts().map(|(lot, error)| {
+                let expected_unit = lot.unit.unwrap_or_else(|| self.commodity_unit(&lot.commodity_uuid));
+                let fractional_legacy = lot.unit.is_none()
+                    && expected_unit == StockUnit::Pieces && lot.qty.fract() != 0.0;
+                let unit = if fractional_legacy { StockUnit::Scu } else { expected_unit };
                 let prefix = format!(
-                    "{} · {} SCU · {}",
+                    "{} · {} · {}",
                     material_name(&lot.name),
-                    format_quantity(thousandths(lot.scu)),
+                    unit.display(lot.qty),
                     lot.location
                 );
                 let lot = lot.clone();
+                let waiting_for_catalog = lot.unit.is_none() && self.catalog.is_none();
                 card()
                     .child(muted(format!("{prefix} à confirmer · {error}")))
+                    .when(fractional_legacy, |card| {
+                        card.child(muted("Ce brouillon contient une fraction d’unité. Vérifie le volume avant de le renvoyer en SCU."))
+                    })
                     .child(
                         Button::new(format!("stock-retry-{}", lot.id))
                             .ghost()
-                            .label("Réessayer")
-                            .disabled(busy)
+                            .label(if fractional_legacy { "Réessayer en SCU" } else { "Réessayer" })
+                            .disabled(busy || waiting_for_catalog)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.deposit(vec![lot.clone()], cx)
+                                this.retry_deposit(lot.clone(), unit, cx)
                             })),
                     )
             }))
@@ -1354,7 +1496,7 @@ impl Render for Stock {
                                         "Marchandise",
                                         "Lieu",
                                         "Qualité",
-                                        "SCU",
+                                        "Quantité",
                                         "Dernier dépôt",
                                         "Actions",
                                     ]
@@ -1373,7 +1515,7 @@ impl Render for Stock {
                                         row_title(lot, &pending_rows),
                                         lot.location.clone(),
                                         quality_label(lot),
-                                        format_quantity(thousandths(lot.scu)),
+                                        lot.quantity_label(),
                                         deposit_date(lot, true),
                                     ]
                                     .map(|value| table_cell().child(value)),
@@ -1425,15 +1567,11 @@ fn stock_groups<'a>(rows: &[&'a StockLot], tab: Tab) -> Vec<StockGroup<'a>> {
         let group = groups
             .entry(stock_key(label))
             .or_insert_with(|| StockGroup {
-                label: if label.trim().is_empty() {
-                    "Non renseigné".into()
-                } else {
-                    label.clone()
-                },
+                label: label.clone(),
                 total: 0,
                 lots: Vec::new(),
             });
-        group.total += thousandths(row.scu);
+        group.total += row.volume_milli();
         group.lots.push(row);
     }
     let mut groups: Vec<_> = groups.into_values().collect();
@@ -1472,13 +1610,13 @@ fn quality_label(lot: &StockLot) -> String {
 }
 
 fn stock_fields(
+    unit: StockUnit,
     quantity: &Entity<InputState>,
     quality: &Entity<InputState>,
     location: &Entity<InputState>,
     cx: &App,
 ) -> Result<(f64, Option<f64>, String), &'static str> {
-    let scu = parse_stock_quantity(&quantity.read(cx).value())
-        .ok_or("Saisis une quantité positive avec au plus trois décimales.")?;
+    let qty = unit.parse(&quantity.read(cx).value())?;
     let quality_input = quality.read(cx).value();
     let quality = if quality_input.trim().is_empty() {
         None
@@ -1497,7 +1635,7 @@ fn stock_fields(
     if location.is_empty() {
         return Err("Saisis un lieu de stockage.");
     }
-    Ok((scu, quality, location))
+    Ok((qty, quality, location))
 }
 
 #[cfg(all(test, windows))]
@@ -1519,20 +1657,39 @@ mod tests {
     fn run_stock_form_case() {
         let profile = json!({"id": "pilot-1", "handle": "Ada", "display_name": "Ada"});
         let saved_lot = |id, location, note| {
+            let (commodity, name, qty, unit) = if id == "lot-2" {
+                ("feynmaline", "Feynmaline", 99.0, "u")
+            } else {
+                ("gold", "Gold", 1.125, "scu")
+            };
             json!({"ok": true, "item": {
-                "id": id, "owner": "Ada", "owner_id": "pilot-1", "commodity_uuid": "gold",
-                "name": "Gold", "scu": 1.125, "location": location, "note": note
+                "id": id, "owner": "Ada", "owner_id": "pilot-1", "commodity_uuid": commodity,
+                "name": name, "qty": qty, "unit": unit, "location": location, "note": note
             }})
         };
+        let historical = json!({
+            "id": "legacy", "owner": "Ada", "owner_id": "pilot-1",
+            "commodity_uuid": "feynmaline", "name": "Feynmaline",
+            "qty": 99.0, "unit": "u", "location": "Everus", "deposited_at": "2026-01-01T10:00:00Z"
+        });
+        let mut corrected = historical.clone();
+        corrected["qty"] = json!(100.0);
         let (api, server) = fixture(vec![
             json!({"ok": true, "member": profile}),
-            json!({"ok": true, "items": []}),
+            json!({"ok": true, "items": [historical]}),
             json!({"ok": false, "error": "Action inconnue"}),
             saved_lot("lot-1", "Orison", "Note historique"),
             saved_lot("lot-2", "Area18", ""),
             json!({"ok": true, "items": [
                 saved_lot("lot-1", "Orison", "Note historique")["item"],
-                saved_lot("lot-2", "Area18", "")["item"]
+                saved_lot("lot-2", "Area18", "")["item"],
+                historical
+            ]}),
+            json!({"ok": true, "item": {"rows": [corrected], "removed": []}}),
+            json!({"ok": true, "items": [
+                saved_lot("lot-1", "Orison", "Note historique")["item"],
+                saved_lot("lot-2", "Area18", "")["item"],
+                corrected
             ]}),
         ]);
         let member = api.member().map_err(|error| error.message()).unwrap();
@@ -1553,11 +1710,20 @@ mod tests {
                     let view = cx.new(|cx| {
                         let mut view =
                             Stock::new(data.clone(), "stock-form-fixture", member, window, cx);
-                        view.catalog = Some(vec![CommodityId {
-                            uuid: "gold".into(),
-                            name: "Gold".into(),
-                            aliases: vec![],
-                        }]);
+                        view.catalog = Some(vec![
+                            CommodityId {
+                                uuid: "gold".into(),
+                                name: "Gold".into(),
+                                methods: Some(vec!["Ship".into()]),
+                                aliases: vec![],
+                            },
+                            CommodityId {
+                                uuid: "feynmaline".into(),
+                                name: "Feynmaline".into(),
+                                methods: Some(vec!["Ground Vehicle".into()]),
+                                aliases: vec![],
+                            },
+                        ]);
                         view
                     });
                     data.update(cx, |data, cx| data.visit(Some(View::Stock), cx));
@@ -1591,7 +1757,8 @@ mod tests {
                                                 let removed = stock.batch[1].location.entity_id();
                                                 stock.remove_deposit_row(removed, cx);
                                                 stock.add_deposit_row(window, cx);
-                                                let json = r#"[{"cls":"gold","q":0}]"#;
+                                                let json =
+                                                    r#"[{"cls":"feynmaline","q":0,"qty":99}]"#;
                                                 assert!(
                                                     stock
                                                         .import_json(json, " ", window, cx)
@@ -1603,7 +1770,7 @@ mod tests {
                                                 assert_eq!(stock.batch.len(), 2);
                                                 stock.submit_deposits(cx);
                                             }
-                                            3 => check_edit_note(stock, window, cx),
+                                            3 => correct_historical_lot(stock, window, cx),
                                             _ => completed.set(true),
                                         };
                                         step += 1;
@@ -1630,7 +1797,14 @@ mod tests {
         assert_eq!(calls[3]["data"]["quality"], serde_json::Value::Null);
         assert_eq!(calls[4]["data"]["location"], "Area18");
         assert_eq!(calls[4]["data"]["quality"], 0.0);
-        assert_eq!(calls[4]["data"]["scu"], 1.0);
+        assert_eq!(calls[3]["data"]["qty"], 1.125);
+        assert_eq!(calls[3]["data"]["unit"], "scu");
+        assert_eq!(calls[4]["data"]["qty"], 99.0);
+        assert_eq!(calls[4]["data"]["unit"], "u");
+        assert_eq!(calls[6]["action"], "stock_edit");
+        assert_eq!(calls[6]["id"], "legacy");
+        assert_eq!(calls[6]["data"]["qty"], 100.0);
+        assert_eq!(calls[6]["data"]["unit"], "u");
     }
 
     fn enter_incomplete_batch(stock: &mut Stock, window: &mut Window, cx: &mut Context<Stock>) {
@@ -1653,9 +1827,9 @@ mod tests {
         assert!(stock.drafts.is_empty());
     }
 
-    fn check_edit_note(stock: &mut Stock, window: &mut Window, cx: &mut Context<Stock>) {
+    fn correct_historical_lot(stock: &mut Stock, window: &mut Window, cx: &mut Context<Stock>) {
         assert!(stock.batch.is_empty());
-        assert_eq!(stock.rows(cx).len(), 2);
+        assert_eq!(stock.rows(cx).len(), 3);
         let row = stock
             .rows(cx)
             .iter()
@@ -1667,6 +1841,17 @@ mod tests {
             stock.form.as_ref().unwrap().note.read(cx).value(),
             "Note historique"
         );
+        let historical = stock
+            .rows(cx)
+            .iter()
+            .find(|row| row.id == "legacy")
+            .unwrap()
+            .clone();
+        stock.open_form(historical, window, cx);
+        let quantity = stock.form.as_ref().unwrap().quantity.clone();
+        assert_eq!(quantity.read(cx).value(), "99");
+        quantity.update(cx, |input, cx| input.set_value("100", window, cx));
+        stock.submit(cx);
     }
 
     #[test]
@@ -1674,6 +1859,7 @@ mod tests {
         let gold = CommodityId {
             uuid: "gold".into(),
             name: "Gold (Ore)".into(),
+            methods: None,
             aliases: vec!["golderz".into()],
         };
         assert!(gold.matches(" ORE "));

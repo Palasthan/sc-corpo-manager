@@ -1,33 +1,60 @@
-use std::sync::Arc;
+use std::{collections::BTreeSet, io, path::PathBuf, sync::Arc};
 
+use corpo_core::storage::{read_json, write_json};
 use gpui_kit::{
     base::{Disableable, text::TextView},
     component::{
         Placement, WindowExt,
         button::{Button, ButtonVariants},
+        checkbox::Checkbox,
         dialog::Dialog,
         input::{Input, InputEvent, InputState},
-        menu::{DropdownMenu, PopupMenuItem},
     },
     prelude::FluentBuilder,
     *,
 };
 use jiff::{Timestamp, tz::TimeZone};
 use reqwest::Url;
+use serde::{Deserialize, Serialize};
 
 use crate::{
     dashboard::{data_error, muted},
     news_api::{self, Article, Category, Media},
-    theme::{BORDER, HEADING, card, heading},
+    theme::{BORDER, HEADING, Preferences, card, heading},
     vehicles::thumbnail_at,
 };
 
 const TAG_COLUMN_WIDTH: f32 = 96.0;
 const DATE_COLUMN_WIDTH: f32 = 112.0;
 
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+struct NewsSettings {
+    hidden_categories: BTreeSet<String>,
+}
+
+impl NewsSettings {
+    fn path() -> io::Result<PathBuf> {
+        Ok(Preferences::directory()?.join("news-settings.json"))
+    }
+
+    fn shows(&self, category: Category) -> bool {
+        !self.hidden_categories.contains(category.id())
+    }
+
+    fn set_visible(&mut self, category: Category, visible: bool) {
+        if visible {
+            self.hidden_categories.remove(category.id());
+        } else {
+            self.hidden_categories.insert(category.id().to_owned());
+        }
+    }
+}
+
 pub struct News {
     query: Entity<InputState>,
-    category: Option<Category>,
+    settings: NewsSettings,
+    settings_error: Option<String>,
     articles: Vec<Arc<Article>>,
     loading: bool,
     error: Option<String>,
@@ -36,6 +63,11 @@ pub struct News {
 
 impl News {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let settings = NewsSettings::path().and_then(|path| read_json::<NewsSettings>(&path));
+        let settings_error = settings
+            .as_ref()
+            .err()
+            .map(|error| format!("Impossible de lire les filtres News. {error}"));
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Rechercher un titre…"));
         let query_subscription = cx.subscribe(&query, |_, _, event, cx| {
             if matches!(event, InputEvent::Change) {
@@ -44,7 +76,8 @@ impl News {
         });
         Self {
             query,
-            category: None,
+            settings: settings.ok().flatten().unwrap_or_default(),
+            settings_error,
             articles: Vec::new(),
             loading: false,
             error: None,
@@ -78,32 +111,27 @@ impl News {
         cx.notify();
     }
 
-    fn category_menu(&self, cx: &Context<Self>) -> impl IntoElement {
-        let view = cx.weak_entity();
-        let current = self.category;
-        let label = current.map_or("Toutes les catégories", Category::label);
-        Button::new("news-category")
-            .ghost()
-            .dropdown_caret(true)
-            .label(label)
-            .accessibility_label(format!("Catégorie · {label}"))
-            .dropdown_menu(move |mut menu, _, _| {
-                for choice in std::iter::once(None).chain(Category::ALL.into_iter().map(Some)) {
-                    let view = view.clone();
-                    let label = choice.map_or("Toutes les catégories", Category::label);
-                    menu = menu.item(
-                        PopupMenuItem::new(label)
-                            .checked(choice == current)
-                            .on_click(move |_, _, cx| {
-                                let _ = view.update(cx, |this, cx| {
-                                    this.category = choice;
-                                    cx.notify();
-                                });
-                            }),
-                    );
-                }
-                menu
-            })
+    fn category_filters(&self, cx: &Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_3()
+            .children(Category::ALL.into_iter().map(|category| {
+                Checkbox::new(category.id())
+                    .label(category.label())
+                    .checked(self.settings.shows(category))
+                    .on_click(cx.listener(move |this, checked, _, cx| {
+                        this.settings.set_visible(category, *checked);
+                        this.settings_error = NewsSettings::path()
+                            .and_then(|path| write_json(&path, &this.settings))
+                            .err()
+                            .map(|error| {
+                                format!("Impossible d’enregistrer les filtres News. {error}")
+                            });
+                        cx.notify();
+                    }))
+            }))
     }
 }
 
@@ -113,13 +141,15 @@ impl Render for News {
         let visible: Vec<_> = self
             .articles
             .iter()
-            .filter(|article| {
-                self.category
-                    .is_none_or(|category| category == article.category)
-            })
+            .filter(|article| self.settings.shows(article.category))
             .filter(|article| query.is_empty() || article.title.to_lowercase().contains(&query))
             .collect();
-        let empty = if self.articles.is_empty() && self.loading {
+        let empty = if Category::ALL
+            .into_iter()
+            .all(|category| !self.settings.shows(category))
+        {
+            "Aucune catégorie cochée."
+        } else if self.articles.is_empty() && self.loading {
             "Chargement des actualités…"
         } else if self.articles.is_empty() && self.error.is_some() {
             "Actualités indisponibles."
@@ -148,7 +178,6 @@ impl Render for News {
                                 .accessibility_id("news.search"),
                         ),
                     )
-                    .child(self.category_menu(cx))
                     .child(
                         Button::new("news-refresh")
                             .ghost()
@@ -160,6 +189,12 @@ impl Render for News {
                             .disabled(self.loading)
                             .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
                     ),
+            )
+            .child(self.category_filters(cx))
+            .children(
+                self.settings_error
+                    .iter()
+                    .map(|error| data_error("news-settings-error", error.clone())),
             )
             .children(
                 self.error
@@ -662,7 +697,38 @@ fn media_gallery(
 
 #[cfg(test)]
 mod tests {
-    use super::{TimeZone, Timestamp, publication_label};
+    use super::{
+        Category, NewsSettings, TimeZone, Timestamp, publication_label, read_json, write_json,
+    };
+
+    #[test]
+    fn category_visibility_defaults_to_all_and_persists_independent_changes() -> std::io::Result<()>
+    {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path().join("news-settings.json");
+        let mut settings = read_json::<NewsSettings>(&path)?.unwrap_or_default();
+        assert!(
+            Category::ALL
+                .into_iter()
+                .all(|category| settings.shows(category))
+        );
+
+        settings.set_visible(Category::ScLeaks, false);
+        settings.set_visible(Category::EvoMotd, false);
+        write_json(&path, &settings)?;
+
+        let mut reopened = read_json::<NewsSettings>(&path)?.unwrap();
+        assert!(!reopened.shows(Category::ScLeaks));
+        assert!(!reopened.shows(Category::EvoMotd));
+        assert!(reopened.shows(Category::ScNews));
+
+        reopened.set_visible(Category::EvoMotd, true);
+        write_json(&path, &reopened)?;
+        let reopened = read_json::<NewsSettings>(&path)?.unwrap();
+        assert!(reopened.shows(Category::EvoMotd));
+        assert!(!reopened.shows(Category::ScLeaks));
+        Ok(())
+    }
 
     #[test]
     fn publication_labels_use_local_time_and_whole_days_or_weeks() {

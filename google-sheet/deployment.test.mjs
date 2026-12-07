@@ -93,6 +93,7 @@ function deployment(initialRows = []) {
       openById(id) {
         assert.equal(id, 'test-sheet');
         return {
+          getId: () => id,
           getSheetByName(name) {
             sheetReads.push(name);
             return { Blueprints: catalog, corpo }[name];
@@ -133,6 +134,14 @@ function deployment(initialRows = []) {
     setTokens: (tokens) => settings.set('ORGABLUEPRINT_MEMBERS', JSON.stringify(tokens)),
     storedTokens: () => JSON.parse(settings.get('ORGABLUEPRINT_MEMBERS')),
     migrateTokens: () => context.migrateMemberTokensToHashes(),
+    previewStock(commodities) {
+      context.UrlFetchApp = { fetch: () => ({
+        getContentText: () => JSON.stringify({ data: commodities, meta: { last_page: 1 } }),
+      }) };
+      return JSON.parse(JSON.stringify(context.previewStockQuantityMigration()));
+    },
+    stockOverrides: (overrides) => settings.set('CORPO_STOCK_MIGRATION_OVERRIDES', JSON.stringify(overrides)),
+    applyStockMigration: () => context.applyStockQuantityMigration(),
     catalogAdministration() {
       context.onOpen();
       context.setupBlueprintCatalog();
@@ -535,11 +544,62 @@ test('Tricount preserves the last aUEC across settlements above the safe integer
   assert.deepEqual(ledger().receipts.map((receipt) => receipt.amount), [max, 2]);
 });
 
+test('stock migration keeps the original numbers, requires reviewed exceptions and preserves receipts', () => {
+  const requestId = 'st_00000000-0000-4000-8000-000000000001';
+  const row = (id, commodity, scu, deposits = []) => ['stock', id, JSON.stringify({
+    owner: 'Aurore', owner_id: 'u_aurore', commodity_uuid: commodity, name: commodity,
+    location: 'Orison', quality: 245, scu, _deposits: deposits,
+  })];
+  const { post, previewStock, stockOverrides, applyStockMigration } = deployment([
+    row('gem', 'feynmaline', 99, [requestId]),
+    row('ore', 'iron', 1.125),
+    row('fraction', 'feynmaline', 0.125),
+    row('unknown', 'archived', 2),
+  ]);
+  const wiki = [
+    { uuid: 'feynmaline', methods: ['Ground Vehicle'] },
+    { uuid: 'iron', methods: ['FPS', 'Ship'] },
+  ];
+  assert.equal(post({ action: 'list_many', token: legacyToken, tables: ['stock'] }).code, 'stock_migration_required');
+  const draft = previewStock(wiki);
+  assert.deepEqual(draft.unknown, ['archived']);
+  assert.deepEqual(draft.exceptions.map(({ id }) => id), ['fraction']);
+  assert.throws(applyStockMigration, /aperçu sans exception/);
+  stockOverrides({ fraction: { qty: 0.125, unit: 'scu' } });
+  assert.equal(previewStock(wiki).exceptions.length, 0);
+  stockOverrides({ fraction: { qty: 125, unit: 'u' } });
+  assert.throws(applyStockMigration, /ont changé/);
+  stockOverrides({ fraction: { qty: 0.125, unit: 'scu' } });
+  assert.equal(applyStockMigration(), 4);
+  assert.equal(applyStockMigration(), 0);
+  const items = post({ action: 'list', token: legacyToken, table: 'stock' }).items;
+  assert.deepEqual(items.map(({ id, qty, unit }) => [id, qty, unit]), [
+    ['gem', 99, 'u'], ['ore', 1.125, 'scu'], ['fraction', 0.125, 'scu'], ['unknown', 2, 'scu'],
+  ]);
+  assert.ok(items.every((item) => !Object.hasOwn(item, 'scu')));
+  const deposit = { action: 'stock_deposit', token: legacyToken, requestId, data: {
+    commodity_uuid: 'feynmaline', name: 'Feynmaline', location: 'Orison', quality: 245, qty: 99, unit: 'u',
+  } };
+  assert.equal(post(deposit).item.qty, 99);
+  deposit.requestId = 'st_00000000-0000-4000-8000-000000000002';
+  deposit.data.qty = 1.5;
+  assert.equal(post(deposit).ok, false);
+  deposit.data.qty = 1;
+  assert.equal(post(deposit).item.qty, 100);
+  deposit.requestId = 'st_00000000-0000-4000-8000-000000000003';
+  deposit.data.unit = 'scu';
+  deposit.data.qty = 0.125;
+  assert.equal(post(deposit).item.qty, 0.25);
+  deposit.requestId = 'st_00000000-0000-4000-8000-000000000004';
+  assert.equal(post({ ...deposit, data: { ...deposit.data, qty: undefined, unit: undefined, scu: 1 } }).ok, false);
+  assert.equal(post({ action: 'stock_move', token: legacyToken, ids: ['gem'], location: 'Area18' }).code, 'stock_client_outdated');
+});
+
 test('stock deposits merge per authenticated owner, retain thousandths, and survive retries', () => {
   const { post, corpoReads } = deployment();
   const deposit = (token, requestId, extra = {}) => post({
     action: 'stock_deposit', token, requestId: `st_${requestId}`,
-    data: { owner: 'Ignored', commodity_uuid: 'gold-id', name: 'Gold', location: 'Orison', quality: 245, scu: 0.123, ...extra },
+    data: { owner: 'Ignored', commodity_uuid: 'gold-id', name: 'Gold', location: 'Orison', quality: 245, unit: 'scu', qty: 0.123, ...extra },
   });
   const first = '12345678-0000-0000-0000-000000000001';
   const second = '12345678-0000-0000-0000-000000000002';
@@ -549,30 +609,30 @@ test('stock deposits merge per authenticated owner, retain thousandths, and surv
   const firstSaved = deposit(legacyToken, first);
   assert.equal(corpoReads() - reads, 1);
   assert.equal(firstSaved.item.owner, 'Aurore');
-  assert.equal(firstSaved.item.scu, 0.123);
+  assert.equal(firstSaved.item.qty, 0.123);
   assert.equal(firstSaved.item._deposits, undefined);
-  const merged = deposit(legacyToken, second, { location: '  ORISON  ', scu: 0.002 });
+  const merged = deposit(legacyToken, second, { location: '  ORISON  ', qty: 0.002 });
   assert.equal(merged.item.id, firstSaved.item.id);
-  assert.equal(merged.item.scu, 0.125);
-  assert.equal(deposit(legacyToken, first).item.scu, 0.125);
+  assert.equal(merged.item.qty, 0.125);
+  assert.equal(deposit(legacyToken, first).item.qty, 0.125);
   assert.equal(deposit(secondToken, first).item.owner, 'Boreal');
-  assert.equal(deposit(secondToken, first).item.scu, 0.123);
-  assert.equal(deposit(legacyToken, third, { quality: 246 }).item.scu, 0.123);
-  assert.equal(deposit(legacyToken, fourth, { scu: 0.0001 }).ok, false);
+  assert.equal(deposit(secondToken, first).item.qty, 0.123);
+  assert.equal(deposit(legacyToken, third, { quality: 246 }).item.qty, 0.123);
+  assert.equal(deposit(legacyToken, fourth, { qty: 0.0001 }).ok, false);
   assert.equal(post({ action: 'list', token: legacyToken, table: 'stock' }).items.length, 3);
   assert.equal(post({ action: 'upsert', token: legacyToken, table: 'stock', id: merged.item.id,
-    data: { scu: 0 } }).error, 'Action inconnue');
-  assert.equal(post({ action: 'del', token: secondToken, table: 'stock', id: merged.item.id }).ok, false);
-  assert.equal(post({ action: 'del', token: legacyToken, table: 'stock', id: merged.item.id }).ok, true);
+    data: { qty: 0 } }).error, 'Action inconnue');
+  assert.equal(post({ action: 'del', stockQuantityVersion: 1, token: secondToken, table: 'stock', id: merged.item.id }).ok, false);
+  assert.equal(post({ action: 'del', stockQuantityVersion: 1, token: legacyToken, table: 'stock', id: merged.item.id }).ok, true);
   assert.equal(deposit(legacyToken, first).item, null);
   assert.equal(post({ action: 'list', token: legacyToken, table: 'stock' }).items.length, 2);
 });
 
 test('stock deposit batches share a read and lock, accumulate in order and retain per-row results', () => {
   const { post, corpoReads, lockAttempts, failAtWrite } = deployment();
-  const row = (index, scu) => ({
+  const row = (index, qty) => ({
     requestId: 'st_018ee8fa-12f1-4317-a711-4a6cfa21300' + index,
-    data: { commodity_uuid: 'gold', name: 'Gold', location: 'Orison', scu },
+    data: { commodity_uuid: 'gold', name: 'Gold', location: 'Orison', qty, unit: 'scu' },
   });
   const single = (deposit) => post({ action: 'stock_deposit', token: legacyToken, ...deposit });
   const batch = (...deposits) => post({ action: 'stock_deposit_many', token: legacyToken, deposits });
@@ -589,12 +649,12 @@ test('stock deposit batches share a read and lock, accumulate in order and retai
   assert.deepEqual(result.results.map((entry) => entry.ok), [true, false, true]);
   const id = result.results[0].item.id;
   assert.equal(result.results[2].item.id, id);
-  assert.equal(result.results[2].item.scu, 0.125);
+  assert.equal(result.results[2].item.qty, 0.125);
   const replay = single(first);
   assert.deepEqual(Object.keys(replay).sort(), ['item', 'ok']);
-  assert.equal(replay.item.scu, 0.125);
-  assert.equal(single(third).item.scu, 0.126);
-  assert.equal(batch(third).results[0].item.scu, 0.126);
+  assert.equal(replay.item.qty, 0.125);
+  assert.equal(single(third).item.qty, 0.126);
+  assert.equal(batch(third).results[0].item.qty, 0.126);
 
   const fourth = row(5, 0.005);
   const fifth = row(6, 0.006);
@@ -602,8 +662,8 @@ test('stock deposit batches share a read and lock, accumulate in order and retai
   assert.equal(batch(fourth, fifth).ok, false);
   failAtWrite(-1);
   const retried = batch(fourth, fifth).results;
-  assert.deepEqual(retried.map((entry) => entry.item.scu), [0.131, 0.137]);
-  assert.equal(post({ action: 'del', table: 'stock', token: legacyToken, id }).ok, true);
+  assert.deepEqual(retried.map((entry) => entry.item.qty), [0.131, 0.137]);
+  assert.equal(post({ action: 'del', stockQuantityVersion: 1, table: 'stock', token: legacyToken, id }).ok, true);
   assert.deepEqual(batch(fifth).results[0], { requestId: fifth.requestId, ok: true, item: null, removedId: id });
   assert.equal(batch().ok, false);
 });
@@ -613,32 +673,32 @@ test('stock edits and moves merge quantities and preserve the replay receipts of
   const deposits = ['018ee8fa-12f1-4317-a711-4a6cfa213001', '018ee8fa-12f1-4317-a711-4a6cfa213002'];
   const deposit = (index, location) => post({
     action: 'stock_deposit', token: legacyToken, requestId: 'st_' + deposits[index],
-    data: { commodity_uuid: 'gold', name: 'Gold', location, quality: 245, scu: 1.125 },
+    data: { commodity_uuid: 'gold', name: 'Gold', location, quality: 245, unit: 'scu', qty: 1.125 },
   }).item;
   const source = deposit(0, 'Orison');
   const target = deposit(1, 'Area18');
-  const move = { action: 'stock_move', ids: [source.id], location: ' AREA18 ' };
+  const move = { action: 'stock_move', stockQuantityVersion: 1, ids: [source.id], location: ' AREA18 ' };
   assert.equal(post({ ...move, token: secondToken }).ok, false);
   const moved = post({ ...move, token: legacyToken });
   assert.equal(moved.ok, true);
   assert.equal(moved.item.rows[0].id, target.id);
-  assert.equal(moved.item.rows[0].scu, 2.25);
+  assert.equal(moved.item.rows[0].qty, 2.25);
   assert.deepEqual(moved.item.removed, [source.id]);
   assert.deepEqual(post({ ...move, token: legacyToken }).item, { rows: [], removed: [source.id] });
   assert.equal(deposit(0, 'Orison').id, target.id);
-  assert.equal(deposit(1, 'Area18').scu, 2.25);
+  assert.equal(deposit(1, 'Area18').qty, 2.25);
 
   const entry = moved.item.rows[0];
   const edit = {
     action: 'stock_edit', token: legacyToken, id: entry.id, expectedDeposit: entry.deposited_at,
-    data: { ...entry, note: 'Transféré', scu: 2.35 },
+    data: { ...entry, note: 'Transféré', qty: 2.35 },
   };
   const edited = post(edit);
   assert.equal(edited.ok, true);
-  assert.equal(edited.item.rows[0].scu, 2.35);
-  assert.equal(post(edit).item.rows[0].scu, 2.35);
-  assert.equal(post({ ...edit, expectedDeposit: 'ancien', data: { ...edit.data, scu: 1 } }).code, 'stock_changed');
-  assert.equal(deposit(0, 'Orison').scu, 2.35);
+  assert.equal(edited.item.rows[0].qty, 2.35);
+  assert.equal(post(edit).item.rows[0].qty, 2.35);
+  assert.equal(post({ ...edit, expectedDeposit: 'ancien', data: { ...edit.data, qty: 1 } }).code, 'stock_changed');
+  assert.equal(deposit(0, 'Orison').qty, 2.35);
   assert.equal(post({ action: 'list', table: 'stock', token: legacyToken }).items.length, 1);
 });
 

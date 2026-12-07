@@ -26,13 +26,16 @@ impl Category {
     ];
 
     fn from_id(id: &str) -> Option<Self> {
-        match id {
-            "sc-motd" => Some(Self::ScMotd),
-            "evo-motd" => Some(Self::EvoMotd),
-            "patch-news" => Some(Self::PatchNews),
-            "sc-news" => Some(Self::ScNews),
-            "sc-leaks" => Some(Self::ScLeaks),
-            _ => None,
+        Self::ALL.into_iter().find(|category| category.id() == id)
+    }
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::ScMotd => "sc-motd",
+            Self::EvoMotd => "evo-motd",
+            Self::PatchNews => "patch-news",
+            Self::ScNews => "sc-news",
+            Self::ScLeaks => "sc-leaks",
         }
     }
 

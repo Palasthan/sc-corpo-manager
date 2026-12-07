@@ -45,6 +45,26 @@ publie une **nouvelle version du déploiement existant** pour
 conserver son URL `/exec`. Utilise l’exécution sous le compte du propriétaire et l’accès
 **Tout le monde** si le compte le permet.
 
+#### Migrer les quantités de Stockage
+
+Teste la procédure sur une copie du classeur et vérifie que
+`ORGABLUEPRINT_SPREADSHEET_ID` pointe sur cette copie. Lors de la bascule en production,
+sauvegarde le classeur et interromps les écritures Stockage de l’ancien déploiement.
+
+1. Dans l’éditeur Apps Script, exécute `previewStockQuantityMigration`. Le journal
+   affiche les comptes par unité, les identifiants absents du Wiki qui restent en
+   SCU et les lots à examiner. La valeur de l’ancien champ `scu` est reprise
+   telle quelle dans `qty`.
+2. Pour chaque lot à examiner, confirme sa quantité et son unité dans la
+   propriété de script `CORPO_STOCK_MIGRATION_OVERRIDES`. Le format est
+   `{"id_du_lot":{"qty":0.125,"unit":"scu"}}`. Relance l’aperçu après chaque
+   modification de cette propriété.
+3. Après avoir vérifié un aperçu sans exception, exécute `applyStockQuantityMigration`.
+   Si les lots concernés ou les corrections ont changé depuis l’aperçu, refais-le.
+   Une nouvelle exécution après une migration réussie ne réécrit aucune ligne.
+4. Publie le nouveau déploiement à la même URL `/exec` et reprends les écritures
+   avec les clients mis à jour.
+
 #### Convertir les jetons déjà distribués
 
 Publie d’abord une nouvelle version avec `CorpoConfig.gs`, en conservant

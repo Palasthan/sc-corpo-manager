@@ -9,6 +9,7 @@ use crate::wiki;
 pub struct CommodityId {
     pub uuid: String,
     pub name: String,
+    pub methods: Option<Vec<String>>,
     #[serde(skip)]
     pub aliases: Vec<String>,
 }

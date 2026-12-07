@@ -50,7 +50,6 @@ enum Filter {
 struct Draft {
     lot: StockLot,
     error: Option<String>,
-    restored: bool,
 }
 
 struct Form {
@@ -186,7 +185,6 @@ impl Stock {
                     lots.into_iter()
                         .map(|lot| Draft {
                             lot,
-                            restored: true,
                             error: Some("Confirmation du dépôt en attente.".into()),
                         })
                         .collect(),
@@ -566,11 +564,12 @@ impl Stock {
                 }
             })
             .collect();
-        self.drafts.extend(pending.iter().cloned().map(|lot| Draft {
-            lot,
-            error: None,
-            restored: false,
-        }));
+        self.drafts.extend(
+            pending
+                .iter()
+                .cloned()
+                .map(|lot| Draft { lot, error: None }),
+        );
         self.deposit(pending, cx);
         cx.notify();
     }
@@ -618,7 +617,6 @@ impl Stock {
                                     Some(Ok(())) => false,
                                     Some(Err(error)) => {
                                         draft.error = Some(error.clone());
-                                        draft.restored = true;
                                         true
                                     }
                                     None => true,
@@ -1075,21 +1073,20 @@ impl Render for Stock {
         let data = self.data.read(cx);
         let busy = data.reading || data.saving;
         let locked = busy || !self.drafts.is_empty();
+        let depositing = self.drafts.iter().any(|draft| draft.error.is_none());
+        let failed_drafts = || {
+            self.drafts
+                .iter()
+                .filter_map(|draft| Some((&draft.lot, draft.error.as_deref()?)))
+        };
         let mut lots = self.rows(cx).to_vec();
         let mut pending_rows = BTreeSet::new();
-        for draft in &self.drafts {
-            if let Some(row) = lots
-                .iter_mut()
-                .find(|row| row.same_deposit(&draft.lot, &self.member))
-            {
+        for (lot, _) in failed_drafts() {
+            if let Some(row) = lots.iter().find(|row| row.same_deposit(lot, &self.member)) {
                 pending_rows.insert(row.id.clone());
-                if !draft.restored && data.saving {
-                    row.scu = (thousandths(row.scu) + thousandths(draft.lot.scu)) as f64 / 1_000.0;
-                    row.deposited_at.clone_from(&draft.lot.deposited_at);
-                }
             } else {
-                pending_rows.insert(draft.lot.id.clone());
-                lots.insert(0, draft.lot.clone());
+                pending_rows.insert(lot.id.clone());
+                lots.insert(0, lot.clone());
             }
         }
         let mut filtered = self.filtered(&lots, cx);
@@ -1126,7 +1123,7 @@ impl Render for Stock {
         } else {
             2
         };
-        div()
+        let stock = div()
             .id("stock-scroll")
             .flex()
             .flex_col()
@@ -1143,28 +1140,25 @@ impl Render for Stock {
                     .or(data.error.as_ref())
                     .map(|error| data_error("stock-error", error.clone())),
             )
-            .children(self.drafts.iter().map(|draft| {
+            .children(failed_drafts().map(|(lot, error)| {
                 let prefix = format!(
                     "{} · {} SCU · {}",
-                    material_name(&draft.lot.name),
-                    format_quantity(thousandths(draft.lot.scu)),
-                    draft.lot.location
+                    material_name(&lot.name),
+                    format_quantity(thousandths(lot.scu)),
+                    lot.location
                 );
-                let lot = draft.lot.clone();
-                match &draft.error {
-                    Some(error) => card()
-                        .child(muted(format!("{prefix} à confirmer · {error}")))
-                        .child(
-                            Button::new(format!("stock-retry-{}", lot.id))
-                                .ghost()
-                                .label("Réessayer")
-                                .disabled(busy)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.deposit(vec![lot.clone()], cx)
-                                })),
-                        ),
-                    None => card().child(muted(format!("{prefix} en cours d’enregistrement…"))),
-                }
+                let lot = lot.clone();
+                card()
+                    .child(muted(format!("{prefix} à confirmer · {error}")))
+                    .child(
+                        Button::new(format!("stock-retry-{}", lot.id))
+                            .ghost()
+                            .label("Réessayer")
+                            .disabled(busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.deposit(vec![lot.clone()], cx)
+                            })),
+                    )
             }))
             .child(
                 div().flex().gap_3().children(
@@ -1397,13 +1391,23 @@ impl Render for Stock {
                             }))
                     }))
             }))
-            .when(filtered.is_empty(), |view| {
+            .when(filtered.is_empty() && !depositing, |view| {
                 view.child(muted(if data.reading {
                     "Chargement des lots…"
                 } else {
                     "Aucun lot."
                 }))
+            });
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .gap_3()
+            .when(depositing, |view| {
+                view.child(card().child(muted("Enregistrement des lots…")))
             })
+            .child(stock)
     }
 }
 

@@ -18,8 +18,6 @@ pub(crate) enum Table {
     Expenses,
     RefineryDone,
     RefineryCatalog,
-    Mining,
-    Routes,
     CorpoBlueprints,
     WikiBlueprints,
     Diagnostics,

@@ -58,7 +58,7 @@ fn renders_every_tab_with_an_authenticated_session() {
             });
             let executor = cx.background_executor().clone();
             cx.spawn(async move |cx| {
-                for (page, label, _) in Page::DOCK {
+                for (page, label, _) in Page::dock_entries() {
                     executor.timer(Duration::from_millis(250)).await;
                     cx.update(|cx| {
                         cx.update_window(window, |_, window, cx| {
@@ -66,6 +66,11 @@ fn renders_every_tab_with_an_authenticated_session() {
                                 assert!(shell.corporation.is_some(), "Lost the session on {label}");
                                 if page == Page::Hangar {
                                     shell.hangar_member = Some("pilot-2".into());
+                                    if !Page::REFINERY_ENABLED {
+                                        shell.navigate(Page::Refinery, window, cx);
+                                        assert!(shell.page != Page::Refinery);
+                                        assert!(shell.refinery.is_none());
+                                    }
                                 }
                                 shell.navigate(page, window, cx);
                                 assert!(shell.page == page, "Could not open {label}");

@@ -259,11 +259,7 @@ pub fn sale_prices() -> Result<(Option<f64>, Option<f64>), String> {
         };
         (recover(rmc.join()), recover(cm.join()))
     });
-    let best = |market: &crate::market::Market| {
-        market
-            .best_sell()
-            .map(|terminal| terminal.price_buy.round())
-    };
+    let best = |market: &crate::market::Market| market.best_sell_price().map(f64::round);
     let rmc_price = rmc.as_ref().ok().and_then(best);
     let cm_price = cm.as_ref().ok().and_then(best);
     if rmc_price.is_none() && cm_price.is_none() {

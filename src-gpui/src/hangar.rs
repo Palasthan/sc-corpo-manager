@@ -325,13 +325,18 @@ fn panel_header(title: String, button: &'static str, page: Page, cx: &Context<Sh
         .justify_between()
         .gap_2()
         .child(heading(title).min_w_0())
-        .child(
-            Button::new(format!("hangar-nav-{button}"))
-                .ghost()
-                .label(button)
-                .flex_shrink_0()
-                .on_click(cx.listener(move |this, _, window, cx| this.navigate(page, window, cx))),
-        )
+        // Le résumé des dépôts reste consultable lorsque la page Fonderie est masquée.
+        .when(page.is_available(), |header| {
+            header.child(
+                Button::new(format!("hangar-nav-{button}"))
+                    .ghost()
+                    .label(button)
+                    .flex_shrink_0()
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.navigate(page, window, cx)),
+                    ),
+            )
+        })
 }
 
 fn summary_panel<T>(

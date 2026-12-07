@@ -255,7 +255,7 @@ impl Stock {
         self.catalog_loading = true;
         self.catalog_error = None;
         let request = cx.background_spawn(async {
-            let mut rows = list_commodity_ids(&wiki_client()?, None)?;
+            let mut rows = list_commodity_ids(&wiki_client()?)?;
             let names: Vec<_> = rows.iter().map(|row| row.name.as_str()).collect();
             let aliases = corpo_core::commodity_labels::commodity_aliases(&names);
             for (row, aliases) in rows.iter_mut().zip(aliases) {

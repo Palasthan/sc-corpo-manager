@@ -13,7 +13,6 @@ mod connection;
 mod corporation;
 mod dashboard;
 mod diagnostics;
-mod economy;
 mod expense_queue;
 mod expenses;
 mod fleet;
@@ -58,7 +57,6 @@ use crate::{
     blueprints::Catalog,
     connection::Connection,
     corporation::{Corporation, View},
-    economy::Economy,
     fleet::Fleet,
     news::News,
     planning::Planning,
@@ -79,7 +77,6 @@ enum Page {
     Planning,
     Tricount,
     Refinery,
-    Economy,
     Stock,
     News,
     Salvage,
@@ -88,7 +85,11 @@ enum Page {
 }
 
 impl Page {
-    const DOCK: [(Self, &'static str, &'static str); 13] = [
+    // Basculer à true pour rétablir les accès à la Fonderie dans l’interface.
+    // La page reste déclarée pour conserver son titre et son implémentation.
+    const REFINERY_ENABLED: bool = false;
+
+    const DOCK: [(Self, &'static str, &'static str); 12] = [
         (Self::Hangar, "Mon hangar", "⌂"),
         (Self::Dashboard, "Tableau de bord", "◈"),
         (Self::Members, "Membres", "◉"),
@@ -96,13 +97,22 @@ impl Page {
         (Self::Planning, "Planning", "▦"),
         (Self::Tricount, "Tricount", "¤"),
         (Self::Refinery, "Fonderie", "⚒"),
-        (Self::Economy, "Économie", "⇄"),
         (Self::Stock, "Stockage", "▤"),
         (Self::News, "News", "✧"),
         (Self::Salvage, "Salvage", "♻"),
         (Self::Blueprints, "Blueprints", "⌬"),
         (Self::Settings, "Paramètres", "⚙"),
     ];
+
+    fn is_available(self) -> bool {
+        self != Self::Refinery || Self::REFINERY_ENABLED
+    }
+
+    fn dock_entries() -> impl Iterator<Item = (Self, &'static str, &'static str)> {
+        Self::DOCK
+            .into_iter()
+            .filter(|(page, _, _)| page.is_available())
+    }
 
     fn title(self) -> &'static str {
         Self::DOCK
@@ -153,7 +163,6 @@ struct Shell {
     news: Option<Entity<News>>,
     tricount: Option<Entity<Tricount>>,
     refinery: Option<Entity<Refinery>>,
-    economy: Option<Entity<Economy>>,
     stock: Option<Entity<Stock>>,
     salvage: Option<Entity<Salvage>>,
     hangar_member: Option<String>,
@@ -209,7 +218,6 @@ impl Shell {
             news: None,
             tricount: None,
             refinery: None,
-            economy: None,
             stock: None,
             salvage: None,
             hangar_member: None,
@@ -335,7 +343,6 @@ impl Shell {
                 self.news = None;
                 self.tricount = None;
                 self.refinery = None;
-                self.economy = None;
                 self.stock = None;
                 self.salvage = None;
                 self.hangar_member = None;
@@ -391,7 +398,6 @@ impl Shell {
             self.news = None;
             self.tricount = None;
             self.refinery = None;
-            self.economy = None;
             self.stock = None;
             self.salvage = None;
             self.hangar_member = None;
@@ -403,7 +409,8 @@ impl Shell {
     }
 
     fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        if page == self.page {
+        // Bloque aussi les accès directs aux pages masquées, hors du dock.
+        if page == self.page || !page.is_available() {
             return;
         }
         if self.page.has_sheet() {
@@ -458,12 +465,6 @@ impl Shell {
         } else {
             None
         };
-        if page == Page::Economy {
-            let economy = self
-                .economy
-                .get_or_insert_with(|| cx.new(|cx| Economy::new(window, cx)));
-            economy.update(cx, |this, cx| this.open(window, cx));
-        }
         if let Some(data) = &self.corporation
             && let Some(member) = self.account.read(cx).member().cloned()
         {
@@ -523,10 +524,9 @@ impl Shell {
             .bg(rgba(0x101c37e6))
             .shadow_lg()
             .children(
-                Page::DOCK
-                    .iter()
+                Page::dock_entries()
                     .enumerate()
-                    .map(|(index, &(page, label, icon))| {
+                    .map(|(index, (page, label, icon))| {
                         let active = self.page == page;
                         let distance = self.hovered.map(|hovered| hovered.abs_diff(index));
                         let icon_size = match distance {
@@ -683,10 +683,6 @@ impl Shell {
                         .into_any_element()
                 },
                 |refinery| refinery.clone().into_any_element(),
-            ),
-            Page::Economy => self.economy.as_ref().map_or_else(
-                || card().child("Chargement de l’économie…").into_any_element(),
-                |economy| economy.clone().into_any_element(),
             ),
             Page::Stock => self.stock.as_ref().map_or_else(
                 || card().child("Chargement du stockage…").into_any_element(),

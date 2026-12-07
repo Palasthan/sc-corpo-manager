@@ -149,8 +149,6 @@ Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
   le membre qui l’a envoyé confirme. Tout membre connecté peut valider un virement entre deux
   joueurs externes. L’historique se déploie sous **Règlements reçus**.
 - **Fonderie** suit les dépôts, l’heure de fin, la quantité estimée et la récupération du produit.
-  Les réglages servent aussi aux calculs de minage dans **Économie**. Cet onglet charge les prix
-  UEX depuis le Wiki et calcule les routes commerciales selon la capacité de soute.
 - **Stockage** gère les dépôts du membre connecté, les lots par lieu et le déplacement de plusieurs
   lots filtrés. Les quantités de lots identiques s’additionnent au millième.
 - **Salvage** suit les sessions, l’équipage, les volumes, la vente, le partage et les estimations UEX.

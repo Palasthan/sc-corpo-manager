@@ -28,9 +28,9 @@ use crate::{
 };
 
 #[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
-pub struct RefineryDefaults {
-    pub yield_pct: f64,
-    pub min_per_scu: f64,
+struct RefineryDefaults {
+    yield_pct: f64,
+    min_per_scu: f64,
 }
 
 impl Default for RefineryDefaults {
@@ -43,7 +43,7 @@ impl Default for RefineryDefaults {
 }
 
 impl RefineryDefaults {
-    pub fn load() -> std::io::Result<Option<Self>> {
+    fn load() -> std::io::Result<Option<Self>> {
         Preferences::directory()
             .and_then(|folder| read_json(&folder.join("refinery-settings.json")))
     }

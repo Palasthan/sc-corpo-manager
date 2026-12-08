@@ -12,8 +12,11 @@ if errorlevel 1 (
 
 if /i "%~1"=="dev" goto :dev
 if /i "%~1"=="gpui" goto :dev
+if /i "%~1"=="release-rust-only" goto :releaseRust
 powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0packaging\build-ocr.ps1" -Configuration release
 if errorlevel 1 goto :ocrFailed
+
+:releaseRust
 cargo build --release --locked --manifest-path src-gpui\Cargo.toml
 set "RESULT=%errorlevel%"
 if "%RESULT%"=="0" echo Executable : "%CD%\src-gpui\target\release\corpo-manager.exe"

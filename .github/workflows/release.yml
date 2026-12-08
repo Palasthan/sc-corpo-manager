@@ -53,7 +53,9 @@ jobs:
         run: ./packaging/build-ocr.ps1 -Configuration release -Test -PythonExecutable $env:OCR_PYTHON_EXECUTABLE
       - name: Build installer
         shell: pwsh
-        run: ./packaging/build-installer.ps1
+        env:
+          OCR_PYTHON_EXECUTABLE: ${{ steps.setup-python.outputs.python-path }}
+        run: ./packaging/build-installer.ps1 -PythonExecutable $env:OCR_PYTHON_EXECUTABLE
       - name: Smoke test the installed Windows package
         shell: pwsh
         env:

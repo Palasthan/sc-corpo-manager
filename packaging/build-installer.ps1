@@ -1,3 +1,7 @@
+param(
+    [string]$PythonExecutable = 'python'
+)
+
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $output = Join-Path $root 'src-gpui/target/distribution'
@@ -28,7 +32,8 @@ $originalFlags = $env:CARGO_ENCODED_RUSTFLAGS
 # Link the Visual C++ runtime into the application for standard-user installs.
 $env:CARGO_ENCODED_RUSTFLAGS = @('-C', 'target-feature=+crt-static') -join [char]31
 try {
-    & (Join-Path $root 'build-exe.cmd')
+    & (Join-Path $PSScriptRoot 'build-ocr.ps1') -Configuration release -PythonExecutable $PythonExecutable
+    & (Join-Path $root 'build-exe.cmd') release-rust-only
     if ($LASTEXITCODE -ne 0) { throw 'Échec de la compilation de Corpo Manager.' }
 }
 finally {

@@ -1,5 +1,6 @@
 // API de Corpo Manager.
 const SHEET = 'corpo';
+const OPERATION_MESSAGES = 'operation_messages';
 const WISHLIST_BP = 'wishlist_bp';
 const CORPO_TABLES = new Set(['members', 'ships', 'operations', 'participants', 'expenses', 'refinery', 'stock', 'salvage', WISHLIST_BP]);
 const CREATE_ONLY_TABLES = new Set(['ships', 'expenses', 'refinery', 'salvage']);
@@ -128,6 +129,12 @@ function handleCorpoRequest(body, book, sheet, rows, member, tokens) {
     return { ok: false, code: 'stock_client_outdated', error: 'Mets à jour Corpo Manager pour modifier le stock.' };
   }
   switch (action) {
+    case 'message_counts':
+    case 'message_list':
+    case 'message_send':
+    case 'message_edit':
+    case 'message_delete':
+      return operationDiscussion(body, book, rows, member);
     case 'operation_create':
       return createCorpoOperation(body, sheet, rows, member, tokens);
     case 'participation_change':
@@ -230,6 +237,7 @@ function handleCorpoRequest(body, book, sheet, rows, member, tokens) {
         if (table === 'stock' && previous.data._deposits?.length) {
           writeCorpoRow(sheet, 'stock_receipts', id, { owner_id: member.id, _deposits: previous.data._deposits }, previous);
         } else {
+          if (table === 'operations') removeOperationMessages(book, id);
           sheet.deleteRow(previous.row);
         }
       }
@@ -238,6 +246,89 @@ function handleCorpoRequest(body, book, sheet, rows, member, tokens) {
     default:
       return { ok: false, error: 'Action inconnue' };
   }
+}
+
+function messageRows(sheet, columns) {
+  const count = sheet ? sheet.getLastRow() - 1 : 0;
+  return count > 0 ? sheet.getRange(2, 1, count, columns).getValues() : [];
+}
+
+function removeOperationMessages(book, id) {
+  const sheet = book.getSheetByName(OPERATION_MESSAGES);
+  const keys = messageRows(sheet, 1);
+  for (let i = keys.length - 1; i >= 0; i--) {
+    if (keys[i][0] === id) sheet.deleteRow(i + 2);
+  }
+}
+
+function operationDiscussion(body, book, rows, member) {
+  const sheet = book.getSheetByName(OPERATION_MESSAGES);
+  const operations = new Map(rows.filter(r => r.table === 'operations').map(r => [r.id, r.data]));
+  if (body.action === 'message_counts') {
+    if (!Array.isArray(body.operations)) return { ok: false, error: 'Opérations invalides.' };
+    const counts = new Map(body.operations.filter(id => operations.has(id)).map(id => [id, 0]));
+    for (const [id, visible] of messageRows(sheet, 2)) {
+      if (visible && counts.has(id)) counts.set(id, counts.get(id) + 1);
+    }
+    return { ok: true, item: Object.fromEntries(counts) };
+  }
+  const operation = operations.get(body.operation_id);
+  if (!operation) return { ok: false, code: 'operation_missing', error: 'Opération introuvable.' };
+  const messages = messageRows(sheet, 4).map(([op, visible, id, json], i) => ({ op, visible, id, json, row: i + 2 }))
+    .filter(row => row.op === body.operation_id);
+  if (body.action !== 'message_list') {
+    const result = writeOperationMessage(body, book, sheet, messages, member, operation);
+    if (!result.ok) return result;
+  }
+  const anchor = body.from && messages.findIndex(row => row.id === body.from);
+  const before = Number.isInteger(anchor) && anchor >= 0
+    ? messages.slice(0, anchor).filter(row => row.visible).length : null;
+  const visible = messages.filter(row => row.visible);
+  const start = Math.max(0, before === null ? visible.length - 50 : before - (body.older ? 50 : 0));
+  return { ok: true, item: { count: visible.length, older: start > 0,
+    messages: visible.slice(start).map(row => JSON.parse(row.json)) } };
+}
+
+function writeOperationMessage(body, book, sheet, messages, member, operation) {
+  if (typeof body.id !== 'string' || !/^msg_[0-9a-f-]{36}$/.test(body.id)) return { ok: false, error: 'Identifiant invalide.' };
+  const sending = body.action === 'message_send';
+  const deleting = body.action === 'message_delete';
+  const text = typeof body.text === 'string' ? body.text.trim() : '';
+  if (!deleting && (!text || [...text].length > 2000)) return { ok: false, code: 'message_text', error: 'Message invalide.' };
+
+  const previous = messages.find(row => row.id === body.id);
+  let message;
+  if (previous) {
+    message = JSON.parse(previous.json);
+    if (message.author !== member.id && !(deleting && operation.created_by === member.id)) {
+      return { ok: false, error: 'Accès refusé' };
+    }
+    // A send retry can acknowledge a message that was subsequently edited or removed.
+    if (sending || (deleting && !previous.visible)) return { ok: true };
+    if (!previous.visible || message.revision !== body.revision) {
+      return { ok: false, code: 'message_conflict', error: 'Le message a changé.' };
+    }
+    message = { ...message, text: deleting ? '' : text, revision: message.revision + 1, updated_at: new Date().toISOString() };
+  } else {
+    if (!sending) return { ok: false, error: 'Message introuvable.' };
+    message = { id: body.id, author: member.id, name: member.display_name, text, created_at: new Date().toISOString(), revision: 1 };
+  }
+
+  if (!sheet) {
+    sheet = book.insertSheet(OPERATION_MESSAGES);
+    sheet.appendRow(['operation_id', 'visible', 'message_id', 'json']);
+  }
+  const json = JSON.stringify(message);
+  const values = [body.operation_id, !deleting, body.id, json];
+  if (previous) {
+    sheet.getRange(previous.row, 1, 1, 4).setValues([values]);
+    Object.assign(previous, { visible: !deleting, json });
+  } else {
+    sheet.appendRow(values);
+    messages.push({ id: body.id, visible: true, json });
+  }
+  SpreadsheetApp.flush();
+  return { ok: true };
 }
 
 function createCorpoOperation(body, sheet, rows, member, tokens) {

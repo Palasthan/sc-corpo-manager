@@ -1078,6 +1078,16 @@ impl ParticipationStatus {
     }
 }
 
+#[derive(Serialize)]
+pub struct OperationEdit {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start_time: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 pub enum OperationChange {
     Create {
         id: String,
@@ -1086,6 +1096,10 @@ pub enum OperationChange {
         location: String,
         description: String,
         start: Timestamp,
+    },
+    Edit {
+        id: String,
+        fields: OperationEdit,
     },
     SetStatus {
         id: String,
@@ -1113,7 +1127,9 @@ impl OperationChange {
     fn operation(&self, actor: &str) -> Option<(&str, bool)> {
         match self {
             Self::Create { .. } => None,
-            Self::SetStatus { id, .. } | Self::Delete { id } => Some((id, true)),
+            Self::Edit { id, .. } | Self::SetStatus { id, .. } | Self::Delete { id } => {
+                Some((id, true))
+            }
             Self::Participation { id, member, .. } => {
                 Some((id, member.as_deref().is_some_and(|target| target != actor)))
             }
@@ -1140,6 +1156,7 @@ impl OperationChange {
                         "start_time": start.to_string() } }),
                 )?;
             }
+            Self::Edit { id, fields } => api.upsert("operations", Some(&id), json!(fields))?,
             Self::SetStatus { id, status } => {
                 api.upsert("operations", Some(&id), json!({ "status": status }))?
             }

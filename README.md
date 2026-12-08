@@ -142,6 +142,10 @@ Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
   et modifier le statut de l’opération. À la connexion, les invitations aux opérations planifiées
   à venir sont regroupées dans une fenêtre. **Décliner** retire l’invitation et **Fermer** la reporte.
   Les anciennes inscriptions **Inscrit** apparaissent comme **Invité**, et **Réserve** devient **Peut-être**.
+  La bulle sur chaque événement indique son nombre de messages. Tous les membres peuvent lire et écrire
+  dans la discussion de la fiche. Les auteurs peuvent corriger ou supprimer leurs messages et l’organisateur
+  peut modérer le fil. La discussion ouverte s’actualise toutes les 30 secondes lorsque la fenêtre est active.
+  Le premier envoi crée la feuille `operation_messages` dans le classeur du déploiement.
 - **Tricount** partage les dépenses et gains en aUEC entiers. Le payeur ou destinataire du gain
   est coché par défaut. Ajoute les participants externes un par un avec **+**.
   Seul le déclarant peut supprimer sa ligne. Une ligne ancienne dont l’auteur est inconnu

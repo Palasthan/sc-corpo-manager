@@ -6,7 +6,8 @@ use gpui_kit::{
         Placement, WindowExt,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
-        input::{Input, InputEvent, InputState},
+        date_picker::{DatePicker, DatePickerState},
+        input::{Input, InputEvent, InputState, Textarea, TextareaState},
         menu::{DropdownMenu, PopupMenuItem},
         time_field::{TimeField, TimeFieldState},
     },
@@ -15,18 +16,19 @@ use gpui_kit::{
 };
 use jiff::{
     Timestamp, ToSpan, ZonedDateTime,
-    civil::{Date, Time},
+    civil::{Date, Time, Weekday},
     tz::TimeZone,
 };
 
 use crate::{
-    backend::Member,
+    backend::{ApiError, Member},
     connection::Connection,
     corporation::{
-        Corporation, Operation, OperationChange, OperationStatus, Participant, ParticipationStatus,
-        local_date, owner_names, participation_summary,
+        Corporation, Operation, OperationChange, OperationEdit, OperationStatus, Participant,
+        ParticipationStatus, local_date, owner_names, participation_summary,
     },
     dashboard::{data_error, muted},
+    discussion::Discussion,
     theme::{BACKGROUND, HEADING, card, heading},
 };
 
@@ -45,6 +47,10 @@ pub struct Planning {
     corporation: Entity<Corporation>,
     account: WeakEntity<Connection>,
     week: Date,
+    message_counts: HashMap<String, usize>,
+    requested_counts: Option<Vec<String>>,
+    count_request: u64,
+    loading_counts: bool,
     draft: Option<Draft>,
     form_error: Option<String>,
     _subscription: Subscription,
@@ -61,6 +67,10 @@ impl Planning {
             corporation,
             account,
             week: monday(ZonedDateTime::now().date()),
+            message_counts: HashMap::new(),
+            requested_counts: None,
+            count_request: 0,
+            loading_counts: false,
             draft: None,
             form_error: None,
             _subscription: subscription,
@@ -70,8 +80,100 @@ impl Planning {
     fn set_week(&mut self, week: Date, cx: &mut Context<Self>) {
         if self.week != week {
             self.week = week;
+            self.requested_counts = None;
             cx.notify();
         }
+    }
+
+    pub(crate) fn update_message_count(&mut self, id: &str, count: usize, cx: &mut Context<Self>) {
+        self.message_counts.insert(id.to_owned(), count);
+        if self.loading_counts {
+            self.count_request += 1;
+            self.requested_counts = None;
+            self.loading_counts = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn refresh_message_counts(&mut self, cx: &mut Context<Self>) {
+        self.requested_counts = None;
+        cx.notify();
+    }
+
+    fn load_counts(&mut self, cx: &mut Context<Self>) {
+        let Some(snapshot) = &self.corporation.read(cx).operations else {
+            return;
+        };
+        let week = events_in_week(&snapshot.rows, self.week, &TimeZone::system());
+        let ids: Vec<_> = week
+            .iter()
+            .map(|event| event.operation.id.clone())
+            .chain(
+                snapshot
+                    .rows
+                    .iter()
+                    .filter(|op| op.start_time().is_none())
+                    .map(|op| op.id.clone()),
+            )
+            .collect();
+        if self.requested_counts.as_ref() == Some(&ids) {
+            return;
+        }
+        let Some(account) = self.account.upgrade() else {
+            return;
+        };
+        let Some(api) = account.read(cx).api().cloned() else {
+            return;
+        };
+        self.requested_counts = Some(ids.clone());
+        self.count_request += 1;
+        let request = self.count_request;
+        self.loading_counts = !ids.is_empty();
+        if ids.is_empty() {
+            return;
+        }
+        let client = api.clone();
+        let task = cx.background_spawn(async move {
+            let result =
+                client.call(serde_json::json!({"action":"message_counts","operations":ids}))?;
+            serde_json::from_value::<HashMap<String, usize>>(result.item)
+                .map_err(|_| ApiError::Backend("Compteurs de discussion indisponibles.".into()))
+        });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |this, cx| {
+                if this.count_request != request {
+                    return;
+                }
+                this.loading_counts = false;
+                match result {
+                    Ok(counts) => this.message_counts.extend(counts),
+                    Err(ApiError::InvalidToken) => {
+                        account.update(cx, |a, cx| a.reject_token(&api, cx))
+                    }
+                    Err(_) => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn message_badge(&self, id: &str) -> impl IntoElement + use<> {
+        let count = self.message_counts.get(id);
+        div()
+            .id(format!("message-count-{id}"))
+            .text_xs()
+            .role(Role::Label)
+            .aria_label(match count {
+                Some(1) => "1 message".to_owned(),
+                Some(n) => format!("{n} messages"),
+                None => "Nombre de messages indisponible".to_owned(),
+            })
+            .child(format!(
+                "💬 {}",
+                count.map_or_else(|| "—".into(), usize::to_string)
+            ))
     }
 
     pub(super) fn show_week_of(&mut self, start: Timestamp, cx: &mut Context<Self>) {
@@ -151,17 +253,49 @@ impl Planning {
     fn open_event(&self, id: String, title: &str, window: &mut Window, cx: &mut Context<Self>) {
         let corporation = self.corporation.clone();
         let account = self.account.clone();
+        let Some(session) = account.upgrade() else {
+            return;
+        };
+        let Some(api) = session.read(cx).api().cloned() else {
+            return;
+        };
+        let Some(member) = session.read(cx).member().map(|m| m.id.clone()) else {
+            return;
+        };
+        let owner = corporation
+            .read(cx)
+            .operations
+            .as_ref()
+            .and_then(|s| s.rows.iter().find(|op| op.id == id))
+            .is_some_and(|op| op.created_by.as_ref() == Some(&member));
+        let planning = cx.weak_entity();
+        let discussion = cx.new(|cx| {
+            Discussion::new(
+                id.clone(),
+                member,
+                owner,
+                api,
+                account.clone(),
+                planning,
+                window,
+                cx,
+            )
+        });
         let details = cx.new(|cx| {
             let subscription = cx.observe(&corporation, |_, _, cx| cx.notify());
             EventDetails {
                 id,
                 corporation,
                 account,
+                edit: None,
+                discussion,
                 _subscription: subscription,
             }
         });
         let title = title.to_owned();
-        window.open_sheet_at(Placement::Right, cx, move |sheet, _, _| {
+        window.open_sheet_at(Placement::Right, cx, move |sheet, _, cx| {
+            let current = details.read(cx);
+            let title = current.operation(cx).map_or(&title, |op| &op.title);
             sheet
                 .title(heading(title.clone()))
                 .size(px(480.0))
@@ -261,6 +395,7 @@ impl Planning {
 
 impl Render for Planning {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.load_counts(cx);
         let data = self.corporation.read(cx);
         let operations = data
             .operations
@@ -326,6 +461,7 @@ impl Render for Planning {
                             })
                             .disabled(busy)
                             .on_click(cx.listener(|this, _, _, cx| {
+                                this.requested_counts = None;
                                 this.corporation.update(cx, |data, cx| data.load(true, cx))
                             })),
                     ),
@@ -454,6 +590,7 @@ impl Render for Planning {
                                                                 muted(location.clone())
                                                             }),
                                                     )
+                                                    .child(self.message_badge(&id))
                                                     .when_some(people, |event, people| {
                                                         event.child(muted(participation_summary(
                                                             people.iter().copied(),
@@ -491,6 +628,7 @@ impl Render for Planning {
                         Button::new(format!("undated-operation-{id}"))
                             .ghost()
                             .label(title.clone())
+                            .child(self.message_badge(&id))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_event(id.clone(), &title, window, cx)
                             }))
@@ -513,13 +651,151 @@ impl Render for Planning {
 }
 
 struct EventDetails {
+    discussion: Entity<Discussion>,
     id: String,
     corporation: Entity<Corporation>,
     account: WeakEntity<Connection>,
+    edit: Option<EventEditForm>,
     _subscription: Subscription,
 }
 
+struct EventEditForm {
+    title: Entity<InputState>,
+    description: Entity<TextareaState>,
+    day: Entity<DatePickerState>,
+    time: Entity<TimeFieldState>,
+    original_title: String,
+    original_description: String,
+    original_start: Option<ZonedDateTime>,
+    error: Option<String>,
+}
+
+impl EventEditForm {
+    fn fields(&self, cx: &App) -> Result<OperationEdit, &'static str> {
+        let title = self.title.read(cx).value().trim().to_owned();
+        if title.is_empty() {
+            return Err("Saisis un titre.");
+        }
+        let description = self.description.read(cx).value().to_string();
+        let original = self.original_start.as_ref();
+        let day = self.day.read(cx).date_time().start().map(|d| d.date());
+        let time = self.time.read(cx).time();
+        let start_time = match day {
+            None if original.is_none() => None,
+            None => return Err("Choisis une date."),
+            Some(day)
+                if original.is_some_and(|s| {
+                    s.date() == day && s.hour() == time.hour() && s.minute() == time.minute()
+                }) =>
+            {
+                None
+            }
+            Some(day) => Some(
+                TimeZone::system()
+                    .to_timestamp(day.to_datetime(time))
+                    .map_err(|_| "La date ou l’heure est invalide.")?
+                    .to_string(),
+            ),
+        };
+        Ok(OperationEdit {
+            title: (title != self.original_title).then_some(title),
+            description: (description != self.original_description).then_some(description),
+            start_time,
+        })
+    }
+}
+
 impl EventDetails {
+    fn operation<'a>(&self, cx: &'a App) -> Option<&'a Operation> {
+        self.corporation
+            .read(cx)
+            .operations
+            .as_ref()?
+            .rows
+            .iter()
+            .find(|op| op.id == self.id)
+    }
+
+    fn begin_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(operation) = self.operation(cx) else {
+            return;
+        };
+        let original_title = operation.title.clone();
+        let original_description = operation.description.clone().unwrap_or_default();
+        let original_start = operation
+            .start_time()
+            .map(|t| t.to_zoned_datetime(TimeZone::system()));
+        let day = cx.new(|cx| {
+            let mut field = DatePickerState::new(window, cx)
+                .first_day_of_week(Weekday::Monday)
+                .date_format("%d/%m/%Y");
+            if let Some(start) = &original_start {
+                field.set_date(start.date(), window, cx);
+            }
+            field
+        });
+        let time = cx.new(|cx| {
+            let mut field = TimeFieldState::new(window, cx);
+            field.set_time(
+                original_start
+                    .as_ref()
+                    .map_or(Time::constant(20, 0, 0, 0), |s| s.time()),
+                window,
+                cx,
+            );
+            field
+        });
+        let title = cx.new(|cx| InputState::new(window, cx).default_value(original_title.clone()));
+        let description =
+            cx.new(|cx| TextareaState::new(window, cx).default_value(original_description.clone()));
+        title.read(cx).focus_handle(cx).focus(window, cx);
+        self.edit = Some(EventEditForm {
+            title,
+            description,
+            day,
+            time,
+            original_title,
+            original_description,
+            original_start,
+            error: None,
+        });
+        cx.notify();
+    }
+
+    fn save_edit(&mut self, cx: &mut Context<Self>) {
+        let Some(edit) = &mut self.edit else { return };
+        let fields = match edit.fields(cx) {
+            Ok(fields) => fields,
+            Err(message) => {
+                edit.error = Some(message.into());
+                cx.notify();
+                return;
+            }
+        };
+        if fields.title.is_none() && fields.description.is_none() && fields.start_time.is_none() {
+            self.edit = None;
+            cx.notify();
+            return;
+        }
+        edit.error = None;
+        let view = cx.weak_entity();
+        self.corporation.update(cx, |data, cx| {
+            data.change_operation(
+                OperationChange::Edit {
+                    id: self.id.clone(),
+                    fields,
+                },
+                move |cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.edit = None;
+                        cx.notify();
+                    });
+                },
+                cx,
+            )
+        });
+    }
+
     fn change(&self, change: OperationChange, cx: &mut Context<Self>) {
         self.corporation
             .update(cx, |data, cx| data.change_operation(change, |_| {}, cx));
@@ -597,12 +873,7 @@ impl EventDetails {
 impl Render for EventDetails {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let data = self.corporation.read(cx);
-        let Some(operation) = data.operations.as_ref().and_then(|snapshot| {
-            snapshot
-                .rows
-                .iter()
-                .find(|operation| operation.id == self.id)
-        }) else {
+        let Some(operation) = self.operation(cx) else {
             return muted("Cet événement n’est plus disponible.").into_any_element();
         };
         let Some(account) = self.account.upgrade() else {
@@ -631,6 +902,48 @@ impl Render for EventDetails {
         let my_status = mine.map(|p| p.status);
         let names = owner_names(members);
         let busy = data.reading || data.saving;
+        if creator && let Some(edit) = &self.edit {
+            return div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(muted("Titre"))
+                .child(Input::new(&edit.title).disabled(busy))
+                .child(muted("Date et heure locales"))
+                .child(DatePicker::new(&edit.day).disabled(busy))
+                .child(TimeField::new(&edit.time).disabled(busy))
+                .child(muted("Description"))
+                .child(Textarea::new(&edit.description).h(px(100.)).disabled(busy))
+                .children(
+                    edit.error
+                        .iter()
+                        .chain(data.error.iter())
+                        .map(|e| muted(e.clone())),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            Button::new("save-event-edit")
+                                .primary()
+                                .label("Enregistrer")
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| this.save_edit(cx))),
+                        )
+                        .child(
+                            Button::new("cancel-event-edit")
+                                .ghost()
+                                .label("Annuler")
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.edit = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .into_any_element();
+        }
         let date = operation
             .start_time()
             .map(|start| {
@@ -706,15 +1019,25 @@ impl Render for EventDetails {
                         None,
                     ))
                     .when(creator, |buttons| {
-                        buttons.child(
-                            Button::new("planning-delete-event")
-                                .danger()
-                                .label("Supprimer l’événement")
-                                .disabled(busy)
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.delete(&title, window, cx)
-                                })),
-                        )
+                        buttons
+                            .child(
+                                Button::new("planning-edit-event")
+                                    .ghost()
+                                    .label("Modifier l’événement")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.begin_edit(window, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("planning-delete-event")
+                                    .danger()
+                                    .label("Supprimer l’événement")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.delete(&title, window, cx)
+                                    })),
+                            )
                     }),
             )
             .when(creator && !members.is_empty(), |details| {
@@ -761,6 +1084,7 @@ impl Render for EventDetails {
                         }),
                 )
             })
+            .child(self.discussion.clone())
             .into_any_element()
     }
 }

@@ -27,6 +27,8 @@ function deployment(initialRows = []) {
     if (corpoWrites === failAtWrite) throw new Error('Simulated spreadsheet write failure');
   };
   const sheetReads = [];
+  let messageSheet;
+  const messageCells = [];
   const menu = [];
   const catalog = {
     getLastRow: () => 4 + catalogRows.length,
@@ -96,7 +98,25 @@ function deployment(initialRows = []) {
           getId: () => id,
           getSheetByName(name) {
             sheetReads.push(name);
-            return { Blueprints: catalog, corpo }[name];
+            return { Blueprints: catalog, corpo, operation_messages: messageSheet }[name];
+          },
+          insertSheet(name) {
+            assert.equal(locked, true);
+            assert.equal(name, 'operation_messages');
+            assert.equal(messageSheet, undefined);
+            messageSheet = {
+              getLastRow: () => messageCells.length,
+              appendRow(row) { assert.ok(locked); messageCells.push(row); },
+              deleteRow(row) { assert.ok(locked); messageCells.splice(row - 1, 1); },
+              getRange(row, column, count, width) {
+                assert.equal(column, 1);
+                return {
+                  getValues: () => messageCells.slice(row - 1, row - 1 + count).map(cells => cells.slice(0, width)),
+                  setValues(values) { assert.ok(locked); messageCells.splice(row - 1, count, ...values); },
+                };
+              },
+            };
+            return messageSheet;
           },
           toast() {},
         };
@@ -786,6 +806,71 @@ test('operation creation validates all invitees and writes the operation and uni
   assert.equal(list('participants').length, 1);
   assert.equal(post({ ...create, id: 'op_solo', invitees: [] }).ok, true);
   assert.equal(list('operations').length, 2);
+});
+
+test('only the organizer can edit event details while retaining registrations and operation metadata', () => {
+  const { post } = deployment();
+  const id = 'op_edit';
+  const guest = post({ action: 'me', token: secondToken }).member.id;
+  const created = post({ action: 'operation_create', token: legacyToken, id, invitees: [guest],
+    data: { title: 'Patrouille', start_time: '2030-01-02T18:00:00Z', location: 'Orison', description: 'Initiale' } });
+  assert.equal(created.ok, true);
+  const list = (table) => post({ action: 'list', token: legacyToken, table }).items;
+  const participants = list('participants');
+  const data = { title: 'Escorte', start_time: '2030-01-09T20:30:00Z', description: '' };
+  const patch = { action: 'upsert', table: 'operations', id, data };
+  assert.equal(post({ ...patch, token: secondToken }).ok, false);
+  assert.deepEqual(list('operations'), [created.item]);
+  assert.equal(post({ ...patch, token: legacyToken }).ok, true);
+  assert.deepEqual(list('operations'), [{ ...created.item, ...data }]);
+  assert.deepEqual(list('participants'), participants);
+  assert.equal(post({ ...patch, id: 'op_missing', token: legacyToken }).ok, false);
+});
+
+test('discussion enforces authorship and moderation, preserves revisions, and isolates event counters', () => {
+  const { post, setTokens } = deployment(['op_a', 'op_b'].map(id =>
+    ['operations', id, JSON.stringify({ created_by: 'u_aurore', status: 'done' })]));
+  setTokens({ [legacyToken]: 'Aurore', [secondToken]: 'Boreal', [rotatedToken]: 'Ciel' });
+  const id = 'msg_' + randomUUID();
+  const call = (action, token, extra = {}) => post({ action, token, operation_id: 'op_a', id, ...extra });
+  const counts = () => call('message_counts', secondToken, { operations: ['op_a','op_b'] }).item;
+  assert.deepEqual(counts(), { op_a: 0, op_b: 0 });
+  assert.equal(call('message_send', secondToken, { text: '   ' }).code, 'message_text');
+  assert.equal(call('message_send', secondToken, { text: 'x'.repeat(2001) }).code, 'message_text');
+  const send = () => call('message_send', secondToken, { text: '=SUM(A1:A2)', author: 'spoof' });
+  const message = send().item.messages[0];
+  assert.equal(message.text, '=SUM(A1:A2)');
+  assert.equal(message.author, post({action:'me',token:secondToken}).member.id);
+  assert.equal(send().item.count, 1);
+  assert.equal(call('message_list', rotatedToken).item.count, 1);
+  assert.equal(call('message_list', rotatedToken, {operation_id:'op_b'}).item.count, 0);
+  assert.deepEqual(counts(), { op_a: 1, op_b: 0 });
+  const edit = (token, revision) => call('message_edit', token, {revision, text:'Corrigé'});
+  assert.equal(edit(legacyToken, 1).ok, false);
+  assert.equal(edit(secondToken, 1).item.messages[0].revision, 2);
+  assert.equal(edit(secondToken, 1).code, 'message_conflict');
+  assert.equal(call('message_delete', rotatedToken, { revision:2 }).ok, false);
+  assert.equal(call('message_delete', legacyToken, { revision:1 }).code, 'message_conflict');
+  assert.equal(call('message_delete', legacyToken, { revision:2 }).item.count, 0);
+  assert.equal(send().item.count, 0);
+  assert.deepEqual(counts(), { op_a: 0, op_b: 0 });
+});
+
+test('discussion pages stay chronological and deleting an operation also removes its messages', () => {
+  const { post } = deployment([['operations','op_a',JSON.stringify({created_by:'u_aurore'})]]);
+  const request = (action, extra = {}) => post({action,token:legacyToken,operation_id:'op_a',...extra});
+  for (let i=0; i<52; i++) request('message_send', {id:'msg_' + randomUUID(), text:String(i)});
+  const latest = request('message_list').item;
+  assert.equal(latest.messages.length, 50);
+  assert.equal(latest.older, true);
+  assert.equal(latest.messages[0].text, '2');
+  const expanded = request('message_list', {from:latest.messages[0].id,older:true}).item;
+  assert.deepEqual(expanded.messages.map(m => m.text), Array.from({length:52}, (_,i) => String(i)));
+  assert.equal(expanded.older, false);
+  assert.equal(post({action:'del',token:legacyToken,table:'operations',id:'op_a'}).ok,true);
+  assert.equal(request('message_list').code,'operation_missing');
+  post({action:'upsert',token:legacyToken,table:'operations',id:'op_a',data:{created_by:'u_aurore'}});
+  assert.equal(request('message_list').item.count,0);
 });
 
 test('only the invited member answers, stale responses reconcile and the creator can only withdraw pending invitations', () => {

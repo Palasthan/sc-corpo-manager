@@ -340,6 +340,11 @@ impl Authenticated {
             return Err(ApiError::UnknownAction);
         }
         let message = match (response.code.as_deref(), response.error.as_deref()) {
+            (Some("message_conflict"), _) => {
+                "Le message a changé. Consulte la version actuelle avant de réessayer."
+            }
+            (Some("message_text"), _) => "Le message doit contenir entre 1 et 2 000 caractères.",
+            (Some("operation_missing"), _) => "Cet événement n’est plus disponible.",
             (Some("busy"), _) => "Le classeur est occupé. Réessaie dans quelques secondes.",
             (None, Some("Non authentifié")) => {
                 "Le déploiement utilise encore l’ancienne connexion. Publie l’API v3."

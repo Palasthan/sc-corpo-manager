@@ -13,6 +13,7 @@ mod connection;
 mod corporation;
 mod dashboard;
 mod diagnostics;
+mod discussion;
 mod expense_queue;
 mod expenses;
 mod fleet;
@@ -338,6 +339,9 @@ impl Shell {
                 .as_ref()
                 .is_some_and(|data| data.read(cx).belongs_to(&api));
             if !same_session {
+                if self.corporation.is_some() && self.page.has_sheet() {
+                    window.close_sheet(cx);
+                }
                 self.reset_invitations(window, cx);
                 table_sort::reset(cx);
                 self.page = Page::Dashboard;
@@ -422,6 +426,11 @@ impl Shell {
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
         self.page = page;
+        if page == Page::Planning
+            && let Some(planning) = &self.planning
+        {
+            planning.update(cx, |planning, cx| planning.refresh_message_counts(cx));
+        }
         if page == Page::Tricount
             && self.tricount.is_none()
             && let Some(data) = &self.corporation

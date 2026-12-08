@@ -1,0 +1,19 @@
+[
+  {"cls": "feynmaline",	"q": 371,	 "qty": 3,	"multiplicateur": 3},
+  {"cls": "beradom",	"q": 287,	 "qty": 99,	"multiplicateur": 99},
+  {"cls": "beradom",	"q": 578,	 "qty": 99,	"multiplicateur": 99},
+  {"cls": "beradom",	 "q": 578,	 "qty": 99,	"multiplicateur": 99},
+  {"cls": "feynmaline",	"q": 561,	 "qty": 60,	"multiplicateur": 60},
+  {"cls": "beradom",	    "q": 287,"qty": 99,	"multiplicateur": 99},
+  {"cls": "feynmaline",	    "q": 769,"qty": 20,	"multiplicateur": 20},
+  {"cls": "feynmaline",	 "q": 371,	 "qty": 99,	"multiplicateur": 99},
+  {"cls": "feynmaline",	    "q": 880,"qty": 19,	"multiplicateur": 19},
+  {"cls": "beradom",	    "q": 578,"qty": 52,	"multiplicateur": 52},
+  {"cls": "beradom",	"q": 287,	 "qty": 99,	"multiplicateur": 99},
+  {"cls": "beradom",	"q": 287,	 "qty": 1,	"multiplicateur": 1},
+  {"cls": "aphorite",	"q": 523,	 "qty": 2,	"multiplicateur": 2},
+  {"cls": "beradom",	"q": 656,	 "qty": 24,	"multiplicateur": 24},
+  {"cls": "beradom",	 "q": 881,	 "qty": 22,	"multiplicateur": 22},
+  {"cls": "beradom",	 "q": 287,	 "qty": 71,	"multiplicateur": 71},
+  {"cls": "feynmaline",	"q": 906,	 "qty": 20,	"multiplicateur": 20}
+]

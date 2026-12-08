@@ -36,3 +36,5 @@ finally {
 }
 & $iscc "/DAppVersion=$version" "/DPackageDir=$output" (Join-Path $PSScriptRoot 'corpo-manager.iss')
 if ($LASTEXITCODE -ne 0) { throw 'Impossible de compiler le paquet Windows.' }
+$installer = Get-Item -LiteralPath (Join-Path $output "CorpoManager-$version-windows-x64-setup.exe")
+if ($installer.Length -gt 256MB) { throw 'Le paquet depasse les 256 Mio acceptes par la mise a jour.' }

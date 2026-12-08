@@ -1,4 +1,5 @@
 mod import;
+mod ocr;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -28,6 +29,7 @@ use crate::{
     market::{CommodityId, list_commodity_ids},
     refinery_data::material_name,
     stock_data::{StockChange, StockLot, StockUnit, format_quantity, stock_key},
+    stock_ocr::{OcrInbox, OcrRow},
     theme::{BORDER, HEADING, card, heading, panel_columns},
     wiki::wiki_client,
 };
@@ -71,8 +73,18 @@ struct DepositRow {
     quantity_unit: StockUnit,
     quality: Entity<InputState>,
     location: Entity<InputState>,
+    ocr: Option<OcrRow>,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Default)]
+struct DepositSeed {
+    catalog_index: Option<usize>,
+    quantity: String,
+    quality: String,
+    location: String,
+    ocr: Option<OcrRow>,
 }
 
 impl SelectItem for CommodityId {
@@ -166,6 +178,7 @@ pub struct Stock {
     form: Option<Form>,
     batch: Vec<DepositRow>,
     batch_location: Option<EntityId>,
+    ocr: ocr::OcrState,
     relocate: Entity<InputState>,
     relocation_open: bool,
     error: Option<String>,
@@ -180,6 +193,7 @@ impl Stock {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let ocr = ocr::OcrState::new(OcrInbox::open(endpoint, &member.id));
         let queue = PendingQueue::<StockLot>::open(endpoint, &member.id)
             .map(Rc::new)
             .map_err(|error| error.to_string());
@@ -241,6 +255,7 @@ impl Stock {
             form: None,
             batch: Vec::new(),
             batch_location: None,
+            ocr,
             relocate,
             relocation_open: false,
             error,
@@ -277,6 +292,7 @@ impl Stock {
                             }
                             this.catalog = Some(rows);
                             this.update_edit_unit(window, cx);
+                            this.restore_ocr(window, cx);
                         }
                         Err(error) => this.catalog_error = Some(error),
                     }
@@ -493,7 +509,7 @@ impl Stock {
         self.form = None;
         self.error = None;
         self.batch_location = None;
-        let row = self.make_deposit_row(None, "", window, cx);
+        let row = self.make_deposit_row(DepositSeed::default(), window, cx);
         row.commodity.read(cx).focus_handle(cx).focus(window, cx);
         self.batch.push(row);
         self.load_catalog(window, cx);
@@ -502,41 +518,35 @@ impl Stock {
 
     fn make_deposit_row(
         &self,
-        imported: Option<&import::ImportedLot>,
-        place: &str,
+        seed: DepositSeed,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> DepositRow {
         let catalog = self.catalog.clone().unwrap_or_default();
-        let selected = imported.map(|lot| IndexPath::new(lot.catalog_index));
-        let quantity_unit = imported.map_or(StockUnit::Scu, |lot| {
-            catalog[lot.catalog_index].stock_unit()
-        });
+        let selected = seed.catalog_index.map(IndexPath::new);
+        let quantity_unit = seed
+            .catalog_index
+            .map(|index| catalog[index].stock_unit())
+            .or_else(|| seed.ocr.as_ref().map(|lot| lot.unit))
+            .unwrap_or_default();
         let commodity =
             cx.new(|cx| SelectState::new(catalog.into(), selected, window, cx).searchable(true));
-        let quantity = cx.new(|cx| {
-            InputState::new(window, cx).default_value(
-                imported
-                    .map(|lot| lot.quantity.to_string())
-                    .unwrap_or_default(),
-            )
-        });
+        let quantity = cx.new(|cx| InputState::new(window, cx).default_value(seed.quantity));
         let quality = cx.new(|cx| {
             InputState::new(window, cx)
-                .default_value(
-                    imported
-                        .map(|lot| lot.quality.to_string())
-                        .unwrap_or_default(),
-                )
+                .default_value(seed.quality)
                 .placeholder("Optionnel")
         });
         let location = cx.new(|cx| {
             InputState::new(window, cx)
-                .default_value(place.to_owned())
+                .default_value(seed.location)
                 .placeholder("Ex. Orison")
         });
         let subscriptions = [
             cx.subscribe(&location, |this, input, event, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.save_ocr_input(&input, cx);
+                }
                 if matches!(event, InputEvent::Focus | InputEvent::Change) {
                     this.batch_location = Some(input.entity_id());
                     cx.notify();
@@ -563,17 +573,25 @@ impl Stock {
                         row.quantity
                             .update(cx, |input, cx| input.set_value("", window, cx));
                     }
+                    if let Some(row) = this.batch.iter().position(|row| &row.commodity == select) {
+                        this.save_ocr_review(row, cx);
+                    }
                     cx.notify();
                 },
             ),
         ];
         DepositRow {
-            id: format!("st_{}", uuid::Uuid::new_v4()),
+            id: seed
+                .ocr
+                .as_ref()
+                .map(|row| row.id.clone())
+                .unwrap_or_else(|| format!("st_{}", uuid::Uuid::new_v4())),
             commodity,
             quantity,
             quantity_unit,
             quality,
             location,
+            ocr: seed.ocr,
             error: None,
             _subscriptions: subscriptions.into(),
         }
@@ -581,10 +599,13 @@ impl Stock {
 
     fn close_batch_locations_on_focus(
         &mut self,
-        _: Entity<InputState>,
+        input: Entity<InputState>,
         event: &InputEvent,
         cx: &mut Context<Self>,
     ) {
+        if matches!(event, InputEvent::Change) {
+            self.save_ocr_input(&input, cx);
+        }
         if matches!(event, InputEvent::Focus) {
             self.batch_location = None;
             cx.notify();
@@ -620,6 +641,15 @@ impl Stock {
                     .and_then(|queue| queue.save(&lot).map_err(|error| error.to_string()));
                 match saved {
                     Ok(()) => {
+                        if row.ocr.is_some()
+                            && let Err(error) = self.ocr.release(&row.id)
+                        {
+                            self.drafts.push(Draft {
+                                lot,
+                                error: Some(error),
+                            });
+                            return None;
+                        }
                         pending.push(lot);
                         None
                     }
@@ -632,6 +662,7 @@ impl Stock {
                 }
             })
             .collect();
+        self.clean_ocr_locations();
         self.drafts.extend(
             pending
                 .iter()
@@ -701,6 +732,11 @@ impl Stock {
 
     fn retry_deposit(&mut self, mut lot: StockLot, unit: StockUnit, cx: &mut Context<Self>) {
         if self.busy(cx) {
+            return;
+        }
+        if let Err(error) = self.ocr.release_pending(&lot.id) {
+            self.error = Some(error);
+            cx.notify();
             return;
         }
         if lot.unit.is_none() {
@@ -1018,6 +1054,7 @@ impl Stock {
         locked: bool,
         cx: &Context<Self>,
     ) -> Div {
+        let mut displayed_sessions = BTreeSet::new();
         card()
             .child(
                 div()
@@ -1029,11 +1066,9 @@ impl Stock {
                         Button::new("stock-close-batch")
                             .ghost()
                             .label("Fermer")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.batch.clear();
-                                this.batch_location = None;
-                                cx.notify();
-                            })),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.close_batch(window, cx)),
+                            ),
                     ),
             )
             .children(self.batch.iter().map(|row| {
@@ -1046,6 +1081,28 @@ impl Stock {
                     .flex()
                     .flex_col()
                     .gap_1()
+                    .children(row.ocr.as_ref().and_then(|source| {
+                        displayed_sessions
+                            .insert(source.session.clone())
+                            .then(|| self.ocr_location(&source.session, locked, cx))
+                    }))
+                    .children(row.ocr.as_ref().and_then(|source| {
+                        let missing = row.commodity.read(cx).selected_value().is_none();
+                        let mismatch = row.quantity_unit != source.unit;
+                        (missing || mismatch).then(|| {
+                            muted(format!(
+                                "Lecture OCR : {} · {} · {} Q. {}",
+                                source.cls,
+                                source.unit.display(source.qty),
+                                source.q,
+                                if missing {
+                                    "Choisis la marchandise correspondante."
+                                } else {
+                                    "Vérifie la quantité dans l’unité du catalogue."
+                                }
+                            ))
+                        })
+                    }))
                     .child(
                         div()
                             .flex()
@@ -1081,7 +1138,9 @@ impl Stock {
                                     .ghost()
                                     .label("Retirer")
                                     .accessibility_label("Retirer cette ligne")
-                                    .disabled(locked || self.batch.len() == 1)
+                                    .disabled(
+                                        locked || (self.batch.len() == 1 && row.ocr.is_none()),
+                                    )
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.remove_deposit_row(location_id, cx);
                                     })),
@@ -1112,6 +1171,7 @@ impl Stock {
                                                                 cx,
                                                             )
                                                         });
+                                                        this.save_ocr_input(&input, cx);
                                                         this.batch_location = None;
                                                         cx.notify();
                                                     },
@@ -1149,6 +1209,15 @@ impl Stock {
                                 cx.listener(|this, _, window, cx| {
                                     this.open_json_import(window, cx)
                                 }),
+                            ),
+                    )
+                    .child(
+                        Button::new("stock-start-ocr")
+                            .ghost()
+                            .label("Capturer avec l’OCR")
+                            .disabled(locked || self.ocr.active)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.start_ocr(window, cx)),
                             ),
                     )
                     .child(
@@ -1235,8 +1304,14 @@ impl Stock {
     }
 
     fn remove_deposit_row(&mut self, location_id: EntityId, cx: &mut Context<Self>) {
+        if let Err(error) = self.discard_ocr_row(location_id) {
+            self.ocr.error = Some(error);
+            cx.notify();
+            return;
+        }
         self.batch
             .retain(|row| row.location.entity_id() != location_id);
+        self.clean_ocr_locations();
         if self.batch_location == Some(location_id) {
             self.batch_location = None;
         }
@@ -1305,6 +1380,8 @@ impl Render for Stock {
             .child(muted(
                 "Les dépôts de même membre, marchandise, lieu, qualité et unité fusionnent automatiquement.",
             ))
+            .children(self.ocr.message.as_ref().map(|message| muted(message.clone())))
+            .children(self.ocr.error.as_ref().map(|error| data_error("stock-ocr-error", error.clone())))
             .children(
                 self.error
                     .as_ref()
@@ -1646,7 +1723,9 @@ mod tests {
     use serde_json::json;
 
     use super::{CommodityId, Corporation, SelectItem, Stock};
-    use crate::{backend::tests::fixture, connection::Connection, corporation::View};
+    use crate::{
+        backend::tests::fixture, connection::Connection, corporation::View, stock_ocr::OcrInbox,
+    };
 
     #[test]
     #[ignore = "requires the Windows desktop and a temporary LOCALAPPDATA directory"]
@@ -1768,7 +1847,30 @@ mod tests {
                                                     .import_json(json, " Area18 ", window, cx)
                                                     .unwrap();
                                                 assert_eq!(stock.batch.len(), 2);
+                                                // Use the companion's actual on-disk contract, then
+                                                // exercise recovery, review and the grouped API.
+                                                stock.remove_deposit_row(stock.batch[1].location.entity_id(), cx);
+                                                let inbox = OcrInbox::open("stock-form-fixture", &stock.member.id).unwrap();
+                                                let gem = json!({"cls":"feynmaline","qty":99,"unit":"u","q":0});
+                                                inbox.publish_fixture(json!({"version":1,"lots":[gem,gem,
+                                                    {"cls":"feynmaline","qty":0.001,"unit":"scu","q":500},
+                                                    {"cls":"illisible","qty":0.675,"unit":"scu","q":377}
+                                                ]}));
+                                                stock.refresh_ocr(window, cx);
+                                                assert_eq!(stock.batch.len(), 5);
+                                                assert_ne!(stock.batch[1].id, stock.batch[2].id);
+                                                assert_eq!(stock.batch[1].quantity.read(cx).value(), "99");
+                                                assert!(stock.batch[3].quantity.read(cx).value().is_empty());
+                                                assert!(stock.batch[4].commodity.read(cx).selected_value().is_none());
+                                                let session = stock.batch[1].ocr.as_ref().unwrap().session.clone();
+                                                stock.apply_ocr_location(&session, "Area18", window, cx);
+                                                assert_eq!(stock.batch[0].location.read(cx).value(), "Orison");
+                                                assert!(inbox.load().unwrap().iter().all(|row| row.review.as_ref().unwrap().location == "Area18"));
+                                                for index in (2..5).rev() {
+                                                    stock.remove_deposit_row(stock.batch[index].location.entity_id(), cx);
+                                                }
                                                 stock.submit_deposits(cx);
+                                                assert!(inbox.load().unwrap().is_empty());
                                             }
                                             3 => correct_historical_lot(stock, window, cx),
                                             _ => completed.set(true),

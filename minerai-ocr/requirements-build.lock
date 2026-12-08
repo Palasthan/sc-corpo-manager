@@ -1,0 +1,22 @@
+# Windows x64, CPython 3.12. Includes the OCR runtime and PyInstaller.
+altgraph==0.17.5
+colorama==0.4.6
+flatbuffers==25.12.19
+mss==10.2.0
+numpy==2.5.5
+onnxruntime==1.32.0
+opencv-python==5.1.0.95
+packaging==26.4
+pefile==2024.8.26
+pillow==13.0.0
+protobuf==7.36.2
+pyclipper==1.4.0
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.10
+pywin32-ctypes==0.2.3
+PyYAML==6.0.4
+rapidocr-onnxruntime==1.4.4
+setuptools==84.2.1
+shapely==2.2.0
+six==1.17.0
+tqdm==4.70.1

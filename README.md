@@ -96,14 +96,15 @@ pour révoquer un accès. Pour remplacer un jeton, associe la nouvelle empreinte
 
 ### 2. Compiler et lancer sous Windows
 
-Installe Rust stable (cible `x86_64-pc-windows-msvc`) et les outils C++ avec le SDK Windows.
+Installe Rust stable (cible `x86_64-pc-windows-msvc`), les outils C++ avec le SDK Windows et Python 3.12 x64 pour compiler le compagnon OCR.
 Le build de publication utilise `fxc.exe` du SDK pour compiler les shaders GPUI.
 Le lanceur utilise aussi les outils de compilation portables du projet quand ils sont présents.
 WebView2 est utilisé pour les fiches 3D RSI.
 
 - Lance [`dev.cmd`](dev.cmd) pour compiler et ouvrir l’application en développement.
-- Lance [`build-exe.cmd`](build-exe.cmd) pour produire l’exécutable autonome
-  `src-gpui/target/release/corpo-manager.exe`. Le premier build télécharge les dépendances Rust.
+- Lance [`build-exe.cmd`](build-exe.cmd) pour produire `src-gpui/target/release/corpo-manager.exe`
+  et son dossier compagnon `ocr/`. Le premier build télécharge les dépendances Rust et Python.
+  L’installateur Windows inclut le moteur OCR et ses modèles.
 
 Au premier lancement, clique sur **Configurer Apps Script**, teste et enregistre l’URL HTTPS
 `/exec` du déploiement. **Tester la connexion** affiche **Corpo Manager API v3**.
@@ -151,6 +152,12 @@ Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
 - **Fonderie** suit les dépôts, l’heure de fin, la quantité estimée et la récupération du produit.
 - **Stockage** gère les dépôts du membre connecté, les lots par lieu et le déplacement de plusieurs
   lots filtrés. Les quantités de lots identiques s’additionnent au millième.
+  Dans **Ajouter des lots → Capturer avec l’OCR**, survole une infobulle en jeu et appuie sur
+  `+` pour la capturer, ou `-` pour retirer la dernière prise. Clique sur **Terminer** et corrige
+  les lectures incomplètes dans l’overlay. Les lots arrivent dans le formulaire Stockage.
+  Saisis le lieu commun, clique sur **Appliquer le lieu**, vérifie les lignes signalées puis
+  clique sur **Enregistrer les lots**. Une collecte reçue se retrouve dans Stockage après
+  redémarrage avec le même compte et le même serveur.
 - **Salvage** suit les sessions, l’équipage, les volumes, la vente, le partage et les estimations UEX.
 - **News** filtre les Comm-links par canal et ouvre la traduction française lorsqu’elle est disponible.
 - **Blueprints** présente le catalogue partagé et les recettes du Wiki. Dans **Importer depuis le jeu**,

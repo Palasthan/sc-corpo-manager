@@ -382,7 +382,9 @@ impl Shell {
                 return;
             }
             loop {
-                let Ok(done) = view.update(cx, |_, _| WRITES.load(Ordering::Relaxed) == 0) else {
+                let Ok(done) = view.update(cx, |_, _| {
+                    WRITES.load(Ordering::Relaxed) == 0 && !crate::stock_ocr::capture_active()
+                }) else {
                     return;
                 };
                 if done {
@@ -408,6 +410,9 @@ impl Shell {
 
     pub(crate) fn startup_update_screen(&self, cx: &Context<Self>) -> Option<Div> {
         let panel = match (self.startup_update, &self.update) {
+            (_, State::Installing) if crate::stock_ocr::capture_active() => {
+                progress_card("Mise à jour prête. Termine la capture OCR pour continuer.")
+            }
             (_, State::Installing) => progress_card("Mise à jour prête. Fin des opérations en cours…"),
             (StartupGate::Open, _) => return None,
             (StartupGate::Warning, _) => card()

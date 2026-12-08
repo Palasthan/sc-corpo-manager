@@ -1,0 +1,9 @@
+# Dépendances de Minerai OCR (Windows 10/11, Python 3.10+)
+opencv-python>=4.8
+numpy>=1.24
+Pillow>=9.1
+mss>=9.0
+rapidocr-onnxruntime>=1.3.24
+
+# Uniquement pour générer l'exécutable (voir MineraiOCR.spec) :
+# pyinstaller>=6.0

@@ -34,6 +34,7 @@ mod ship_detail;
 mod starfield;
 mod stock;
 mod stock_data;
+mod stock_ocr;
 mod table_sort;
 mod theme;
 mod tricount;
@@ -475,6 +476,11 @@ impl Shell {
                 let stock = cx.new(|cx| Stock::new(data.clone(), &endpoint, member, window, cx));
                 stock.update(cx, |stock, cx| stock.load_catalog(window, cx));
                 self.stock = Some(stock);
+            }
+            if page == Page::Stock
+                && let Some(stock) = &self.stock
+            {
+                stock.update(cx, |stock, cx| stock.refresh_ocr(window, cx));
             }
             if page == Page::Salvage && self.salvage.is_none() {
                 let member_id = member.id.clone();

@@ -15,6 +15,12 @@ jobs:
       CORPO_UPDATE_PUBLIC_KEY: ${{ vars.CORPO_UPDATE_PUBLIC_KEY }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12.10'
+          architecture: x64
+          cache: pip
+          cache-dependency-path: minerai-ocr/requirements-build.lock
       - name: Configure MSVC x64
         shell: pwsh
         run: |
@@ -39,9 +45,44 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node --test google-sheet/deployment.test.mjs
           exit $LASTEXITCODE
+      - name: Test and build the OCR companion
+        shell: pwsh
+        run: ./packaging/build-ocr.ps1 -Configuration release -Test
       - name: Build installer
         shell: pwsh
         run: ./packaging/build-installer.ps1
+      - name: Smoke test the installed Windows package
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $setup = Get-Item src-gpui/target/distribution/CorpoManager-*-windows-x64-setup.exe
+          $installed = Join-Path $env:RUNNER_TEMP 'Corpo OCR smoke'
+          $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installed`"")
+          $previous = gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty'
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot identify the previous release' }
+          if ($previous) {
+            $baseline = Join-Path $env:RUNNER_TEMP 'corpo-baseline'
+            gh release download $previous --pattern 'CorpoManager-*-windows-x64-setup.exe' --dir $baseline
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot download the previous installer' }
+            $prior = Get-Item "$baseline/CorpoManager-*-windows-x64-setup.exe"
+            $process = Start-Process $prior.FullName -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
+            if ($process.ExitCode -ne 0) { throw 'Cannot install the baseline' }
+          }
+          $capture = [Threading.Mutex]::new($false, 'Local\CorpoManagerMineraiOCR')
+          try {
+            $blocked = Start-Process $setup.FullName -ArgumentList $arguments -WindowStyle Hidden -PassThru
+            if (!$blocked.WaitForExit(30000)) { $blocked.Kill(); throw 'Installer did not report active capture' }
+            if ($blocked.ExitCode -eq 0) { throw 'Installer overwrote an active capture' }
+          } finally { $capture.Dispose() }
+          $process = Start-Process -FilePath $setup.FullName -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Installer exit code $($process.ExitCode)" }
+          $ocr = Join-Path $installed 'ocr'
+          Get-Item (Join-Path $installed 'corpo-manager.exe'), (Join-Path $ocr '_internal/assets/phenix_3_notes.wav') -ErrorAction Stop
+          if (@(Get-ChildItem (Join-Path $ocr '_internal/rapidocr_onnxruntime/models/*.onnx')).Count -lt 3) { throw 'Missing OCR models' }
+          $process = Start-Process -FilePath (Join-Path $ocr 'MineraiOCR.exe') -ArgumentList '--help' -WindowStyle Hidden -PassThru
+          if (!$process.WaitForExit(30000)) { $process.Kill(); throw 'OCR startup timeout' }
+          if ($process.ExitCode -ne 0) { throw "OCR exit code $($process.ExitCode)" }
       - name: Upload installer for signing
         uses: actions/upload-artifact@v4
         with:

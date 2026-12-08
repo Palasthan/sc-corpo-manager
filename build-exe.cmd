@@ -12,6 +12,8 @@ if errorlevel 1 (
 
 if /i "%~1"=="dev" goto :dev
 if /i "%~1"=="gpui" goto :dev
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0packaging\build-ocr.ps1" -Configuration release
+if errorlevel 1 goto :ocrFailed
 cargo build --release --locked --manifest-path src-gpui\Cargo.toml
 set "RESULT=%errorlevel%"
 if "%RESULT%"=="0" echo Executable : "%CD%\src-gpui\target\release\corpo-manager.exe"
@@ -19,10 +21,16 @@ popd
 exit /b %RESULT%
 
 :dev
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0packaging\build-ocr.ps1" -Configuration debug
+if errorlevel 1 goto :ocrFailed
 cargo run --locked --manifest-path src-gpui\Cargo.toml
 set "RESULT=%errorlevel%"
 popd
 exit /b %RESULT%
+
+:ocrFailed
+popd
+exit /b 1
 
 :configurePortableTools
 rem Use the local build toolchain when it is available.

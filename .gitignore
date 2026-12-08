@@ -32,3 +32,28 @@ Desktop.ini
 *.njsproj
 *.sln
 *.sw?
+
+# Python
+*__pycache__/
+*.py[cod]
+*pytest_cache/
+*mypy_cache/
+*ruff_cache/
+*coverage
+htmlcov/
+*venv/
+
+# PyInstaller
+/build/
+/dist/
+/dist-recompile/
+
+# Fichiers produits par l'application
+/collecte.json
+/minerai_ocr.log
+
+# Environnements de développement et fichiers système
+*.idea/
+*.vscode/
+*Thumbs.db
+*Desktop.ini

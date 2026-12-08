@@ -10,6 +10,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 SetupMutex=CorpoManagerSetup-34422E5F-E874-4AAA-989D-74510591CBFB
+AppMutex=Local\CorpoManagerMineraiOCR
 CloseApplications=no
 RestartApplications=no
 UninstallDisplayIcon={app}\corpo-manager.exe
@@ -24,6 +25,8 @@ Name: "french"; MessagesFile: "compiler:Languages\French.isl"
 
 [Files]
 Source: "..\src-gpui\target\release\corpo-manager.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\src-gpui\target\release\ocr\MineraiOCR.exe"; DestDir: "{app}\ocr"; Flags: ignoreversion
+Source: "..\src-gpui\target\release\ocr\_internal\*"; DestDir: "{app}\ocr\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#PackageDir}\MicrosoftEdgeWebview2Setup.exe"; Flags: dontcopy
 
 [Icons]

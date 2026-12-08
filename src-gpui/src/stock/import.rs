@@ -8,7 +8,9 @@ use gpui_kit::{
 };
 use serde::Deserialize;
 
-use super::{CommodityId, Stock, commodity_index, data_error, heading, muted, stock_key};
+use super::{
+    CommodityId, DepositSeed, Stock, commodity_index, data_error, heading, muted, stock_key,
+};
 
 pub(super) struct ImportedLot {
     pub catalog_index: usize,
@@ -28,6 +30,15 @@ fn one() -> f64 {
     1.0
 }
 
+pub(super) fn imported_commodity(catalog: &[CommodityId], label: &str) -> Option<usize> {
+    let key = stock_key(label);
+    commodity_index(catalog, &key).or_else(|| {
+        (key == "glacosyte")
+            .then(|| commodity_index(catalog, "glacosite"))
+            .flatten()
+    })
+}
+
 fn parse_lots(source: &str, catalog: &[CommodityId]) -> Result<Vec<ImportedLot>, String> {
     let rows: Vec<serde_json::Value> =
         serde_json::from_str(source).map_err(|error| format!("Tableau JSON invalide. {error}"))?;
@@ -41,16 +52,7 @@ fn parse_lots(source: &str, catalog: &[CommodityId]) -> Result<Vec<ImportedLot>,
             let lot: JsonLot = serde_json::from_value(value).map_err(|error| {
                 format!("Lot {line} — vérifie les champs cls, q et qty. {error}")
             })?;
-            let key = stock_key(&lot.cls);
-            let find = |name: &str| commodity_index(catalog, name);
-            let catalog_index = find(&key)
-                .or_else(|| {
-                    if key == "glacosyte" {
-                        find("glacosite")
-                    } else {
-                        None
-                    }
-                })
+            let catalog_index = imported_commodity(catalog, &lot.cls)
                 .ok_or_else(|| format!("Lot {line} — marchandise inconnue « {} ».", lot.cls))?;
             if lot.q < 0.0 {
                 return Err(format!(
@@ -112,19 +114,34 @@ impl Stock {
             .as_deref()
             .ok_or("Le catalogue est indisponible.")?;
         let lots = parse_lots(source, catalog)?;
-        self.batch.retain(|row| {
-            row.commodity.read(cx).selected_value().is_some()
-                || [&row.quantity, &row.quality, &row.location]
-                    .iter()
-                    .any(|field| !field.read(cx).value().trim().is_empty())
-        });
+        self.remove_empty_placeholders(cx);
         for lot in lots {
-            let row = self.make_deposit_row(Some(&lot), location, window, cx);
+            let row = self.make_deposit_row(
+                DepositSeed {
+                    catalog_index: Some(lot.catalog_index),
+                    quantity: lot.quantity.to_string(),
+                    quality: lot.quality.to_string(),
+                    location: location.to_owned(),
+                    ..Default::default()
+                },
+                window,
+                cx,
+            );
             self.batch.push(row);
         }
         self.batch_location = None;
         cx.notify();
         Ok(())
+    }
+
+    pub(super) fn remove_empty_placeholders(&mut self, cx: &App) {
+        self.batch.retain(|row| {
+            row.ocr.is_some()
+                || row.commodity.read(cx).selected_value().is_some()
+                || [&row.quantity, &row.quality, &row.location]
+                    .iter()
+                    .any(|field| !field.read(cx).value().trim().is_empty())
+        });
     }
 }
 

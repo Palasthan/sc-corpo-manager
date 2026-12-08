@@ -16,6 +16,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
+        id: setup-python
         with:
           python-version: '3.12.10'
           architecture: x64
@@ -47,7 +48,9 @@ jobs:
           exit $LASTEXITCODE
       - name: Test and build the OCR companion
         shell: pwsh
-        run: ./packaging/build-ocr.ps1 -Configuration release -Test
+        env:
+          OCR_PYTHON_EXECUTABLE: ${{ steps.setup-python.outputs.python-path }}
+        run: ./packaging/build-ocr.ps1 -Configuration release -Test -PythonExecutable $env:OCR_PYTHON_EXECUTABLE
       - name: Build installer
         shell: pwsh
         run: ./packaging/build-installer.ps1

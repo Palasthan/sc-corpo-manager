@@ -1,7 +1,8 @@
 param(
     [ValidateSet('debug', 'release')]
     [string]$Configuration = 'debug',
-    [switch]$Test
+    [switch]$Test,
+    [string]$PythonExecutable = 'python'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -33,9 +34,9 @@ $venv = Join-Path $work "venv-312-$lockHash"
 $python = Join-Path $venv 'Scripts/python.exe'
 $ready = Join-Path $venv 'packages.ready'
 if (!(Test-Path -LiteralPath $ready) -or !(Test-Path -LiteralPath $python)) {
-    & python -c "import sys, struct; sys.exit(0 if sys.version_info[:2] == (3, 12) and struct.calcsize('P') == 8 else 1)"
+    & $PythonExecutable -c "import sys, struct; sys.exit(0 if sys.version_info[:2] == (3, 12) and struct.calcsize('P') == 8 else 1)"
     if ($LASTEXITCODE -ne 0) { throw 'Python 3.12 x64 est requis pour compiler Minerai OCR.' }
-    & python -m venv $venv
+    & $PythonExecutable -m venv $venv
     if ($LASTEXITCODE -ne 0) { throw "Creation de l'environnement Python OCR impossible." }
     & $python -m pip --disable-pip-version-check install --only-binary=:all: -r $lock
     if ($LASTEXITCODE -ne 0) { throw 'Installation des dependances OCR impossible.' }

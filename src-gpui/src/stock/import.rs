@@ -206,6 +206,21 @@ mod tests {
     use super::{CommodityId, parse_lots};
 
     #[test]
+    fn sadaryx_import_uses_whole_units_without_wiki_methods() {
+        let catalog = [CommodityId {
+            uuid: "93feeedc-6d17-4b86-b8ae-8e0f4ba56cbf".into(),
+            name: "Sadaryx".into(),
+            methods: Some(vec![]),
+            aliases: vec![],
+        }];
+        assert_eq!(
+            parse_lots(r#"[{"cls":"sadaryx","q":377,"qty":12}]"#, &catalog).unwrap()[0].quantity,
+            12.0
+        );
+        assert!(parse_lots(r#"[{"cls":"sadaryx","q":377,"qty":0.012}]"#, &catalog).is_err());
+    }
+
+    #[test]
     fn imports_duplicates_aliases_and_missing_quantities_in_order() {
         let catalog = vec![
             CommodityId {

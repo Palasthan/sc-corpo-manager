@@ -159,7 +159,7 @@ Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
   Dans **Ajouter des lots → Capturer avec l’OCR**, survole une infobulle en jeu et appuie sur
   `+` pour la capturer, ou `-` pour retirer la dernière prise. Clique sur **Terminer** et corrige
   les lectures incomplètes dans l’overlay. Les lots arrivent dans le formulaire Stockage.
-  Saisis le lieu commun, clique sur **Appliquer le lieu**, vérifie les lignes signalées puis
+  Saisis le lieu commun, vérifie les lignes signalées puis
   clique sur **Enregistrer les lots**. Une collecte reçue se retrouve dans Stockage après
   redémarrage avec le même compte et le même serveur.
 - **Salvage** suit les sessions, l’équipage, les volumes, la vente, le partage et les estimations UEX.

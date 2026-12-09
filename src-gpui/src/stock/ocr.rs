@@ -14,6 +14,12 @@ pub(super) struct OcrState {
 }
 
 impl OcrState {
+    pub(super) fn deposit_location<'a>(&'a self, row: &'a DepositRow) -> &'a Entity<InputState> {
+        row.ocr
+            .as_ref()
+            .map_or(&row.location, |source| &self.locations[&source.session])
+    }
+
     pub(super) fn new(inbox: Result<OcrInbox, String>) -> Self {
         Self {
             inbox,
@@ -199,9 +205,29 @@ impl Stock {
             let session = row.session.clone();
             let seed = deposit_seed(row, catalog);
             self.remove_empty_placeholders(cx);
-            self.ocr.locations.entry(session).or_insert_with(|| {
-                cx.new(|cx| InputState::new(window, cx).placeholder("Ex. Orison"))
-            });
+            if !self.ocr.locations.contains_key(&session) {
+                let location = cx.new(|cx| {
+                    InputState::new(window, cx)
+                        .default_value(seed.location.clone())
+                        .placeholder("Ex. Orison")
+                });
+                let capture = session.clone();
+                cx.subscribe(&location, move |this, _, event, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        for index in 0..this.batch.len() {
+                            if this.batch[index]
+                                .ocr
+                                .as_ref()
+                                .is_some_and(|row| row.session == capture)
+                            {
+                                this.save_ocr_review(index, cx);
+                            }
+                        }
+                    }
+                })
+                .detach();
+                self.ocr.locations.insert(session, location);
+            }
             let row = self.make_deposit_row(seed, window, cx);
             self.batch.push(row);
             added = true;
@@ -231,7 +257,10 @@ impl Stock {
             unit: Some(row.quantity_unit),
             quantity: row.quantity.read(cx).value().to_string(),
             quality: row.quality.read(cx).value().to_string(),
-            location: row.location.read(cx).value().to_string(),
+            location: self.ocr.locations[&source.session]
+                .read(cx)
+                .value()
+                .to_string(),
         };
         if let Err(error) = self
             .ocr
@@ -245,65 +274,21 @@ impl Stock {
         }
     }
 
-    pub(super) fn ocr_location(&self, session: &str, locked: bool, cx: &Context<Self>) -> Div {
+    pub(super) fn ocr_location(&self, session: &str, locked: bool) -> Div {
         let input = &self.ocr.locations[session];
-        let session = session.to_owned();
         let count = self
             .batch
             .iter()
             .filter(|row| row.ocr.as_ref().is_some_and(|ocr| ocr.session == session))
             .count();
-        div()
-            .flex()
-            .gap_2()
-            .items_end()
-            .child(
-                div()
-                    .flex_1()
-                    .child(muted(format!(
-                        "Lieu commun aux {count} lot(s) de la collecte"
-                    )))
-                    .child(Input::new(input).w_full().disabled(locked)),
-            )
-            .child(
-                Button::new(format!("stock-ocr-location-{session}"))
-                    .ghost()
-                    .label("Appliquer le lieu")
-                    .disabled(locked)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        let value = this.ocr.locations[&session]
-                            .read(cx)
-                            .value()
-                            .trim()
-                            .to_owned();
-                        this.apply_ocr_location(&session, &value, window, cx);
-                    })),
-            )
-    }
-
-    pub(super) fn apply_ocr_location(
-        &mut self,
-        session: &str,
-        value: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if value.is_empty() {
-            self.ocr.error = Some("Indique un lieu à appliquer aux lots de la collecte.".into());
-        } else {
-            self.ocr.error = None;
-            for index in 0..self.batch.len() {
-                let row = &self.batch[index];
-                if row.ocr.as_ref().is_some_and(|ocr| ocr.session == session) {
-                    row.location.update(cx, |input, cx| {
-                        input.set_value(value.to_owned(), window, cx)
-                    });
-                    self.save_ocr_review(index, cx);
-                }
-            }
-            self.batch_location = None;
-        }
-        cx.notify();
+        div().flex().gap_2().items_end().child(
+            div()
+                .flex_1()
+                .child(muted(format!(
+                    "Lieu commun aux {count} lot(s) de la collecte"
+                )))
+                .child(Input::new(input).w_full().disabled(locked)),
+        )
     }
 
     pub(super) fn close_batch(&mut self, window: &mut Window, cx: &mut Context<Self>) {

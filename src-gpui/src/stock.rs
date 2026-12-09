@@ -108,6 +108,10 @@ impl SelectItem for CommodityId {
 
 impl CommodityId {
     fn stock_unit(&self) -> StockUnit {
+        // The Wiki does not list a mining method for Sadaryx.
+        if self.uuid == "93feeedc-6d17-4b86-b8ae-8e0f4ba56cbf" {
+            return StockUnit::Pieces;
+        }
         StockUnit::from_methods(self.methods.as_deref().unwrap_or_default())
     }
 }
@@ -134,6 +138,7 @@ impl DepositRow {
         catalog: &[CommodityId],
         member: &Member,
         now: &str,
+        location: &Entity<InputState>,
         cx: &App,
     ) -> Result<StockLot, &'static str> {
         let commodity = self
@@ -144,7 +149,7 @@ impl DepositRow {
             .ok_or("Choisis une marchandise du catalogue.")?;
         let unit = commodity.stock_unit();
         let (qty, quality, location) =
-            stock_fields(unit, &self.quantity, &self.quality, &self.location, cx)?;
+            stock_fields(unit, &self.quantity, &self.quality, location, cx)?;
         Ok(StockLot {
             id: self.id.clone(),
             owner: member.handle.clone(),
@@ -620,7 +625,8 @@ impl Stock {
         let now = Timestamp::now().to_string();
         let mut lots = Vec::with_capacity(self.batch.len());
         for row in &mut self.batch {
-            let result = row.lot(catalog, &self.member, &now, cx);
+            let location = self.ocr.deposit_location(row);
+            let result = row.lot(catalog, &self.member, &now, location, cx);
             row.error = result.as_ref().err().map(|message| (*message).to_owned());
             lots.push(result);
         }
@@ -1084,7 +1090,7 @@ impl Stock {
                     .children(row.ocr.as_ref().and_then(|source| {
                         displayed_sessions
                             .insert(source.session.clone())
-                            .then(|| self.ocr_location(&source.session, locked, cx))
+                            .then(|| self.ocr_location(&source.session, locked))
                     }))
                     .children(row.ocr.as_ref().and_then(|source| {
                         let missing = row.commodity.read(cx).selected_value().is_none();
@@ -1132,7 +1138,9 @@ impl Stock {
                                     .w(px(90.))
                                     .child(field("Qualité", &row.quality, locked)),
                             )
-                            .child(field("Lieu", &row.location, locked))
+                            .when(row.ocr.is_none(), |line| {
+                                line.child(field("Lieu", &row.location, locked))
+                            })
                             .child(
                                 Button::new("stock-remove-deposit-row")
                                     .ghost()
@@ -1147,7 +1155,7 @@ impl Stock {
                             ),
                     )
                     .when(
-                        !locked && self.batch_location == Some(location_id),
+                        row.ocr.is_none() && !locked && self.batch_location == Some(location_id),
                         |line| {
                             line.child(
                                 div().flex().flex_wrap().justify_end().gap_1().children(
@@ -1862,10 +1870,11 @@ mod tests {
                                                 assert_eq!(stock.batch[1].quantity.read(cx).value(), "99");
                                                 assert!(stock.batch[3].quantity.read(cx).value().is_empty());
                                                 assert!(stock.batch[4].commodity.read(cx).selected_value().is_none());
-                                                let session = stock.batch[1].ocr.as_ref().unwrap().session.clone();
-                                                stock.apply_ocr_location(&session, "Area18", window, cx);
+                                                stock.ocr.deposit_location(&stock.batch[1]).update(cx, |input,cx| {
+                                                    input.set_value("Area18", window, cx);
+                                                });
                                                 assert_eq!(stock.batch[0].location.read(cx).value(), "Orison");
-                                                assert!(inbox.load().unwrap().iter().all(|row| row.review.as_ref().unwrap().location == "Area18"));
+                                                assert!(stock.batch[1].location.read(cx).value().is_empty());
                                                 for index in (2..5).rev() {
                                                     stock.remove_deposit_row(stock.batch[index].location.entity_id(), cx);
                                                 }

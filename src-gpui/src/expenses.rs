@@ -231,7 +231,10 @@ pub fn parse_amount(text: &str) -> Option<i64> {
 }
 
 pub fn auec(amount: impl Into<i128>) -> String {
-    let amount = amount.into();
+    format!("{}\u{a0}aUEC", auec_number(amount.into()))
+}
+
+pub(crate) fn auec_number(amount: i128) -> String {
     let units = amount.unsigned_abs().to_string();
     let mut text = if amount < 0 {
         String::from("-")
@@ -244,7 +247,7 @@ pub fn auec(amount: impl Into<i128>) -> String {
         }
         text.push(digit);
     }
-    format!("{text}\u{a0}aUEC")
+    text
 }
 
 pub fn name<'a>(id: &'a str, members: &'a [Member], guest: Option<&'a str>) -> &'a str {

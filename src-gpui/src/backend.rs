@@ -309,6 +309,7 @@ impl Authenticated {
 
     pub(crate) fn call(&self, mut body: Value) -> Result<ApiResponse, ApiError> {
         let action = body["action"].as_str().unwrap_or("Requête");
+        let component_stock = body["table"] == crate::component_stock_data::TABLE;
         let label = body["table"]
             .as_str()
             .map_or_else(|| action.to_owned(), |table| format!("{action} · {table}"));
@@ -355,6 +356,13 @@ impl Authenticated {
             (Some("expense_recipient"), _) => "Ton compte ne peut pas valider ce règlement.",
             (Some("stock_changed"), _) => {
                 "Le lot a changé. Actualise le stock avant de le modifier."
+            }
+            (Some("component_stock_changed"), _) => {
+                "Le composant a changé. Actualise le stock avant de le modifier."
+            }
+            (Some("component_stock_invalid"), _) => "Vérifie le composant et le lieu de stockage.",
+            (None, Some("Table inconnue")) if component_stock => {
+                "Le déploiement Apps Script doit être mis à jour pour afficher les composants."
             }
             (Some("stock_migration_required"), _) => {
                 "Le stock doit être migré vers les quantités avec unité."

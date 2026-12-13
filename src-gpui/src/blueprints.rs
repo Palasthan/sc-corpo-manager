@@ -12,6 +12,7 @@ use crate::{
     blueprint_wiki,
     blueprint_wishlist::Wishlist,
     connection::Connection,
+    corporation::Corporation,
     dashboard::{data_error, muted},
     theme::{BORDER, HEADING, MUTED, TEXT, card, heading},
 };
@@ -169,6 +170,7 @@ impl Catalog {
     pub fn new(
         api: Arc<Authenticated>,
         account: WeakEntity<Connection>,
+        corporation: &Entity<Corporation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -217,7 +219,8 @@ impl Catalog {
                 this.refresh_after_import(event, window, cx);
             });
         let catalog = cx.weak_entity();
-        let wishlist = cx.new(|_| Wishlist::new(api.clone(), account.clone(), catalog));
+        let wishlist =
+            cx.new(|cx| Wishlist::new(api.clone(), account.clone(), catalog, corporation, cx));
         let wishlist_subscription = cx.observe(&wishlist, |_, _, cx| cx.notify());
         Self {
             api,
@@ -361,6 +364,7 @@ impl Catalog {
                 )
             })
             .collect();
+        self.wishlist.update(cx, |_, cx| cx.notify());
         self.possessions = self
             .rows
             .iter()
@@ -1147,7 +1151,14 @@ mod tests {
                     gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                         let account = cx.new(|cx| Connection::new(window, cx));
                         cx.new(|cx| {
-                            let mut catalog = Catalog::new(api, account.downgrade(), window, cx);
+                            let corporation = cx.new(|_| {
+                                crate::corporation::Corporation::new(
+                                    api.clone(),
+                                    account.downgrade(),
+                                )
+                            });
+                            let mut catalog =
+                                Catalog::new(api, account.downgrade(), &corporation, window, cx);
                             catalog.tab = Tab::Wiki;
                             catalog
                         })

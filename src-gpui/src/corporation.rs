@@ -13,6 +13,9 @@ use serde_json::{Value, json};
 
 use crate::{
     backend::{ApiError, Authenticated, Member, MemberStatus},
+    component_stock_data::{
+        self, ComponentChange, ComponentDeposit, ComponentLot, ComponentUpdate,
+    },
     connection::Connection,
     expenses::{Expense, ExpenseChange, ExpenseLedger, ExpenseUpdate, Receipt},
     refinery_data::{RefineryChange, RefineryJob},
@@ -31,8 +34,10 @@ pub enum View {
     Tricount,
     Refinery,
     Hangar,
+    Blueprints,
     Salvage,
     Stock,
+    ComponentStock,
 }
 
 pub struct Corporation {
@@ -47,6 +52,7 @@ pub struct Corporation {
     pub refinery: Option<Snapshot<RefineryJob>>,
     pub salvage: Option<Snapshot<SalvageSession>>,
     pub stock: Option<Snapshot<StockLot>>,
+    pub component_stock: Option<Snapshot<ComponentLot>>,
     pub reading: bool,
     pub saving: bool,
     pub error: Option<String>,
@@ -66,6 +72,7 @@ impl Corporation {
             refinery: None,
             salvage: None,
             stock: None,
+            component_stock: None,
             reading: false,
             saving: false,
             error: None,
@@ -611,6 +618,69 @@ impl Corporation {
         }
     }
 
+    pub fn change_component_stock(
+        &mut self,
+        change: ComponentChange,
+        on_finished: impl FnOnce(Result<(), String>, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.change_rows(
+            View::ComponentStock,
+            move |api| change.send(api),
+            |this, update| this.apply_component_update(update),
+            on_finished,
+            cx,
+        );
+    }
+
+    pub fn deposit_components(
+        &mut self,
+        deposits: Vec<ComponentDeposit>,
+        on_finished: impl FnOnce(Result<ComponentDepositStatuses, String>, &mut App) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.run_change(
+            move |api| component_stock_data::send_deposits(api, deposits),
+            move |this, result, cx| match result {
+                Ok(results) => {
+                    let statuses = results
+                        .into_iter()
+                        .map(|(id, result)| {
+                            let status = result
+                                .map(|update| this.apply_component_update(update))
+                                .map_err(ApiError::message);
+                            (id, status)
+                        })
+                        .collect();
+                    on_finished(Ok(statuses), cx);
+                    this.load(false, cx);
+                }
+                Err(error) => {
+                    let invalid_token = matches!(error, ApiError::InvalidToken);
+                    on_finished(Err(error.message()), cx);
+                    if invalid_token {
+                        this.reject_token(cx);
+                    } else if this.target != Some(View::ComponentStock) {
+                        this.load(false, cx);
+                    }
+                }
+            },
+            cx,
+        );
+    }
+
+    fn apply_component_update(&mut self, update: ComponentUpdate) {
+        if let Some(snapshot) = &mut self.component_stock {
+            match update {
+                ComponentUpdate::Saved(lot) => {
+                    snapshot.rows.retain(|row| row.deposit.id != lot.deposit.id);
+                    snapshot.rows.push(lot);
+                }
+                ComponentUpdate::Removed(id) => snapshot.rows.retain(|row| row.deposit.id != id),
+            }
+        }
+    }
+
     fn change_rows<T: Send + 'static>(
         &mut self,
         view: View,
@@ -706,6 +776,7 @@ impl Corporation {
             Table::Refinery => self.refinery.as_ref().is_some_and(Snapshot::fresh),
             Table::Salvage => self.salvage.as_ref().is_some_and(Snapshot::fresh),
             Table::Stock => self.stock.as_ref().is_some_and(Snapshot::fresh),
+            Table::ComponentStock => self.component_stock.as_ref().is_some_and(Snapshot::fresh),
         }
     }
 
@@ -719,6 +790,7 @@ impl Corporation {
             Rows::Refinery(rows) => self.refinery = Some(Snapshot::new(rows)),
             Rows::Salvage(rows) => self.salvage = Some(Snapshot::new(rows)),
             Rows::Stock(rows) => self.stock = Some(Snapshot::new(rows)),
+            Rows::ComponentStock(rows) => self.component_stock = Some(Snapshot::new(rows)),
         }
     }
 }
@@ -727,6 +799,8 @@ pub struct Snapshot<T> {
     pub rows: Vec<T>,
     expires: Instant,
 }
+
+pub type ComponentDepositStatuses = Vec<(String, Result<(), String>)>;
 
 pub struct TricountSnapshot {
     pub entries: Snapshot<Expense>,
@@ -757,6 +831,7 @@ enum Table {
     Refinery,
     Salvage,
     Stock,
+    ComponentStock,
 }
 
 impl Table {
@@ -770,6 +845,7 @@ impl Table {
             Self::Refinery => "refinery",
             Self::Salvage => "salvage",
             Self::Stock => "stock",
+            Self::ComponentStock => component_stock_data::TABLE,
         }
     }
 
@@ -816,6 +892,7 @@ impl Table {
                 sort_stock(&mut lots);
                 Ok(Rows::Stock(lots))
             }
+            Self::ComponentStock => Ok(Rows::ComponentStock(rows(self, value)?)),
             Self::Expenses => {
                 let (mut expenses, mut receipts, revision) = match serde_json::from_value(value) {
                     Ok(ExpenseLedger::Shared {
@@ -852,7 +929,9 @@ impl View {
             Self::Tricount => "Tricount",
             Self::Refinery => "Fonderie",
             Self::Hangar => "Mon hangar",
+            Self::Blueprints => "Blueprints",
             Self::Stock => "Stockage",
+            Self::ComponentStock => "Stockage des composants",
             Self::Salvage => "Salvage",
         }
     }
@@ -860,11 +939,13 @@ impl View {
     fn tables(self) -> &'static [Table] {
         match self {
             Self::Members => &[Table::Members],
+            Self::Blueprints => &[Table::Members],
             Self::Fleet => &[Table::Ships, Table::Members],
             Self::Tricount => &[Table::Expenses, Table::Members],
             Self::Refinery => &[Table::Refinery],
             Self::Salvage => &[Table::Salvage, Table::Members],
             Self::Stock => &[Table::Stock],
+            Self::ComponentStock => &[Table::ComponentStock],
             Self::Hangar => &[
                 Table::Members,
                 Table::Ships,
@@ -893,6 +974,7 @@ enum Rows {
     Refinery(Vec<RefineryJob>),
     Salvage(Vec<SalvageSession>),
     Stock(Vec<StockLot>),
+    ComponentStock(Vec<ComponentLot>),
 }
 
 fn sort_refinery(jobs: &mut [RefineryJob]) {

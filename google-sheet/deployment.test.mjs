@@ -688,6 +688,57 @@ test('stock deposit batches share a read and lock, accumulate in order and retai
   assert.equal(batch().ok, false);
 });
 
+test('component stock keeps distinct copies and recovers a partially written batch', () => {
+  const { post, corpoWrites, failAtWrite } = deployment();
+  const table = 'component_stock';
+  const first = {
+    id: 'cmp_00000000-0000-4000-8000-000000000001',
+    data: {
+      item_uuid: '67b6c401-1017-4c39-93f6-8305c4c67f69', name: 'AbsoluteZero',
+      classification: 'Cooler', size: 2, grade: 'B', class: 'Competition', location: ' Orison ',
+      owner: 'Boreal', owner_id: 'another-member',
+    },
+  };
+  const second = { ...first, id: 'cmp_00000000-0000-4000-8000-000000000002' };
+  const invalid = { ...first, id: 'cmp_00000000-0000-4000-8000-000000000003', data: { ...first.data, location: ' ' } };
+  const batch = (...deposits) => post({ action: 'component_stock_deposit_many', token: legacyToken, deposits });
+  const list = (token = legacyToken) => post({ action: 'list', token, table }).items;
+  failAtWrite(corpoWrites() + 1);
+  assert.equal(batch(first, second).ok, false);
+  assert.deepEqual(list().map((row) => row.id), [first.id]);
+  failAtWrite(-1);
+  const reply = batch(first, invalid, second).results;
+  assert.deepEqual(reply.map((row) => row.ok), [true, false, true]);
+  assert.deepEqual(list(secondToken).map((row) => row.id), [first.id, second.id]);
+  const saved = reply[0].item;
+  assert.equal(saved.owner, 'Aurore');
+  assert.equal(saved.owner_id, post({ action: 'me', token: legacyToken }).member.id);
+  assert.equal(saved.location, 'Orison');
+  assert.equal(saved.class, 'Competition');
+  assert.deepEqual(post({ action: 'list', token: legacyToken, table: 'stock' }).items, []);
+
+  const edit = {
+    action: 'component_stock_edit', token: legacyToken, id: first.id,
+    expectedRevision: saved.revision, data: { ...first.data, location: 'Area18' },
+  };
+  const deletion = { action: 'component_stock_delete', token: legacyToken, id: first.id, expectedRevision: saved.revision };
+  assert.equal(post({ ...edit, token: secondToken }).ok, false);
+  assert.equal(post({ ...deletion, token: secondToken }).ok, false);
+  assert.equal(post({ ...edit, action: 'upsert', table }).ok, false);
+  assert.equal(post({ ...deletion, action: 'del', table }).ok, false);
+  assert.equal(post({ ...edit, data: { ...edit.data, size: 2.5 } }).ok, false);
+  const edited = post(edit).item;
+  assert.equal(edited.revision, saved.revision + 1);
+  assert.equal(edited.location, 'Area18');
+  assert.deepEqual(batch(first).results[0].item, edited);
+  assert.equal(post(edit).code, 'component_stock_changed');
+  assert.equal(post(deletion).code, 'component_stock_changed');
+  assert.equal(post({ ...deletion, expectedRevision: edited.revision }).removedId, first.id);
+  assert.equal(post({ ...deletion, expectedRevision: edited.revision }).removedId, first.id);
+  assert.equal(batch(first).results[0].item, null);
+  assert.deepEqual(list().map((row) => row.id), [second.id]);
+});
+
 test('stock edits and moves merge quantities and preserve the replay receipts of both lots', () => {
   const { post } = deployment();
   const deposits = ['018ee8fa-12f1-4317-a711-4a6cfa213001', '018ee8fa-12f1-4317-a711-4a6cfa213002'];

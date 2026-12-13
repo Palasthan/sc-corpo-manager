@@ -8,6 +8,8 @@ mod blueprint_quality;
 mod blueprint_wiki;
 mod blueprint_wishlist;
 mod blueprints;
+mod component_stock;
+mod component_stock_data;
 mod confirmation;
 mod connection;
 mod corporation;
@@ -35,7 +37,9 @@ mod ship_detail;
 mod starfield;
 mod stock;
 mod stock_data;
+mod stock_locations;
 mod stock_ocr;
+mod stock_workspace;
 mod table_sort;
 mod theme;
 mod tricount;
@@ -65,7 +69,7 @@ use crate::{
     refinery::Refinery,
     salvage::Salvage,
     starfield::Starfield,
-    stock::Stock,
+    stock_workspace::StockWorkspace,
     theme::{BACKGROUND, HEADING, MUTED, TEXT, card, heading},
     tricount::Tricount,
 };
@@ -165,7 +169,7 @@ struct Shell {
     news: Option<Entity<News>>,
     tricount: Option<Entity<Tricount>>,
     refinery: Option<Entity<Refinery>>,
-    stock: Option<Entity<Stock>>,
+    stock: Option<Entity<StockWorkspace>>,
     salvage: Option<Entity<Salvage>>,
     hangar_member: Option<String>,
     planning: Option<Entity<Planning>>,
@@ -354,7 +358,9 @@ impl Shell {
                 self.members_search
                     .update(cx, |input, cx| input.set_value("", window, cx));
                 let account = self.account.downgrade();
-                let catalog = cx.new(|cx| Catalog::new(api.clone(), account.clone(), window, cx));
+                let data = cx.new(|_| Corporation::new(api.clone(), account.clone()));
+                let catalog =
+                    cx.new(|cx| Catalog::new(api.clone(), account.clone(), &data, window, cx));
                 cx.observe(&catalog, |_, _, cx| cx.notify()).detach();
                 let live = cx.new(|cx| {
                     blueprint_live::LiveBlueprints::new(
@@ -378,7 +384,6 @@ impl Shell {
                 .detach();
                 self.live_blueprints = Some(live);
                 self.catalog = Some(catalog);
-                let data = cx.new(|_| Corporation::new(api, account.clone()));
                 self.planning = Some(cx.new(|cx| Planning::new(data.clone(), account.clone(), cx)));
                 self.fleet = Some(cx.new(|cx| Fleet::new(data.clone(), account, window, cx)));
                 cx.observe_in(&data, window, |shell, _, window, cx| {
@@ -482,14 +487,16 @@ impl Shell {
             let endpoint = account.endpoint().to_owned();
             if page == Page::Stock && self.stock.is_none() {
                 let member = member.clone();
-                let stock = cx.new(|cx| Stock::new(data.clone(), &endpoint, member, window, cx));
-                stock.update(cx, |stock, cx| stock.load_catalog(window, cx));
+                let account = self.account.downgrade();
+                let stock = cx.new(|cx| {
+                    StockWorkspace::new(data.clone(), account, &endpoint, member, window, cx)
+                });
                 self.stock = Some(stock);
             }
             if page == Page::Stock
                 && let Some(stock) = &self.stock
             {
-                stock.update(cx, |stock, cx| stock.refresh_ocr(window, cx));
+                stock.update(cx, |stock, cx| stock.on_visit(window, cx));
             }
             if page == Page::Salvage && self.salvage.is_none() {
                 let member_id = member.id.clone();
@@ -515,7 +522,8 @@ impl Shell {
                 Page::Tricount => Some(View::Tricount),
                 Page::Refinery => Some(View::Refinery),
                 Page::Hangar => Some(View::Hangar),
-                Page::Stock => Some(View::Stock),
+                Page::Blueprints => Some(View::Blueprints),
+                Page::Stock => self.stock.as_ref().map(|stock| stock.read(cx).view()),
                 Page::Salvage => Some(View::Salvage),
                 Page::Planning => Some(View::Planning),
                 _ => None,

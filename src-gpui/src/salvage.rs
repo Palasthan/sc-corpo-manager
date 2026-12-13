@@ -8,6 +8,7 @@ use gpui_kit::{
         date_picker::{DatePicker, DatePickerState},
         input::{Input, InputEvent, InputState},
         menu::{DropdownMenu, PopupMenuItem},
+        tooltip::Tooltip,
     },
     prelude::FluentBuilder,
     *,
@@ -20,7 +21,7 @@ use crate::{
     corporation::Corporation,
     dashboard::{data_error, muted},
     expense_queue::PendingQueue,
-    expenses::{auec, manual_player, parse_amount},
+    expenses::{auec, auec_number, manual_player, parse_amount},
     salvage_data::{
         CmType, SalvageChange, SalvageSession, SalvageStatus, crew_handle, sale_prices,
     },
@@ -232,6 +233,7 @@ impl Salvage {
         let id = session.id.clone();
         let session_edit = session.clone();
         let remove_id = id.clone();
+        let cm_type = session.cm_type;
         let actions = match draft {
             Some(draft) => match &draft.error {
                 Some(error) => {
@@ -239,25 +241,29 @@ impl Salvage {
                     div().child(
                         Button::new(format!("salvage-retry-{id}"))
                             .ghost()
-                            .label("Réessayer")
-                            .tooltip(error.clone())
+                            .small()
+                            .icon(IconName::RefreshCw)
+                            .accessibility_label("Réessayer l’enregistrement")
+                            .tooltip(format!("Réessayer · {error}"))
                             .disabled(busy)
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.send(SalvageChange::Create(session.clone()), cx)
                             })),
                     )
                 }
-                None => div().child(muted("Enregistrement…")),
+                None => div().child(muted("Sauvegarde…")),
             },
             None if session.status == SalvageStatus::Closed => div(),
             None => div()
                 .flex()
-                .flex_wrap()
                 .gap_1()
                 .child(
                     Button::new(format!("salvage-edit-{id}"))
                         .ghost()
+                        .small()
                         .label("Modifier")
+                        .accessibility_label("Modifier la session")
+                        .tooltip("Modifier la session")
                         .disabled(busy)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
@@ -267,7 +273,10 @@ impl Salvage {
                 .child(
                     Button::new(format!("salvage-delete-{id}"))
                         .danger()
-                        .label("Suppr.")
+                        .small()
+                        .icon(IconName::Delete)
+                        .accessibility_label("Supprimer la session")
+                        .tooltip("Supprimer la session")
                         .disabled(busy)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
@@ -283,23 +292,28 @@ impl Salvage {
                         this.open_detail(id.clone(), window, cx);
                     }))
             })
-            .children(
-                [
-                    date_label(session),
-                    session.crew.join(", "),
-                    quantity(session.rmc_scu),
-                    quantity(session.cm_scu),
-                    session.cm_type.label().into(),
-                    quantity(session.refined()),
-                    money(session.gross()),
-                    money(-session.costs),
-                    money(session.net()),
-                    money(session.share()),
-                ]
-                .into_iter()
-                .enumerate()
-                .map(|(index, value)| cell(index).child(value)),
-            )
+            .children([
+                cell(0).child(date_label(session)),
+                text_cell(1, session.crew.join(", ")),
+                text_cell(2, quantity(session.rmc_scu)),
+                text_cell(3, quantity(session.cm_scu)),
+                cell(4).child(
+                    div()
+                        .id("cm-type")
+                        .truncate()
+                        .tooltip(move |window, cx| Tooltip::new(cm_type.label()).build(window, cx))
+                        .child(match cm_type {
+                            CmType::Rubble => "Débris",
+                            CmType::Pieces => "Morceaux",
+                            CmType::Salvage => "Récupération",
+                        }),
+                ),
+                text_cell(5, quantity(session.refined())),
+                text_cell(6, auec_number(rounded_amount(session.gross()))),
+                text_cell(7, auec_number(rounded_amount(-session.costs))),
+                text_cell(8, auec_number(rounded_amount(session.net()))),
+                text_cell(9, auec_number(rounded_amount(session.share()))),
+            ])
             .child(
                 cell(10)
                     .text_color(rgb(session.status.color()))
@@ -401,9 +415,7 @@ impl Render for Salvage {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .child(muted(
-                "Journal des sessions, matériaux récoltés et répartition des gains.",
-            ))
+            .child(muted("Volumes en SCU · Montants en aUEC"))
             .children(
                 self.error
                     .as_ref()
@@ -458,64 +470,58 @@ impl Render for Salvage {
                     ),
             )
             .child(
-                div()
+                card()
                     .id("salvage-history")
+                    .min_w_0()
                     .w_full()
                     .flex_shrink_0()
-                    .overflow_x_scroll()
+                    .p_0()
+                    .gap_0()
                     .child(
-                        card()
-                            .p_0()
-                            .gap_0()
-                            .min_w(px(1160.0))
-                            .child(
-                                row()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(HEADING))
-                                    .children(
-                                        [
-                                            "Date",
-                                            "Équipage",
-                                            "RMC (SCU)",
-                                            "CM (SCU)",
-                                            "Type CM",
-                                            "CM raffiné",
-                                            "Valeur brute",
-                                            "Coûts",
-                                            "Bénéfice net",
-                                            "Part/joueur",
-                                            "Statut",
-                                            "Actions",
-                                        ]
-                                        .into_iter()
-                                        .enumerate()
-                                        .map(
-                                            |(index, label)| {
-                                                cell(index).child(table_sort::header(
-                                                    cx,
-                                                    Table::Salvage,
-                                                    index,
-                                                    label,
-                                                ))
-                                            },
-                                        ),
-                                    ),
-                            )
+                        row()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(HEADING))
                             .children(
-                                rows.iter()
-                                    .map(|(session, draft)| self.row(session, *draft, busy, cx)),
-                            )
-                            .when(rows.is_empty(), |table| {
-                                table.child(
-                                    muted(if data.reading {
-                                        "Chargement des sessions…"
-                                    } else {
-                                        "Aucune session."
-                                    })
-                                    .p_3(),
-                                )
-                            }),
-                    ),
+                                [
+                                    "Date",
+                                    "Équipage",
+                                    "RMC",
+                                    "CM",
+                                    "Type CM",
+                                    "Raffiné",
+                                    "Brut",
+                                    "Coûts",
+                                    "Net",
+                                    "Part/joueur",
+                                    "Statut",
+                                    "Actions",
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, label)| {
+                                    cell(index).child(table_sort::header(
+                                        cx,
+                                        Table::Salvage,
+                                        index,
+                                        label,
+                                    ))
+                                }),
+                            ),
+                    )
+                    .children(
+                        rows.iter()
+                            .map(|(session, draft)| self.row(session, *draft, busy, cx)),
+                    )
+                    .when(rows.is_empty(), |table| {
+                        table.child(
+                            muted(if data.reading {
+                                "Chargement des sessions…"
+                            } else {
+                                "Aucune session."
+                            })
+                            .p_3(),
+                        )
+                    }),
             )
     }
 }
@@ -1456,8 +1462,12 @@ fn quantity(value: f64) -> String {
 }
 
 fn money(value: f64) -> String {
+    auec(rounded_amount(value))
+}
+
+fn rounded_amount(value: f64) -> i128 {
     // Match Math.round for the negative half-unit case as well.
-    auec((value + 0.5).floor() as i128)
+    (value + 0.5).floor() as i128
 }
 
 fn date_label(session: &SalvageSession) -> String {
@@ -1471,16 +1481,37 @@ fn row() -> Div {
         .flex()
         .w_full()
         .items_center()
-        .gap_2()
-        .px_3()
+        .gap_1()
+        .px_2()
+        .text_sm()
         .py_2()
         .border_b_1()
         .border_color(rgba(BORDER))
 }
 
 fn cell(index: usize) -> Div {
-    let weight = [0.9, 1.5, 0.7, 0.7, 1.45, 0.8, 1.0, 0.95, 1.0, 1.0, 1.1, 1.4][index];
+    let weight = match index {
+        0 => return div().w(px(76.0)).flex_shrink_0(),
+        11 => return div().w(px(88.0)).flex_shrink_0(),
+        1 => 1.65,
+        2 | 3 => 0.65,
+        4 => 1.15,
+        5 => 0.8,
+        9 | 10 => 1.2,
+        _ => 1.0,
+    };
     div().min_w_0().flex_basis(px(0.0)).flex_grow(weight)
+}
+
+fn text_cell(index: usize, value: String) -> Div {
+    let value = SharedString::from(value);
+    cell(index).child(
+        div()
+            .id(index)
+            .truncate()
+            .child(value.clone())
+            .tooltip(move |window, cx| Tooltip::new(value.clone()).build(window, cx)),
+    )
 }
 
 fn detail_row(label: impl Into<SharedString>, value: String) -> Div {

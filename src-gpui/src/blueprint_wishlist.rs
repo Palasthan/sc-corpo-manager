@@ -1,8 +1,11 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use gpui_kit::{
     base::Disableable,
-    component::button::{Button, ButtonVariants},
+    component::{
+        Icon, IconName,
+        button::{Button, ButtonVariants},
+    },
     prelude::FluentBuilder,
     *,
 };
@@ -13,7 +16,9 @@ use crate::{
     blueprint_wiki::Entry,
     blueprints::{Catalog, action_row, detail_row, row},
     connection::Connection,
+    corporation::Corporation,
     dashboard::{data_error, muted},
+    table_sort::{self, Key, Table},
     theme::{BACKGROUND, HEADING, card},
 };
 
@@ -27,6 +32,7 @@ pub(super) struct Wishlist {
     api: Arc<Authenticated>,
     account: WeakEntity<Connection>,
     catalog: WeakEntity<Catalog>,
+    corporation: WeakEntity<Corporation>,
     rows: Vec<BlueprintWish>,
     loaded: bool,
     busy: bool,
@@ -39,11 +45,18 @@ impl Wishlist {
         api: Arc<Authenticated>,
         account: WeakEntity<Connection>,
         catalog: WeakEntity<Catalog>,
+        corporation: &Entity<Corporation>,
+        cx: &mut Context<Self>,
     ) -> Self {
+        cx.observe(corporation, |_, _, cx| cx.notify()).detach();
+        if let Some(account) = account.upgrade() {
+            cx.observe(&account, |_, _, cx| cx.notify()).detach();
+        }
         Self {
             api,
             account,
             catalog,
+            corporation: corporation.downgrade(),
             rows: Vec::new(),
             loaded: false,
             busy: false,
@@ -211,6 +224,8 @@ impl Wishlist {
         &self,
         wish: &BlueprintWish,
         member: Option<&str>,
+        possessed: bool,
+        accent: u32,
         view: &Entity<Self>,
         cx: &App,
     ) -> Div {
@@ -239,10 +254,23 @@ impl Wishlist {
         let holders = self.catalog.upgrade().map_or_else(String::new, |catalog| {
             catalog.read(cx).holders_for(&wish.name).to_owned()
         });
+        let possession = div().when(possessed, |cell| {
+            cell.child(
+                div()
+                    .id(format!("wishlist-possession-{}", wish.id))
+                    .aria_label("Possédé par un autre membre de la corpo")
+                    .child(Icon::new(IconName::Check).text_color(rgb(accent))),
+            )
+        });
         action_row(
             detail_row(
                 SharedString::from(format!("blueprint-wish-{}", wish.id)),
-                columns(wish.name.clone(), category, wish.owner_name.clone()),
+                columns(
+                    wish.name.clone(),
+                    category,
+                    wish.owner_name.clone(),
+                    possession,
+                ),
                 wish.name.clone(),
                 Some(wish.blueprint_uuid),
                 holders,
@@ -256,6 +284,65 @@ impl Render for Wishlist {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         let list = view.clone();
+        let accent = self
+            .account
+            .upgrade()
+            .map(|account| account.read(cx).accent())
+            .unwrap_or_default()
+            .color();
+        let catalog = self.catalog.upgrade();
+        let members = self
+            .corporation
+            .upgrade()
+            .and_then(|corporation| corporation.read(cx).members.as_ref());
+        let member_ids: HashMap<_, _> = members
+            .into_iter()
+            .flat_map(|snapshot| &snapshot.rows)
+            .map(|member| (member.handle.trim().to_lowercase(), member.id.as_str()))
+            .collect();
+        let mut order: Vec<_> = self
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(index, wish)| {
+                let possessed = catalog.as_ref().is_some_and(|catalog| {
+                    held_by_other_member(
+                        catalog.read(cx).holders_for(&wish.name),
+                        &wish.owner_id,
+                        &member_ids,
+                    )
+                });
+                (index, possessed)
+            })
+            .collect();
+        let member = self.member_id(cx);
+        table_sort::sort(
+            cx,
+            Table::BlueprintWishlist,
+            &mut order,
+            |&(index, possessed), column| {
+                let wish = &self.rows[index];
+                match column {
+                    0 => Key::text(wish.name.as_str()),
+                    1 => Key::text(wish.category.as_str()),
+                    2 => Key::text(wish.owner_name.as_str()),
+                    3 => Key::integer(u8::from(possessed)),
+                    _ => Key::integer(u8::from(Some(wish.owner_id.as_str()) == member)),
+                }
+            },
+        );
+        let [name, category, owner, possessed, action] = table_sort::headers_with(
+            cx,
+            Table::BlueprintWishlist,
+            [
+                "Blueprint",
+                "Type",
+                "Membre",
+                "Possédé par la corpo",
+                "Action",
+            ],
+            |_, _| {},
+        );
         div()
             .flex()
             .flex_col()
@@ -271,7 +358,7 @@ impl Render for Wishlist {
                     .min_h_0()
                     .overflow_hidden()
                     .child(
-                        action_row(columns("Blueprint", "Type", "Membre"), "Action")
+                        action_row(columns(name, category, owner, possessed), action)
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(HEADING)),
                     )
@@ -282,15 +369,18 @@ impl Render for Wishlist {
                         table.child(
                             uniform_list(
                                 "blueprint-wishlist-rows",
-                                self.rows.len(),
+                                order.len(),
                                 move |range, _, cx| {
                                     let wishlist = list.read(cx);
                                     let member = wishlist.member_id(cx);
                                     range
                                         .map(|index| {
+                                            let (index, possessed) = order[index];
                                             wishlist.wish_row(
                                                 &wishlist.rows[index],
                                                 member,
+                                                possessed,
+                                                accent,
                                                 &list,
                                                 cx,
                                             )
@@ -307,7 +397,20 @@ impl Render for Wishlist {
     }
 }
 
-fn columns(name: impl IntoElement, category: impl IntoElement, member: impl IntoElement) -> Div {
+fn held_by_other_member(holders: &str, owner_id: &str, members: &HashMap<String, &str>) -> bool {
+    holders.split(',').any(|holder| {
+        members
+            .get(&holder.trim().to_lowercase())
+            .is_some_and(|&id| id != owner_id)
+    })
+}
+
+fn columns(
+    name: impl IntoElement,
+    category: impl IntoElement,
+    member: impl IntoElement,
+    possessed: impl IntoElement,
+) -> Div {
     row()
         .child(div().flex_1().min_w_0().truncate().child(name))
         .child(
@@ -318,4 +421,35 @@ fn columns(name: impl IntoElement, category: impl IntoElement, member: impl Into
                 .child(category),
         )
         .child(div().flex_1().min_w_0().truncate().child(member))
+        .child(
+            div()
+                .flex()
+                .justify_center()
+                .items_center()
+                .w(px(150.0))
+                .flex_shrink_0()
+                .child(possessed),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::held_by_other_member;
+    use std::collections::HashMap;
+
+    #[test]
+    fn wishlist_possession_requires_a_different_member_of_the_corporation() {
+        let members = HashMap::from([
+            ("alpha".to_owned(), "owner-1"),
+            ("bravo".to_owned(), "owner-2"),
+        ]);
+        assert!(!held_by_other_member(
+            " ALPHA , AncienMembre",
+            "owner-1",
+            &members
+        ));
+        assert!(held_by_other_member("ALPHA, bRaVo ", "owner-1", &members));
+        assert!(held_by_other_member("Alpha", "owner-2", &members));
+        assert!(!held_by_other_member(" ", "owner-1", &members));
+    }
 }

@@ -10,14 +10,18 @@ pub(super) struct OcrState {
     pub(super) error: Option<String>,
     loaded: bool,
     pending_receipts: BTreeSet<String>,
-    locations: BTreeMap<String, Entity<InputState>>,
+    locations: BTreeMap<String, LocationPicker>,
 }
 
 impl OcrState {
-    pub(super) fn deposit_location<'a>(&'a self, row: &'a DepositRow) -> &'a Entity<InputState> {
-        row.ocr
-            .as_ref()
-            .map_or(&row.location, |source| &self.locations[&source.session])
+    pub(super) fn deposit_location<'a>(&'a self, row: &'a DepositRow) -> &'a LocationPicker {
+        match &row.ocr {
+            Some(source) => &self.locations[&source.session],
+            None => row
+                .location
+                .as_ref()
+                .expect("Manual stock rows have a location picker"),
+        }
     }
 
     pub(super) fn new(inbox: Result<OcrInbox, String>) -> Self {
@@ -206,25 +210,19 @@ impl Stock {
             let seed = deposit_seed(row, catalog);
             self.remove_empty_placeholders(cx);
             if !self.ocr.locations.contains_key(&session) {
-                let location = cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .default_value(seed.location.clone())
-                        .placeholder("Ex. Orison")
-                });
+                let location = LocationPicker::new(
+                    &self.locations,
+                    LocationSeed::Draft(seed.location.clone()),
+                    window,
+                    cx,
+                );
                 let capture = session.clone();
-                cx.subscribe(&location, move |this, _, event, cx| {
-                    if matches!(event, InputEvent::Change) {
-                        for index in 0..this.batch.len() {
-                            if this.batch[index]
-                                .ocr
-                                .as_ref()
-                                .is_some_and(|row| row.session == capture)
-                            {
-                                this.save_ocr_review(index, cx);
-                            }
-                        }
-                    }
-                })
+                cx.subscribe(
+                    &location.select,
+                    move |this, _, _: &SelectEvent<SearchableVec<LocationChoice>>, cx| {
+                        this.save_ocr_location(&capture, cx);
+                    },
+                )
                 .detach();
                 self.ocr.locations.insert(session, location);
             }
@@ -234,16 +232,34 @@ impl Stock {
         }
         if added {
             self.ocr.message = None;
-            self.batch_location = None;
         }
         cx.notify();
     }
 
-    pub(super) fn save_ocr_input(&mut self, input: &Entity<InputState>, cx: &mut Context<Self>) {
-        if let Some(position) = self.batch.iter().position(|row| {
-            row.ocr.is_some() && [&row.location, &row.quality, &row.quantity].contains(&input)
-        }) {
+    pub(super) fn save_ocr_input(
+        &mut self,
+        input: Entity<InputState>,
+        event: &InputEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(event, InputEvent::Change)
+            && let Some(position) = self.batch.iter().position(|row| {
+                row.ocr.is_some() && (row.quality == input || row.quantity == input)
+            })
+        {
             self.save_ocr_review(position, cx);
+        }
+    }
+
+    pub(super) fn save_ocr_location(&mut self, session: &str, cx: &mut Context<Self>) {
+        for index in 0..self.batch.len() {
+            if self.batch[index]
+                .ocr
+                .as_ref()
+                .is_some_and(|row| row.session == session)
+            {
+                self.save_ocr_review(index, cx);
+            }
         }
     }
 
@@ -258,9 +274,15 @@ impl Stock {
             quantity: row.quantity.read(cx).value().to_string(),
             quality: row.quality.read(cx).value().to_string(),
             location: self.ocr.locations[&source.session]
-                .read(cx)
-                .value()
-                .to_string(),
+                .value(cx)
+                .or_else(|| {
+                    source
+                        .review
+                        .as_ref()
+                        .map(|review| review.location.as_str())
+                })
+                .unwrap_or_default()
+                .to_owned(),
         };
         if let Err(error) = self
             .ocr
@@ -274,27 +296,36 @@ impl Stock {
         }
     }
 
-    pub(super) fn ocr_location(&self, session: &str, locked: bool) -> Div {
-        let input = &self.ocr.locations[session];
-        let count = self
+    pub(super) fn ocr_location(&self, session: &str, locked: bool, cx: &App) -> Div {
+        let location = &self.ocr.locations[session];
+        let rows: Vec<_> = self
             .batch
             .iter()
-            .filter(|row| row.ocr.as_ref().is_some_and(|ocr| ocr.session == session))
-            .count();
-        div().flex().gap_2().items_end().child(
-            div()
-                .flex_1()
-                .child(muted(format!(
-                    "Lieu commun aux {count} lot(s) de la collecte"
-                )))
-                .child(Input::new(input).w_full().disabled(locked)),
-        )
+            .filter_map(|row| row.ocr.as_ref().filter(|ocr| ocr.session == session))
+            .collect();
+        let previous = location
+            .value(cx)
+            .is_none()
+            .then(|| {
+                rows.iter()
+                    .filter_map(|row| row.review.as_ref())
+                    .find(|review| !review.location.trim().is_empty())
+            })
+            .flatten();
+        div()
+            .child(muted(format!(
+                "Lieu commun aux {} lot(s) de la collecte",
+                rows.len()
+            )))
+            .child(location.render(locked))
+            .children(
+                previous.map(|review| muted(format!("Lieu à vérifier · {}", review.location))),
+            )
     }
 
     pub(super) fn close_batch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.batch.iter().any(|row| row.ocr.is_some()) {
             self.batch.clear();
-            self.batch_location = None;
             cx.notify();
             return;
         }
@@ -313,10 +344,10 @@ impl Stock {
                         .batch
                         .iter()
                         .filter(|row| ids.contains(&row.id))
-                        .map(|row| row.location.entity_id())
+                        .map(|row| row.id.clone())
                         .collect();
                     for target in targets {
-                        this.remove_deposit_row(target, cx);
+                        this.remove_deposit_row(&target, cx);
                     }
                 });
             }
@@ -324,11 +355,8 @@ impl Stock {
         .detach();
     }
 
-    pub(super) fn discard_ocr_row(&mut self, location: EntityId) -> Result<(), String> {
-        if let Some(row) = self
-            .batch
-            .iter()
-            .find(|row| row.location.entity_id() == location)
+    pub(super) fn discard_ocr_row(&mut self, id: &str) -> Result<(), String> {
+        if let Some(row) = self.batch.iter().find(|row| row.id == id)
             && row.ocr.is_some()
         {
             self.ocr.inbox()?.remove(&row.id)?;

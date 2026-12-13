@@ -14,12 +14,14 @@ pub(crate) enum Table {
     Members,
     Fleet,
     Stock,
+    ComponentStock,
     Salvage,
     Expenses,
     RefineryDone,
     RefineryCatalog,
     CorpoBlueprints,
     WikiBlueprints,
+    BlueprintWishlist,
     Diagnostics,
 }
 

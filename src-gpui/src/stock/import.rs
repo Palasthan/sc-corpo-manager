@@ -2,14 +2,15 @@ use gpui_kit::{
     component::{
         WindowExt,
         button::{Button, ButtonVariants},
-        input::{Input, InputState, Textarea, TextareaState},
+        input::{Textarea, TextareaState},
     },
     *,
 };
 use serde::Deserialize;
 
 use super::{
-    CommodityId, DepositSeed, Stock, commodity_index, data_error, heading, muted, stock_key,
+    CommodityId, DepositSeed, LocationCatalog, LocationPicker, LocationSeed, Stock,
+    commodity_index, data_error, heading, muted, stock_key,
 };
 
 pub(super) struct ImportedLot {
@@ -79,15 +80,20 @@ fn parse_lots(source: &str, catalog: &[CommodityId]) -> Result<Vec<ImportedLot>,
 impl Stock {
     pub(super) fn open_json_import(&self, window: &mut Window, cx: &mut Context<Self>) {
         let stock = cx.weak_entity();
-        let dialog = cx.new(|cx| ImportDialog {
-            stock,
-            json: cx.new(|cx| {
-                TextareaState::new(window, cx)
-                    .rows(7)
-                    .placeholder(r#"[{"cls":"glacosyte","q":724,"qty":99}]"#)
-            }),
-            location: cx.new(|cx| InputState::new(window, cx).placeholder("Ex. Orison")),
-            error: None,
+        let catalog = self.locations.clone();
+        let dialog = cx.new(|cx| {
+            cx.observe(&catalog, |_, _, cx| cx.notify()).detach();
+            ImportDialog {
+                stock,
+                json: cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .rows(7)
+                        .placeholder(r#"[{"cls":"glacosyte","q":724,"qty":99}]"#)
+                }),
+                location: LocationPicker::new(&catalog, LocationSeed::Empty, window, cx),
+                catalog,
+                error: None,
+            }
         });
         window.open_dialog(cx, move |popup, _, _| {
             popup
@@ -109,10 +115,12 @@ impl Stock {
         if self.batch.is_empty() || self.busy(cx) || !self.drafts.is_empty() {
             return Err("Le formulaire est indisponible. Réessaie dans un instant.".into());
         }
-        let location = location.trim();
-        if location.is_empty() {
-            return Err("Indique le lieu de stockage des lots.".into());
-        }
+        let location = self
+            .locations
+            .read(cx)
+            .resolve(location)
+            .ok_or("Choisis un lieu de stockage du Wiki pour les lots.")?
+            .to_owned();
         let catalog = self
             .catalog
             .as_deref()
@@ -125,7 +133,7 @@ impl Stock {
                     catalog_index: Some(lot.catalog_index),
                     quantity: lot.quantity.to_string(),
                     quality: lot.quality.to_string(),
-                    location: location.to_owned(),
+                    location: location.clone(),
                     ..Default::default()
                 },
                 window,
@@ -133,7 +141,6 @@ impl Stock {
             );
             self.batch.push(row);
         }
-        self.batch_location = None;
         cx.notify();
         Ok(())
     }
@@ -142,7 +149,11 @@ impl Stock {
         self.batch.retain(|row| {
             row.ocr.is_some()
                 || row.commodity.read(cx).selected_value().is_some()
-                || [&row.quantity, &row.quality, &row.location]
+                || row
+                    .location
+                    .as_ref()
+                    .is_some_and(|location| location.value(cx).is_some())
+                || [&row.quantity, &row.quality]
                     .iter()
                     .any(|field| !field.read(cx).value().trim().is_empty())
         });
@@ -152,7 +163,8 @@ impl Stock {
 struct ImportDialog {
     stock: WeakEntity<Stock>,
     json: Entity<TextareaState>,
-    location: Entity<InputState>,
+    location: LocationPicker,
+    catalog: Entity<LocationCatalog>,
     error: Option<String>,
 }
 
@@ -165,7 +177,8 @@ impl Render for ImportDialog {
             .child(muted("JSON des lots"))
             .child(Textarea::new(&self.json).h(px(155.)))
             .child(muted("Lieu de stockage pour tous les lots"))
-            .child(Input::new(&self.location).w_full())
+            .child(self.location.render(false))
+            .children(LocationCatalog::status(&self.catalog, cx))
             .children(
                 self.error
                     .as_ref()
@@ -188,7 +201,14 @@ impl Render for ImportDialog {
                             .label("Ajouter au formulaire")
                             .on_click(cx.listener(|this, _, window, cx| {
                                 let source = this.json.read(cx).value();
-                                let location = this.location.read(cx).value();
+                                let Some(location) = this.location.value(cx).map(str::to_owned)
+                                else {
+                                    this.error = Some(
+                                        "Choisis un lieu de stockage du Wiki pour les lots.".into(),
+                                    );
+                                    cx.notify();
+                                    return;
+                                };
                                 let result = this.stock.update(cx, |stock, cx| {
                                     stock.import_json(&source, &location, window, cx)
                                 });

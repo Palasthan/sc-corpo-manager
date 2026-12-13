@@ -2,7 +2,8 @@
 const SHEET = 'corpo';
 const OPERATION_MESSAGES = 'operation_messages';
 const WISHLIST_BP = 'wishlist_bp';
-const CORPO_TABLES = new Set(['members', 'ships', 'operations', 'participants', 'expenses', 'refinery', 'stock', 'salvage', WISHLIST_BP]);
+const COMPONENT_STOCK = 'component_stock';
+const CORPO_TABLES = new Set(['members', 'ships', 'operations', 'participants', 'expenses', 'refinery', 'stock', 'salvage', WISHLIST_BP, COMPONENT_STOCK]);
 const CREATE_ONLY_TABLES = new Set(['ships', 'expenses', 'refinery', 'salvage']);
 const EXPENSE_RECEIPTS = 'expense_receipts';
 const SALVAGE_OPEN = ['En vol', 'En cours de raffinage', 'Prêt pour vente', 'Vente incomplète'];
@@ -106,7 +107,7 @@ function doPost(e) {
     const rows = readCorpoRows(sheet);
     const sheetReadMs = Date.now() - readStart;
     const response = handleCorpoRequest(body, book, sheet, rows, corpoMember(handle, rows), members);
-    if (response.ok && ['upsert', 'del', 'operation_create', 'participation_change', 'blueprints_import', 'stock_deposit', 'stock_edit', 'stock_move', 'expense_receive', 'refinery_status', 'salvage_update', 'salvage_close'].includes(body.action)) SpreadsheetApp.flush();
+    if (response.ok && ['upsert', 'del', 'operation_create', 'participation_change', 'blueprints_import', 'stock_deposit', 'stock_edit', 'stock_move', 'component_stock_edit', 'component_stock_delete', 'expense_receive', 'refinery_status', 'salvage_update', 'salvage_close'].includes(body.action)) SpreadsheetApp.flush();
     if (body.metrics === true) {
       response.metrics = { scriptMs: Date.now() - scriptStart, sheetReadMs, lockWaitMs: readStart - lockStart, rowsRead: rows.length };
     }
@@ -157,6 +158,11 @@ function handleCorpoRequest(body, book, sheet, rows, member, tokens) {
       return editCorpoStock(body, sheet, rows, member);
     case 'stock_move':
       return moveCorpoStock(body, sheet, rows, member);
+    case 'component_stock_deposit_many':
+      return depositComponentStock(body, sheet, rows, member);
+    case 'component_stock_edit':
+    case 'component_stock_delete':
+      return changeComponentStock(body, sheet, rows, member);
     case 'expense_receive':
       return receiveCorpoExpense(body, sheet, rows, member);
     case 'refinery_status': {
@@ -197,7 +203,9 @@ function handleCorpoRequest(body, book, sheet, rows, member, tokens) {
         }, sheet, rows, member, tokens);
       }
       if (table === WISHLIST_BP) return writeBlueprintWish(body, sheet, rows, member);
-      if (action === 'upsert' && table === 'stock') return { ok: false, error: 'Action inconnue' };
+      if (table === COMPONENT_STOCK || (action === 'upsert' && table === 'stock')) {
+        return { ok: false, error: 'Action inconnue' };
+      }
       const id = body.id ? String(body.id) : 'id_' + Utilities.getUuid();
       if (!/^[a-zA-Z0-9_.-]{1,160}$/.test(id)) return { ok: false, error: 'Identifiant invalide' };
       const previous = rows.find((r) => r.table === table && r.id === id);
@@ -845,8 +853,72 @@ function mergeCorpoStock(sheet, rows, member, changed, removed) {
   return { ok: true, item: { rows: saved, removed } };
 }
 
+function componentStockFields(data) {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) return null;
+  const { item_uuid, name, classification = null, size = null, grade = null, class: itemClass = null, location } = data;
+  const text = (value) => typeof value === 'string' && value.trim().length > 0;
+  if (typeof item_uuid !== 'string' || !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(item_uuid) ||
+      !text(name) || !text(location) || (size !== null && (!Number.isSafeInteger(size) || size < 0 || size > 0xffffffff)) ||
+      [classification, grade, itemClass].some((value) => value !== null && !text(value))) return null;
+  return {
+    item_uuid, name: name.trim(), classification: classification?.trim() ?? null, size,
+    grade: grade?.trim() ?? null, class: itemClass?.trim() ?? null, location: location.trim(),
+  };
+}
+
+function depositComponentStock({ deposits }, sheet, rows, member) {
+  if (!Array.isArray(deposits) || !deposits.length) return { ok: false, error: 'Liste de dépôts invalide.' };
+  const existing = new Map(rows.filter((row) => row.table === COMPONENT_STOCK).map((row) => [row.id, row.data]));
+  try {
+    const results = deposits.map((deposit) => {
+      const { id, data } = deposit ?? {};
+      if (typeof id !== 'string' || !/^cmp_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(id)) {
+        return { id: id ?? null, ok: false, error: 'Identifiant de dépôt invalide.' };
+      }
+      const previous = existing.get(id);
+      if (previous) {
+        if (previous.owner_id !== member.id) return { id, ok: false, error: 'Accès refusé.' };
+        return previous.deleted
+          ? { id, ok: true, item: null, removedId: id }
+          : { id, ok: true, item: { ...previous, id } };
+      }
+      const fields = componentStockFields(data);
+      if (!fields) return { id, ok: false, error: 'Vérifie le composant et le lieu de stockage.' };
+      const item = { ...fields, owner_id: member.id, owner: member.handle, revision: 1 };
+      writeCorpoRow(sheet, COMPONENT_STOCK, id, item);
+      existing.set(id, item);
+      return { id, ok: true, item: { ...item, id } };
+    });
+    return { ok: true, results };
+  } finally {
+    // Keep completed rows available to retries even when a later row fails.
+    SpreadsheetApp.flush();
+  }
+}
+
+function changeComponentStock({ action, id, expectedRevision, data }, sheet, rows, member) {
+  const row = rows.find((row) => row.table === COMPONENT_STOCK && row.id === id);
+  if (!row || row.data.owner_id !== member.id) return { ok: false, error: 'Accès refusé' };
+  const deleting = action === 'component_stock_delete';
+  if (deleting && row.data.deleted) return { ok: true, removedId: id };
+  if (row.data.deleted || row.data.revision !== expectedRevision) {
+    return { ok: false, code: 'component_stock_changed', error: 'Le composant a changé.' };
+  }
+  if (deleting) {
+    // Retain the deposit ID so an earlier retry cannot restore a deleted component.
+    writeCorpoRow(sheet, COMPONENT_STOCK, id, { owner_id: member.id, deleted: true }, row);
+    return { ok: true, removedId: id };
+  }
+  const fields = componentStockFields(data);
+  if (!fields) return { ok: false, code: 'component_stock_invalid', error: 'Composant ou lieu invalide.' };
+  const item = { ...fields, owner_id: member.id, owner: member.handle, revision: row.data.revision + 1 };
+  writeCorpoRow(sheet, COMPONENT_STOCK, id, item, row);
+  return { ok: true, item: { ...item, id } };
+}
+
 function corpoTableItems(table, rows, tokens, expenseLedger) {
   if (table === 'stock') return rows.filter((r) => r.table === table).map((r) => publicStockLot(r.id, r.data));
+  if (table === COMPONENT_STOCK) return rows.filter((r) => r.table === table && !r.data.deleted).map((r) => ({ ...r.data, id: r.id }));
   if (table === 'salvage') return rows.filter((r) => r.table === table).map((r) => salvageItem(r.id, r.data));
   if (table === 'expenses') {
     const ledger = corpoExpenseLedger(rows);

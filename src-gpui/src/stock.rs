@@ -13,6 +13,7 @@ use gpui_kit::{
         button::{Button, ButtonVariants},
         input::{Input, InputEvent, InputState},
         menu::{DropdownMenu, PopupMenuItem},
+        scroll::{Scrollbar, ScrollbarMode},
         select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
     },
     prelude::FluentBuilder,
@@ -29,6 +30,7 @@ use crate::{
     market::{CommodityId, list_commodity_ids},
     refinery_data::material_name,
     stock_data::{StockChange, StockLot, StockUnit, format_quantity, stock_key},
+    stock_locations::{LocationCatalog, LocationChoice, LocationPicker, LocationSeed},
     stock_ocr::{OcrInbox, OcrRow},
     theme::{BORDER, HEADING, card, heading, panel_columns},
     wiki::wiki_client,
@@ -56,13 +58,12 @@ struct Form {
     original: StockLot,
     commodity: Entity<InputState>,
     choice: Option<(String, String)>,
-    location: Entity<InputState>,
+    location: LocationPicker,
     quality: Entity<InputState>,
     quantity: Entity<InputState>,
     quantity_unit: StockUnit,
     note: Entity<InputState>,
     suggest_commodity: bool,
-    suggest_location: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -72,7 +73,7 @@ struct DepositRow {
     quantity: Entity<InputState>,
     quantity_unit: StockUnit,
     quality: Entity<InputState>,
-    location: Entity<InputState>,
+    location: Option<LocationPicker>,
     ocr: Option<OcrRow>,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -144,7 +145,7 @@ impl DepositRow {
         catalog: &[CommodityId],
         member: &Member,
         now: &str,
-        location: &Entity<InputState>,
+        location: &LocationPicker,
         cx: &App,
     ) -> Result<StockLot, &'static str> {
         let commodity = self
@@ -181,16 +182,17 @@ pub struct Stock {
     catalog: Option<Vec<CommodityId>>,
     catalog_loading: bool,
     catalog_error: Option<String>,
+    locations: Entity<LocationCatalog>,
     tab: Tab,
+    scroll: ScrollHandle,
     collapsed_groups: BTreeSet<(Tab, String)>,
     query: Entity<InputState>,
     owner: Option<String>,
     location: Option<String>,
     form: Option<Form>,
     batch: Vec<DepositRow>,
-    batch_location: Option<EntityId>,
     ocr: ocr::OcrState,
-    relocate: Entity<InputState>,
+    relocate: LocationPicker,
     relocation_open: bool,
     error: Option<String>,
     _subscriptions: [Subscription; 3],
@@ -201,6 +203,7 @@ impl Stock {
         data: Entity<Corporation>,
         endpoint: &str,
         member: Member,
+        locations: Entity<LocationCatalog>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -232,22 +235,15 @@ impl Stock {
             InputState::new(window, cx)
                 .placeholder("Rechercher une marchandise, un membre ou un lieu…")
         });
-        let relocate = cx.new(|cx| InputState::new(window, cx).placeholder("Lieu cible"));
+        let relocate = LocationPicker::new(&locations, LocationSeed::Empty, window, cx);
         let query_subscription = cx.subscribe(&query, |_, _, event, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
             }
         });
-        let relocate_subscription = cx.subscribe_in(
-            &relocate,
-            window,
-            |this, _, event, window, cx| match event {
-                InputEvent::PressEnter { .. } if this.relocation_open => {
-                    this.move_filtered(window, cx)
-                }
-                InputEvent::Change => cx.notify(),
-                _ => {}
-            },
+        let relocate_subscription = cx.subscribe(
+            &relocate.select,
+            |_, _, _: &SelectEvent<SearchableVec<LocationChoice>>, cx| cx.notify(),
         );
         let data_subscription = cx.observe(&data, |_, _, cx| cx.notify());
         Self {
@@ -258,14 +254,15 @@ impl Stock {
             catalog: None,
             catalog_loading: false,
             catalog_error: None,
-            tab: Tab::Location,
+            locations,
+            tab: Tab::Table,
+            scroll: ScrollHandle::new(),
             collapsed_groups: BTreeSet::new(),
             query,
             owner: None,
             location: None,
             form: None,
             batch: Vec::new(),
-            batch_location: None,
             ocr,
             relocate,
             relocation_open: false,
@@ -370,11 +367,12 @@ impl Stock {
                 .default_value(lot.name.clone())
                 .placeholder("Ex. Gold (Ore)")
         });
-        let location = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(lot.location.clone())
-                .placeholder("Ex. Orison, Hangar perso")
-        });
+        let location = LocationPicker::new(
+            &self.locations,
+            LocationSeed::Existing(lot.location.clone()),
+            window,
+            cx,
+        );
         let quality = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(
@@ -391,7 +389,7 @@ impl Stock {
                 .default_value(lot.note.clone())
                 .placeholder("Optionnel")
         });
-        let subscriptions = [&commodity, &location, &quality, &quantity, &note]
+        let subscriptions = [&commodity, &quality, &quantity, &note]
             .into_iter()
             .enumerate()
             .map(|(index, field)| {
@@ -400,20 +398,18 @@ impl Stock {
                     window,
                     move |this, _, event, window, cx| match event {
                         InputEvent::PressEnter { .. } => this.submit(cx),
-                        InputEvent::Focus | InputEvent::Change if index < 2 => {
-                            if index == 0 && matches!(event, InputEvent::Change) {
+                        InputEvent::Focus | InputEvent::Change if index == 0 => {
+                            if matches!(event, InputEvent::Change) {
                                 this.update_edit_unit(window, cx);
                             }
                             if let Some(form) = &mut this.form {
-                                form.suggest_commodity = index == 0;
-                                form.suggest_location = index == 1;
+                                form.suggest_commodity = true;
                             }
                             cx.notify();
                         }
                         InputEvent::Focus => {
                             if let Some(form) = &mut this.form {
                                 form.suggest_commodity = false;
-                                form.suggest_location = false;
                             }
                             cx.notify();
                         }
@@ -433,7 +429,6 @@ impl Stock {
             quantity_unit,
             note,
             suggest_commodity: false,
-            suggest_location: false,
             _subscriptions: subscriptions,
         });
         self.error = None;
@@ -519,7 +514,6 @@ impl Stock {
         }
         self.form = None;
         self.error = None;
-        self.batch_location = None;
         let row = self.make_deposit_row(DepositSeed::default(), window, cx);
         row.commodity.read(cx).focus_handle(cx).focus(window, cx);
         self.batch.push(row);
@@ -548,23 +542,17 @@ impl Stock {
                 .default_value(seed.quality)
                 .placeholder("Optionnel")
         });
-        let location = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(seed.location)
-                .placeholder("Ex. Orison")
+        let location = seed.ocr.is_none().then(|| {
+            LocationPicker::new(
+                &self.locations,
+                LocationSeed::Draft(seed.location),
+                window,
+                cx,
+            )
         });
         let subscriptions = [
-            cx.subscribe(&location, |this, input, event, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.save_ocr_input(&input, cx);
-                }
-                if matches!(event, InputEvent::Focus | InputEvent::Change) {
-                    this.batch_location = Some(input.entity_id());
-                    cx.notify();
-                }
-            }),
-            cx.subscribe(&quantity, Self::close_batch_locations_on_focus),
-            cx.subscribe(&quality, Self::close_batch_locations_on_focus),
+            cx.subscribe(&quantity, Self::save_ocr_input),
+            cx.subscribe(&quality, Self::save_ocr_input),
             cx.subscribe_in(
                 &commodity,
                 window,
@@ -573,7 +561,6 @@ impl Stock {
                  SelectEvent::Confirm(id): &SelectEvent<SearchableVec<CommodityId>>,
                  window,
                  cx| {
-                    this.batch_location = None;
                     let unit = id
                         .as_deref()
                         .map_or(StockUnit::Scu, |id| this.commodity_unit(id));
@@ -608,21 +595,6 @@ impl Stock {
         }
     }
 
-    fn close_batch_locations_on_focus(
-        &mut self,
-        input: Entity<InputState>,
-        event: &InputEvent,
-        cx: &mut Context<Self>,
-    ) {
-        if matches!(event, InputEvent::Change) {
-            self.save_ocr_input(&input, cx);
-        }
-        if matches!(event, InputEvent::Focus) {
-            self.batch_location = None;
-            cx.notify();
-        }
-    }
-
     fn submit_deposits(&mut self, cx: &mut Context<Self>) {
         if self.busy(cx) || !self.drafts.is_empty() || self.batch.is_empty() {
             return;
@@ -640,7 +612,6 @@ impl Stock {
             cx.notify();
             return;
         };
-        self.batch_location = None;
         let mut pending = Vec::new();
         self.batch = std::mem::take(&mut self.batch)
             .into_iter()
@@ -814,14 +785,16 @@ impl Stock {
     }
 
     fn move_filtered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.relocate.read(cx).value().trim().to_owned();
+        let Some(target) = self.relocate.value(cx).map(str::to_owned) else {
+            return;
+        };
         let ids: Vec<_> = self
             .filtered(self.rows(cx), cx)
             .into_iter()
             .filter(|row| row.owned_by(&self.member))
             .map(|row| row.id.clone())
             .collect();
-        if target.is_empty() || ids.is_empty() || self.busy(cx) || !self.drafts.is_empty() {
+        if ids.is_empty() || self.busy(cx) || !self.drafts.is_empty() {
             return;
         }
         let message = format!("Déplacer {} lot(s) vers « {target} » ?", ids.len());
@@ -948,13 +921,7 @@ impl Stock {
             })
     }
 
-    fn form(
-        &self,
-        form: &Form,
-        locations: &BTreeMap<String, String>,
-        busy: bool,
-        cx: &Context<Self>,
-    ) -> Div {
+    fn form(&self, form: &Form, busy: bool, cx: &Context<Self>) -> Div {
         let query = form.commodity.read(cx).value();
         let matching: Vec<_> = self
             .catalog
@@ -963,7 +930,6 @@ impl Stock {
             .filter(|choice| choice.matches(&query))
             .take(8)
             .collect();
-        let probe = stock_key(&form.location.read(cx).value());
         card()
             .child(
                 div()
@@ -1011,34 +977,11 @@ impl Stock {
                 )
             })
             .child(muted(format!("Propriétaire · {}", self.member.handle)))
-            .child(field("Lieu de stockage", &form.location, busy))
-            .when(form.suggest_location, |panel| {
-                panel.child(
-                    div().flex().flex_wrap().gap_1().children(
-                        locations
-                            .iter()
-                            .filter(|(key, _)| key.contains(&probe))
-                            .take(8)
-                            .map(|(key, label)| {
-                                let location = label.clone();
-                                Button::new(format!("stock-form-location-{key}"))
-                                    .small()
-                                    .ghost()
-                                    .label(location.clone())
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if let Some(form) = &mut this.form {
-                                            form.location.update(cx, |input, cx| {
-                                                input.set_value(location.clone(), window, cx)
-                                            });
-                                            form.suggest_location = false;
-                                        }
-                                        cx.notify();
-                                    }))
-                            }),
-                    ),
-                )
-            })
+            .child(
+                div()
+                    .child(muted("Lieu de stockage"))
+                    .child(form.location.render(busy)),
+            )
             .child(
                 div()
                     .flex()
@@ -1060,12 +1003,7 @@ impl Stock {
             )
     }
 
-    fn deposit_form(
-        &self,
-        locations: &BTreeMap<String, String>,
-        locked: bool,
-        cx: &Context<Self>,
-    ) -> Div {
+    fn deposit_form(&self, locked: bool, cx: &Context<Self>) -> Div {
         let mut displayed_sessions = BTreeSet::new();
         card()
             .child(
@@ -1085,9 +1023,6 @@ impl Stock {
             )
             .children(self.batch.iter().map(|row| {
                 let id = row.id.clone();
-                let location_id = row.location.entity_id();
-                let location = row.location.clone();
-                let query = stock_key(&location.read(cx).value());
                 div()
                     .id(format!("stock-deposit-{id}"))
                     .flex()
@@ -1096,7 +1031,7 @@ impl Stock {
                     .children(row.ocr.as_ref().and_then(|source| {
                         displayed_sessions
                             .insert(source.session.clone())
-                            .then(|| self.ocr_location(&source.session, locked))
+                            .then(|| self.ocr_location(&source.session, locked, cx))
                     }))
                     .children(row.ocr.as_ref().and_then(|source| {
                         let missing = row.commodity.read(cx).selected_value().is_none();
@@ -1144,8 +1079,14 @@ impl Stock {
                                     .w(px(90.))
                                     .child(field("Qualité", &row.quality, locked)),
                             )
-                            .when(row.ocr.is_none(), |line| {
-                                line.child(field("Lieu", &row.location, locked))
+                            .when_some(row.location.as_ref(), |line, location| {
+                                line.child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(muted("Lieu"))
+                                        .child(location.render(locked)),
+                                )
                             })
                             .child(
                                 Button::new("stock-remove-deposit-row")
@@ -1156,44 +1097,9 @@ impl Stock {
                                         locked || (self.batch.len() == 1 && row.ocr.is_none()),
                                     )
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.remove_deposit_row(location_id, cx);
+                                        this.remove_deposit_row(&id, cx);
                                     })),
                             ),
-                    )
-                    .when(
-                        row.ocr.is_none() && !locked && self.batch_location == Some(location_id),
-                        |line| {
-                            line.child(
-                                div().flex().flex_wrap().justify_end().gap_1().children(
-                                    locations
-                                        .iter()
-                                        .filter(|(key, _)| key.contains(&query))
-                                        .take(8)
-                                        .map(|(key, label)| {
-                                            let value = label.clone();
-                                            let input = location.clone();
-                                            Button::new(format!("stock-deposit-location-{key}"))
-                                                .small()
-                                                .ghost()
-                                                .label(value.clone())
-                                                .on_click(cx.listener(
-                                                    move |this, _, window, cx| {
-                                                        input.update(cx, |input, cx| {
-                                                            input.set_value(
-                                                                value.clone(),
-                                                                window,
-                                                                cx,
-                                                            )
-                                                        });
-                                                        this.save_ocr_input(&input, cx);
-                                                        this.batch_location = None;
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                        }),
-                                ),
-                            )
-                        },
                     )
                     .children(
                         row.error
@@ -1317,18 +1223,14 @@ impl Stock {
             })
     }
 
-    fn remove_deposit_row(&mut self, location_id: EntityId, cx: &mut Context<Self>) {
-        if let Err(error) = self.discard_ocr_row(location_id) {
+    fn remove_deposit_row(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Err(error) = self.discard_ocr_row(id) {
             self.ocr.error = Some(error);
             cx.notify();
             return;
         }
-        self.batch
-            .retain(|row| row.location.entity_id() != location_id);
+        self.batch.retain(|row| row.id != id);
         self.clean_ocr_locations();
-        if self.batch_location == Some(location_id) {
-            self.batch_location = None;
-        }
         cx.notify();
     }
 }
@@ -1391,6 +1293,8 @@ impl Render for Stock {
             .min_h_0()
             .gap_3()
             .overflow_y_scroll()
+            .scrollbar_width(px(16.0))
+            .track_scroll(&self.scroll)
             .child(muted(
                 "Les dépôts de même membre, marchandise, lieu, qualité et unité fusionnent automatiquement.",
             ))
@@ -1479,7 +1383,7 @@ impl Render for Stock {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.relocation_open = !this.relocation_open;
                                 if this.relocation_open {
-                                    this.relocate.read(cx).focus_handle(cx).focus(window, cx);
+                                    this.relocate.select.read(cx).focus_handle(cx).focus(window, cx);
                                 }
                                 cx.notify();
                             })),
@@ -1507,9 +1411,7 @@ impl Render for Stock {
                                 .flex()
                                 .gap_2()
                                 .child(
-                                    div().flex_1().child(
-                                        Input::new(&self.relocate).w_full().disabled(locked),
-                                    ),
+                                    div().flex_1().child(self.relocate.render(locked)),
                                 )
                                 .child(
                                     Button::new("stock-move-confirm")
@@ -1518,7 +1420,7 @@ impl Render for Stock {
                                         .disabled(
                                             locked
                                                 || movable == 0
-                                                || self.relocate.read(cx).value().trim().is_empty(),
+                                                || self.relocate.value(cx).is_none(),
                                         )
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.move_filtered(window, cx)
@@ -1531,8 +1433,8 @@ impl Render for Stock {
                                         .disabled(busy)
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.relocation_open = false;
-                                            this.relocate.update(cx, |input, cx| {
-                                                input.set_value("", window, cx)
+                                            this.relocate.select.update(cx, |select, cx| {
+                                                select.set_selected_index(None, window, cx)
                                             });
                                             cx.notify();
                                         })),
@@ -1548,17 +1450,17 @@ impl Render for Stock {
             .children(
                 self.form
                     .as_ref()
-                    .map(|form| self.form(form, &locations, busy, cx)),
+                    .map(|form| self.form(form, busy, cx)),
             )
             .when(!self.batch.is_empty(), |view| {
-                view.child(self.deposit_form(&locations, locked, cx))
+                view.child(self.deposit_form(locked, cx))
             })
             .child(
                 div().flex().gap_2().children(
                     [
+                        (Tab::Table, "Tableau"),
                         (Tab::Location, "Par lieu"),
                         (Tab::Owner, "Par membre"),
-                        (Tab::Table, "Tableau"),
                     ]
                     .map(|(tab, label)| {
                         Button::new(label)
@@ -1629,6 +1531,7 @@ impl Render for Stock {
                 }))
             });
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
@@ -1638,6 +1541,7 @@ impl Render for Stock {
                 view.child(card().child(muted("Enregistrement des lots…")))
             })
             .child(stock)
+            .child(Scrollbar::vertical(&self.scroll).mode(ScrollbarMode::Always))
     }
 }
 
@@ -1704,7 +1608,7 @@ fn stock_fields(
     unit: StockUnit,
     quantity: &Entity<InputState>,
     quality: &Entity<InputState>,
-    location: &Entity<InputState>,
+    location: &LocationPicker,
     cx: &App,
 ) -> Result<(f64, Option<f64>, String), &'static str> {
     let qty = unit.parse(&quantity.read(cx).value())?;
@@ -1722,11 +1626,10 @@ fn stock_fields(
                 .ok_or("Saisis une qualité positive ou laisse le champ vide.")?,
         )
     };
-    let location = location.read(cx).value().trim().to_owned();
-    if location.is_empty() {
-        return Err("Saisis un lieu de stockage.");
-    }
-    Ok((qty, quality, location))
+    let location = location
+        .value(cx)
+        .ok_or("Choisis un lieu de stockage du Wiki.")?;
+    Ok((qty, quality, location.to_owned()))
 }
 
 #[cfg(all(test, windows))]
@@ -1736,7 +1639,7 @@ mod tests {
     use gpui_kit::{AppContext, Context, Window, WindowOptions, component::WindowExt};
     use serde_json::json;
 
-    use super::{CommodityId, Corporation, SelectItem, Stock};
+    use super::{CommodityId, Corporation, LocationCatalog, SelectItem, Stock};
     use crate::{
         backend::tests::fixture, connection::Connection, corporation::View, stock_ocr::OcrInbox,
     };
@@ -1792,7 +1695,7 @@ mod tests {
             .with_assets(gpui_kit::assets::Assets)
             .run(move |cx| {
                 gpui_kit::init(cx);
-                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                gpui_kit::open_window(WindowOptions { show: false, focus: false, ..Default::default() }, cx, |window, cx| {
                     let handle = window.window_handle();
                     let account = cx.new(|cx| Connection::new(window, cx));
                     account.update(cx, |account, cx| {
@@ -1800,9 +1703,9 @@ mod tests {
                     });
                     let api = account.read(cx).api().unwrap().clone();
                     let data = cx.new(|_| Corporation::new(api, account.downgrade()));
+                    let locations = cx.new(|_| LocationCatalog::fixture(&["Orison", "Area18"]));
                     let view = cx.new(|cx| {
-                        let mut view =
-                            Stock::new(data.clone(), "stock-form-fixture", member, window, cx);
+                        let mut view = Stock::new(data.clone(), "stock-form-fixture", member, locations, window, cx);
                         view.catalog = Some(vec![
                             CommodityId {
                                 uuid: "gold".into(),
@@ -1847,8 +1750,8 @@ mod tests {
                                                 enter_incomplete_batch(stock, window, cx);
                                             }
                                             2 => {
-                                                let removed = stock.batch[1].location.entity_id();
-                                                stock.remove_deposit_row(removed, cx);
+                                                let removed = stock.batch[1].id.clone();
+                                                stock.remove_deposit_row(&removed, cx);
                                                 stock.add_deposit_row(window, cx);
                                                 let json =
                                                     r#"[{"cls":"feynmaline","q":0,"qty":99}]"#;
@@ -1857,13 +1760,15 @@ mod tests {
                                                         .import_json(json, " ", window, cx)
                                                         .is_err()
                                                 );
+                                                assert!(stock.import_json(json, "Hangar perso", window, cx).is_err());
                                                 stock
                                                     .import_json(json, " Area18 ", window, cx)
                                                     .unwrap();
                                                 assert_eq!(stock.batch.len(), 2);
                                                 // Use the companion's actual on-disk contract, then
                                                 // exercise recovery, review and the grouped API.
-                                                stock.remove_deposit_row(stock.batch[1].location.entity_id(), cx);
+                                                let removed = stock.batch[1].id.clone();
+                                                stock.remove_deposit_row(&removed, cx);
                                                 let inbox = OcrInbox::open("stock-form-fixture", &stock.member.id).unwrap();
                                                 let gem = json!({"cls":"feynmaline","qty":99,"unit":"u","q":0});
                                                 inbox.publish_fixture(json!({"version":1,"lots":[gem,gem,
@@ -1876,13 +1781,20 @@ mod tests {
                                                 assert_eq!(stock.batch[1].quantity.read(cx).value(), "99");
                                                 assert!(stock.batch[3].quantity.read(cx).value().is_empty());
                                                 assert!(stock.batch[4].commodity.read(cx).selected_value().is_none());
-                                                stock.ocr.deposit_location(&stock.batch[1]).update(cx, |input,cx| {
-                                                    input.set_value("Area18", window, cx);
+                                                stock.ocr.deposit_location(&stock.batch[1]).select.update(cx, |select, cx| {
+                                                    select.set_selected_value(&"Area18".into(), window, cx);
                                                 });
-                                                assert_eq!(stock.batch[0].location.read(cx).value(), "Orison");
-                                                assert!(stock.batch[1].location.read(cx).value().is_empty());
+                                                let session = stock.batch[1].ocr.as_ref().unwrap().session.clone();
+                                                stock.save_ocr_location(&session, cx);
+                                                stock.batch.retain(|row| row.ocr.is_none());
+                                                stock.clean_ocr_locations();
+                                                stock.restore_ocr(window, cx);
+                                                assert_eq!(stock.ocr.deposit_location(&stock.batch[0]).value(cx), Some("Orison"));
+                                                assert_eq!(stock.ocr.deposit_location(&stock.batch[1]).value(cx), Some("Area18"));
+                                                assert!(stock.batch[1].location.is_none());
                                                 for index in (2..5).rev() {
-                                                    stock.remove_deposit_row(stock.batch[index].location.entity_id(), cx);
+                                                    let removed = stock.batch[index].id.clone();
+                                                    stock.remove_deposit_row(&removed, cx);
                                                 }
                                                 stock.submit_deposits(cx);
                                                 assert!(inbox.load().unwrap().is_empty());
@@ -1922,11 +1834,12 @@ mod tests {
         assert_eq!(calls[6]["id"], "legacy");
         assert_eq!(calls[6]["data"]["qty"], 100.0);
         assert_eq!(calls[6]["data"]["unit"], "u");
+        assert_eq!(calls[6]["data"]["location"], "Everus");
     }
 
     fn enter_incomplete_batch(stock: &mut Stock, window: &mut Window, cx: &mut Context<Stock>) {
-        let removed = stock.batch[1].location.entity_id();
-        stock.remove_deposit_row(removed, cx);
+        let removed = stock.batch[1].id.clone();
+        stock.remove_deposit_row(&removed, cx);
         for row in &stock.batch {
             row.commodity.update(cx, |select, cx| {
                 select.set_selected_value(&"gold".into(), window, cx)
@@ -1936,7 +1849,12 @@ mod tests {
         }
         stock.batch[0]
             .location
-            .update(cx, |input, cx| input.set_value("Orison", window, cx));
+            .as_ref()
+            .unwrap()
+            .select
+            .update(cx, |select, cx| {
+                select.set_selected_value(&"Orison".into(), window, cx)
+            });
         stock.submit_deposits(cx);
         assert_eq!(stock.batch.len(), 2);
         assert!(stock.batch[0].error.is_none());

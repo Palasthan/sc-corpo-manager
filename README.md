@@ -154,14 +154,20 @@ Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
   le membre qui l’a envoyé confirme. Tout membre connecté peut valider un virement entre deux
   joueurs externes. L’historique se déploie sous **Règlements reçus**.
 - **Fonderie** suit les dépôts, l’heure de fin, la quantité estimée et la récupération du produit.
-- **Stockage** gère les dépôts du membre connecté, les lots par lieu et le déplacement de plusieurs
-  lots filtrés. Les quantités de lots identiques s’additionnent au millième.
+- **Stockage → Minerais** gère les dépôts du membre connecté, les lots par lieu et le déplacement
+  de plusieurs lots filtrés. Les quantités de lots identiques s’additionnent au millième.
   Dans **Ajouter des lots → Capturer avec l’OCR**, survole une infobulle en jeu et appuie sur
   `+` pour la capturer, ou `-` pour retirer la dernière prise. Clique sur **Terminer** et corrige
   les lectures incomplètes dans l’overlay. Les lots arrivent dans le formulaire Stockage.
-  Saisis le lieu commun, vérifie les lignes signalées puis
+  Sélectionne le lieu commun dans le catalogue Wiki, vérifie les lignes signalées puis
   clique sur **Enregistrer les lots**. Une collecte reçue se retrouve dans Stockage après
   redémarrage avec le même compte et le même serveur.
+- Pour un nouveau lieu de stockage, sélectionne un emplacement du catalogue Wiki. Tu peux conserver
+  le lieu enregistré quand tu modifies un lot existant.
+- **Stockage → Composants** permet de consulter les composants de la corporation, de les filtrer
+  et de les trier. Dans **+ Ajouter des lots**, sélectionne le composant et le lieu pour chaque
+  exemplaire. Tu peux modifier ou supprimer tes propres dépôts. Publie la
+  version Apps Script qui prend en charge les composants avant de distribuer le client.
 - **Salvage** suit les sessions, l’équipage, les volumes, la vente, le partage et les estimations UEX.
 - **News** filtre les Comm-links par canal et ouvre la traduction française lorsqu’elle est disponible.
 - **Blueprints** présente le catalogue partagé et les recettes du Wiki. Dans **Importer depuis le jeu**,

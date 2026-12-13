@@ -108,8 +108,14 @@ impl SelectItem for CommodityId {
 
 impl CommodityId {
     fn stock_unit(&self) -> StockUnit {
-        // The Wiki does not list a mining method for Sadaryx.
-        if self.uuid == "93feeedc-6d17-4b86-b8ae-8e0f4ba56cbf" {
+        // These hand-mineable commodities have no mining method in the Wiki catalogue.
+        if matches!(
+            self.uuid.as_str(),
+            "93feeedc-6d17-4b86-b8ae-8e0f4ba56cbf"
+                | "d7d39082-ba27-470c-bc9a-d9e82ce838ae"
+                | "5fdfdea8-3d75-4287-85c7-f29a722ee351"
+                | "2c1e1693-4d19-446c-8224-ebad36feb618"
+        ) {
             return StockUnit::Pieces;
         }
         StockUnit::from_methods(self.methods.as_deref().unwrap_or_default())

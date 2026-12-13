@@ -33,9 +33,13 @@ fn one() -> f64 {
 pub(super) fn imported_commodity(catalog: &[CommodityId], label: &str) -> Option<usize> {
     let key = stock_key(label);
     commodity_index(catalog, &key).or_else(|| {
-        (key == "glacosyte")
-            .then(|| commodity_index(catalog, "glacosite"))
-            .flatten()
+        let name = match key.as_str() {
+            "glacosyte" => "glacosite",
+            "saldynium" => "saldynium (ore)",
+            "jaclium" => "jaclium (ore)",
+            _ => return None,
+        };
+        commodity_index(catalog, name)
     })
 }
 
@@ -206,18 +210,40 @@ mod tests {
     use super::{CommodityId, parse_lots};
 
     #[test]
-    fn sadaryx_import_uses_whole_units_without_wiki_methods() {
-        let catalog = [CommodityId {
-            uuid: "93feeedc-6d17-4b86-b8ae-8e0f4ba56cbf".into(),
-            name: "Sadaryx".into(),
-            methods: Some(vec![]),
-            aliases: vec![],
-        }];
-        assert_eq!(
-            parse_lots(r#"[{"cls":"sadaryx","q":377,"qty":12}]"#, &catalog).unwrap()[0].quantity,
-            12.0
-        );
-        assert!(parse_lots(r#"[{"cls":"sadaryx","q":377,"qty":0.012}]"#, &catalog).is_err());
+    fn hand_mined_commodities_import_in_whole_units_without_wiki_methods() {
+        for (name, uuid, label) in [
+            ("Sadaryx", "93feeedc-6d17-4b86-b8ae-8e0f4ba56cbf", "sadaryx"),
+            (
+                "Carinite",
+                "d7d39082-ba27-470c-bc9a-d9e82ce838ae",
+                "carinite",
+            ),
+            (
+                "Saldynium (Ore)",
+                "5fdfdea8-3d75-4287-85c7-f29a722ee351",
+                "saldynium",
+            ),
+            (
+                "Jaclium (Ore)",
+                "2c1e1693-4d19-446c-8224-ebad36feb618",
+                "jaclium",
+            ),
+        ] {
+            let catalog = [CommodityId {
+                uuid: uuid.into(),
+                name: name.into(),
+                methods: Some(vec![]),
+                aliases: vec![],
+            }];
+            let import = |quantity| {
+                let source = serde_json::json!([
+                    {"cls": label, "q": 377, "qty": quantity}
+                ]);
+                parse_lots(&source.to_string(), &catalog)
+            };
+            assert_eq!(import(12.0).unwrap()[0].quantity, 12.0);
+            assert!(import(0.012).is_err());
+        }
     }
 
     #[test]

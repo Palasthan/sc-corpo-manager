@@ -84,6 +84,7 @@ jobs:
           if ($process.ExitCode -ne 0) { throw "Installer exit code $($process.ExitCode)" }
           $ocr = Join-Path $installed 'ocr'
           Get-Item (Join-Path $installed 'corpo-manager.exe'), (Join-Path $ocr '_internal/assets/phenix_3_notes.wav') -ErrorAction Stop
+          if (@(Get-ChildItem (Join-Path $installed 'assets/intro*.mp4')).Count -lt 1) { throw 'Missing intro videos' }
           if (@(Get-ChildItem (Join-Path $ocr '_internal/rapidocr_onnxruntime/models/*.onnx')).Count -lt 3) { throw 'Missing OCR models' }
           $process = Start-Process -FilePath (Join-Path $ocr 'MineraiOCR.exe') -ArgumentList '--help' -WindowStyle Hidden -PassThru
           if (!$process.WaitForExit(30000)) { $process.Kill(); throw 'OCR startup timeout' }

@@ -70,30 +70,23 @@ pub fn scan_blueprints(
     report("Chargement du référentiel de recettes…".into());
     let cache = root.join("blueprint-categories.json");
     let label_cache = root.join("blueprint-labels.json");
-    let (catalog, labels) = std::thread::scope(|scope| {
-        let catalog = scope.spawn(|| inventory::load_catalog(&cache));
-        let labels = live
-            .as_ref()
-            .map(|_| scope.spawn(|| inventory::load_english_labels(&label_cache)));
-        Ok::<_, String>((
-            catalog
-                .join()
-                .map_err(|_| "Le chargement du référentiel a échoué.")?,
-            labels
-                .map(|worker| worker.join())
-                .transpose()
-                .map_err(|_| "Le chargement des traductions a échoué.")?,
-        ))
-    })?;
+    let catalog = inventory::load_catalog(&cache);
     if catalog.names.is_empty() {
         return Err("Référentiel indisponible. Vérifie la connexion au Wiki et réessaie.".into());
     }
     let mut profile_warning = None;
-    let scan = match (live, labels) {
-        (Some(live), Some(labels)) => {
+    let scan = match live {
+        Some(live) => {
             let associations =
                 inventory::load_recipe_associations(&root.join("blueprint-aliases.json"));
-            let scan = inventory::scan(&live, &catalog, &labels, None, &associations, &report)?;
+            let scan = inventory::scan_with_lazy_labels(
+                &live,
+                &catalog,
+                || inventory::load_catalog_labels(&label_cache, &catalog, false),
+                None,
+                &associations,
+                &report,
+            )?;
             if let Some(folder) = folder {
                 profile_warning = storage::save_profile(
                     &root.join("profile.json"),
@@ -106,7 +99,7 @@ pub fn scan_blueprints(
             }
             scan
         }
-        _ => inventory::Scan::default(),
+        None => inventory::Scan::default(),
     };
     let analysis = Analysis {
         catalog: catalog

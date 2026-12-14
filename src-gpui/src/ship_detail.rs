@@ -13,6 +13,7 @@ use reqwest::Url;
 use crate::{
     corporation::Ship,
     dashboard::{data_error, muted},
+    image_cache,
     theme::heading,
     vehicles::{self, Vehicle},
 };
@@ -21,7 +22,7 @@ const MYFLEET: &str = "https://myfleet.gg/";
 
 struct ShipDetail {
     vehicle: Option<Vehicle>,
-    thumbnail: Option<Arc<Image>>,
+    thumbnail: Option<Arc<RenderImage>>,
     loading: bool,
     error: Option<String>,
 }
@@ -47,6 +48,7 @@ pub fn open(ship: &Ship, window: &mut Window, cx: &mut App) {
                     }
                     Err(error) => this.error = Some(error),
                 }
+                image_cache::flush_gpu_drops(cx);
                 cx.notify();
             });
         })
@@ -58,6 +60,12 @@ pub fn open(ship: &Ship, window: &mut Window, cx: &mut App) {
             error: None,
         }
     });
+    cx.observe_release(&detail, |detail, cx| {
+        if let Some(thumbnail) = detail.thumbnail.take() {
+            image_cache::release_images([thumbnail], cx);
+        }
+    })
+    .detach();
     window.open_sheet_at(Placement::Right, cx, move |sheet, _, _| {
         sheet
             .size(px(480.0))

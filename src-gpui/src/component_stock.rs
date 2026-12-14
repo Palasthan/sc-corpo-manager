@@ -1,10 +1,12 @@
+mod detail;
+
 use std::{borrow::Cow, collections::BTreeMap};
 
 use gpui_kit::{
     base::Disableable,
     component::{
         IndexPath, Sizable,
-        button::{Button, ButtonVariants},
+        button::{Button, ButtonCustomVariant, ButtonVariants},
         input::{Input, InputEvent, InputState},
         menu::{DropdownMenu, PopupMenuItem},
         scroll::{Scrollbar, ScrollbarMode},
@@ -16,15 +18,18 @@ use gpui_kit::{
 
 use crate::{
     backend::Member,
-    component_stock_data::{self, CatalogItem, ComponentChange, ComponentDeposit, ComponentLot},
+    component_stock_data::{
+        self, CatalogItem, CatalogSource, ComponentChange, ComponentDeposit, ComponentLot, WikiItem,
+    },
     confirmation::{self, Action},
+    connection::Connection,
     corporation::{ComponentDepositStatuses, Corporation, french_collator},
     dashboard::{data_error, muted},
     expense_queue::PendingQueue,
     stock_data::stock_key,
     stock_locations::{LocationCatalog, LocationPicker, LocationSeed},
     table_sort::{self, Key, Table},
-    theme::{BORDER, HEADING, card, heading},
+    theme::{BACKGROUND, BORDER, HEADING, card, heading},
 };
 
 const HEADERS: [&str; 8] = [
@@ -135,26 +140,27 @@ impl SelectItem for CatalogItem {
 struct EditorRow {
     id: String,
     component: Entity<SelectState<SearchableVec<CatalogItem>>>,
-    location: LocationPicker,
     error: Option<String>,
 }
 
 struct Editor {
     rows: Vec<EditorRow>,
+    location: LocationPicker,
     original: Option<ComponentLot>,
 }
 
 enum Catalog {
     Unloaded,
     Loading,
-    Ready(Vec<CatalogItem>),
+    Ready(Vec<WikiItem>),
     Failed(String),
 }
 
 pub struct ComponentStock {
     data: Entity<Corporation>,
+    account: WeakEntity<Connection>,
     member: Member,
-    catalog: Catalog,
+    catalog: [Catalog; CatalogSource::ALL.len()],
     locations: Entity<LocationCatalog>,
     editor: Option<Editor>,
     queue: Result<PendingQueue<ComponentDeposit>, String>,
@@ -169,6 +175,7 @@ pub struct ComponentStock {
 impl ComponentStock {
     pub fn new(
         data: Entity<Corporation>,
+        account: WeakEntity<Connection>,
         endpoint: &str,
         member: Member,
         locations: Entity<LocationCatalog>,
@@ -200,8 +207,9 @@ impl ComponentStock {
                 ))
             }
         }
-        let query =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Rechercher un composant…"));
+        let query = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Rechercher un composant ou une arme…")
+        });
         let query_subscription = cx.subscribe(&query, |this, _, event, cx| {
             if matches!(event, InputEvent::Change) {
                 this.scroll.set_offset(Point::default());
@@ -209,10 +217,14 @@ impl ComponentStock {
             }
         });
         let data_subscription = cx.observe(&data, |_, _, cx| cx.notify());
+        if let Some(account) = account.upgrade() {
+            cx.observe(&account, |_, _, cx| cx.notify()).detach();
+        }
         Self {
             data,
+            account,
             member,
-            catalog: Catalog::Unloaded,
+            catalog: CatalogSource::ALL.map(|_| Catalog::Unloaded),
             locations,
             editor: None,
             queue,
@@ -230,17 +242,19 @@ impl ComponentStock {
         data.reading || data.saving
     }
 
-    fn load_catalog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.catalog, Catalog::Loading | Catalog::Ready(_)) {
+    fn load_catalog(&mut self, source: CatalogSource, window: &mut Window, cx: &mut Context<Self>) {
+        let catalog = &mut self.catalog[source as usize];
+        if matches!(catalog, Catalog::Loading | Catalog::Ready(_)) {
             return;
         }
-        self.catalog = Catalog::Loading;
-        let request = cx.background_spawn(async { component_stock_data::load_catalog() });
+        *catalog = Catalog::Loading;
+        let request =
+            cx.background_spawn(async move { component_stock_data::load_catalog(source) });
         cx.spawn_in(window, async move |view, cx| {
             let result = request.await;
             let _ = cx.update(|window, cx| {
                 let _ = view.update(cx, |this, cx| {
-                    this.catalog = match result {
+                    this.catalog[source as usize] = match result {
                         Ok(items) => Catalog::Ready(items),
                         Err(error) => Catalog::Failed(error),
                     };
@@ -261,10 +275,15 @@ impl ComponentStock {
     }
 
     fn choices(&self, original: Option<&ComponentLot>) -> Vec<CatalogItem> {
-        let mut items = match &self.catalog {
-            Catalog::Ready(items) => items.clone(),
-            _ => Vec::new(),
-        };
+        let mut items = component_stock_data::catalog_items(
+            self.catalog
+                .iter()
+                .filter_map(|catalog| match catalog {
+                    Catalog::Ready(items) => Some(items),
+                    _ => None,
+                })
+                .flatten(),
+        );
         if let Some(original) = original
             && !items
                 .iter()
@@ -294,14 +313,6 @@ impl ComponentStock {
         });
         let component =
             cx.new(|cx| SelectState::new(items.into(), selection, window, cx).searchable(true));
-        let location = LocationPicker::new(
-            &self.locations,
-            original.map_or(LocationSeed::Empty, |lot| {
-                LocationSeed::Existing(lot.deposit.location.clone())
-            }),
-            window,
-            cx,
-        );
         let id = original.map_or_else(
             || format!("cmp_{}", uuid::Uuid::new_v4()),
             |lot| lot.deposit.id.clone(),
@@ -309,7 +320,6 @@ impl ComponentStock {
         EditorRow {
             id,
             component,
-            location,
             error: None,
         }
     }
@@ -324,12 +334,25 @@ impl ComponentStock {
             return;
         }
         let row = self.editor_row(original.as_ref(), window, cx);
+        let location = LocationPicker::new(
+            &self.locations,
+            original.as_ref().map_or(LocationSeed::Empty, |lot| {
+                LocationSeed::Existing(lot.deposit.location.clone())
+            }),
+            window,
+            cx,
+        );
+        cx.observe(&location.select, |_, _, cx| cx.notify())
+            .detach();
         self.editor = Some(Editor {
             rows: vec![row],
+            location,
             original,
         });
         self.error = None;
-        self.load_catalog(window, cx);
+        for source in CatalogSource::ALL {
+            self.load_catalog(source, window, cx);
+        }
         cx.notify();
     }
 
@@ -338,6 +361,9 @@ impl ComponentStock {
             return;
         }
         let Some(editor) = &self.editor else { return };
+        let Some(location) = editor.location.value(cx) else {
+            return;
+        };
         let items = self.choices(editor.original.as_ref());
         let results: Vec<Result<ComponentDeposit, &'static str>> = editor
             .rows
@@ -347,17 +373,13 @@ impl ComponentStock {
                     .component
                     .read(cx)
                     .selected_value()
-                    .ok_or("Choisis un composant du catalogue.")?;
+                    .ok_or("Choisis un composant ou une arme du catalogue.")?;
                 let component = items
                     .iter()
                     .find(|item| item.value() == selected)
-                    .ok_or("Choisis un composant du catalogue.")?
+                    .ok_or("Choisis un composant ou une arme du catalogue.")?
                     .component
                     .clone();
-                let location = row
-                    .location
-                    .value(cx)
-                    .ok_or("Choisis un lieu de stockage.")?;
                 Ok(ComponentDeposit {
                     id: row.id.clone(),
                     location: location.to_owned(),
@@ -516,6 +538,7 @@ impl ComponentStock {
         &self,
         filter: Filter,
         rows: &[ComponentLot],
+        accent: Hsla,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let selected = self.filters.get(&filter);
@@ -554,6 +577,17 @@ impl ComponentStock {
         let view = cx.weak_entity();
         Button::new(("component-filter", filter as usize))
             .ghost()
+            .when(selected.is_some(), |button| {
+                button
+                    .custom(
+                        ButtonCustomVariant::new(cx)
+                            .color(accent)
+                            .foreground(rgb(BACKGROUND).into())
+                            .hover(accent)
+                            .active(accent),
+                    )
+                    .bg(accent)
+            })
             .label(label)
             .dropdown_caret(true)
             .dropdown_menu(move |mut menu, _, _| {
@@ -589,34 +623,54 @@ impl ComponentStock {
 
     fn render_editor(&self, editor: &Editor, busy: bool, cx: &Context<Self>) -> impl IntoElement {
         let editing = editor.original.is_some();
-        let waiting = !matches!(self.catalog, Catalog::Ready(_));
+        let waiting = !self
+            .catalog
+            .iter()
+            .any(|catalog| matches!(catalog, Catalog::Ready(_)));
         card()
             .child(heading(if editing {
                 "Modifier le composant"
             } else {
                 "Ajouter des lots"
             }))
-            .when(matches!(self.catalog, Catalog::Loading), |view| {
-                view.child(muted("Chargement du catalogue Wiki…"))
-            })
-            .when_some(
-                match &self.catalog {
-                    Catalog::Failed(error) => Some(error),
-                    _ => None,
-                },
-                |view, error| {
-                    view.child(data_error("component-catalog-error", error.clone()))
+            .when(
+                self.catalog
+                    .iter()
+                    .any(|catalog| matches!(catalog, Catalog::Loading)),
+                |view| view.child(muted("Chargement des catalogues du Wiki…")),
+            )
+            .children(CatalogSource::ALL.into_iter().filter_map(|source| {
+                let Catalog::Failed(error) = &self.catalog[source as usize] else {
+                    return None;
+                };
+                Some(
+                    div()
+                        .id(("component-catalog-error-row", source as usize))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(data_error(
+                            "component-catalog-error",
+                            format!("{} · {error}", source.label()),
+                        ))
                         .child(
                             Button::new("component-catalog-retry")
                                 .ghost()
                                 .label("Réessayer")
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.load_catalog(window, cx)
-                                    }),
-                                ),
-                        )
-                },
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.load_catalog(source, window, cx)
+                                })),
+                        ),
+                )
+            }))
+            .child(
+                div()
+                    .child(muted(if editing {
+                        "Lieu"
+                    } else {
+                        "Lieu commun aux lots"
+                    }))
+                    .child(editor.location.render(busy)),
             )
             .children(editor.rows.iter().map(|row| {
                 let id = row.id.clone();
@@ -631,21 +685,18 @@ impl ComponentStock {
                             .items_end()
                             .gap_2()
                             .child(
-                                div().flex_1().min_w_0().child(muted("Composant")).child(
-                                    Select::new(&row.component)
-                                        .w_full()
-                                        .placeholder("Choisir un composant")
-                                        .search_placeholder("Rechercher par nom…")
-                                        .accessibility_label("Composant")
-                                        .disabled(busy || waiting),
-                                ),
-                            )
-                            .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .child(muted("Lieu"))
-                                    .child(row.location.render(busy)),
+                                    .child(muted("Composant ou arme"))
+                                    .child(
+                                        Select::new(&row.component)
+                                            .w_full()
+                                            .placeholder("Choisir un composant ou une arme")
+                                            .search_placeholder("Rechercher par nom…")
+                                            .accessibility_label("Composant ou arme")
+                                            .disabled(busy || waiting),
+                                    ),
                             )
                             .when(editor.rows.len() > 1, |line| {
                                 line.child(
@@ -694,7 +745,10 @@ impl ComponentStock {
                             } else {
                                 "Déposer les lots"
                             })
-                            .disabled(busy || (!editing && waiting))
+                            .disabled(
+                                busy || (!editing && waiting)
+                                    || editor.location.value(cx).is_none(),
+                            )
                             .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
                     )
                     .child(
@@ -714,6 +768,12 @@ impl ComponentStock {
 
 impl Render for ComponentStock {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let accent = self
+            .account
+            .upgrade()
+            .map(|account| account.read(cx).accent())
+            .unwrap_or_default();
+        let accent = rgb(accent.color()).into();
         let data = self.data.read(cx);
         let busy = data.reading || data.saving;
         let rows = data
@@ -805,7 +865,7 @@ impl Render for ComponentStock {
                     .flex_wrap()
                     .items_center()
                     .gap_2()
-                    .children(Filter::ALL.map(|filter| self.filter_menu(filter, rows, cx))),
+                    .children(Filter::ALL.map(|filter| self.filter_menu(filter, rows, accent, cx))),
             )
             .when(!self.pending.is_empty(), |view| {
                 view.child(
@@ -875,6 +935,10 @@ impl Render for ComponentStock {
                                 .into_iter()
                                 .enumerate()
                                 .map(|(column, value)| {
+                                    if column == 1 {
+                                        return table_cell(column)
+                                            .child(detail::trigger(component, &lot.deposit.id));
+                                    }
                                     table_cell(column).child(div().truncate().child(
                                         if value.is_empty() {
                                             "—".into()
@@ -998,5 +1062,137 @@ mod tests {
         assert!(!matches_filters(&lot, &filters, "quantum"));
         filters.get_mut(&Filter::Owner).unwrap().key = "member-2".into();
         assert!(!matches_filters(&lot, &filters, "zero"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires the Windows desktop and a temporary LOCALAPPDATA directory"]
+    fn component_deposit_uses_one_location_for_components_and_weapons() {
+        use std::{rc::Rc, time::Duration};
+
+        use gpui_kit::{AppContext, WindowOptions};
+
+        use super::{Catalog, ComponentStock, Corporation, LocationCatalog};
+        use crate::{backend::tests::fixture, connection::Connection};
+
+        let profile = json!({"id": "pilot-1", "handle": "Ada", "display_name": "Ada"});
+        let lots = [
+            json!({"id": "cmp_00000000-0000-4000-8000-000000000001",
+                "item_uuid": "10000000-0000-4000-8000-000000000001", "name": "Cooler", "location": "Orison",
+                "owner_id": "pilot-1", "owner": "Ada", "revision": 1}),
+            json!({"id": "cmp_00000000-0000-4000-8000-000000000002",
+                "item_uuid": "10000000-0000-4000-8000-000000000002", "name": "Jericho", "location": "Orison",
+                "classification": "Rocket Pod",
+                "owner_id": "pilot-1", "owner": "Ada", "revision": 1}),
+        ];
+        let results: Vec<_> = lots
+            .iter()
+            .map(|lot| json!({"id": lot["id"], "ok": true, "item": lot}))
+            .collect();
+        let (api, server) = fixture(vec![
+            json!({"ok": true, "member": profile}),
+            json!({"ok": true, "results": results}),
+        ]);
+        let member = api.member().map_err(|error| error.message()).unwrap();
+        let finished = Rc::new(std::cell::Cell::new(false));
+        let completed = finished.clone();
+        gpui_kit::application()
+            .with_assets(gpui_kit::assets::Assets)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                gpui_kit::open_window(
+                    WindowOptions {
+                        show: false,
+                        focus: false,
+                        ..Default::default()
+                    },
+                    cx,
+                    |window, cx| {
+                        let account = cx.new(|cx| Connection::new(window, cx));
+                        account.update(cx, |account, cx| {
+                            account.install_test_session(api, member.clone(), cx)
+                        });
+                        let api = account.read(cx).api().unwrap().clone();
+                        let data = cx.new(|_| Corporation::new(api, account.downgrade()));
+                        let locations = cx.new(|_| LocationCatalog::fixture(&["Orison", "Area18"]));
+                        let view = cx.new(|cx| {
+                            let mut stock = ComponentStock::new(
+                                data,
+                                account.downgrade(),
+                                "component-form-fixture",
+                                member,
+                                locations,
+                                window,
+                                cx,
+                            );
+                            stock.catalog = [
+                                Catalog::Ready(
+                                    serde_json::from_value(json!([{
+                                        "uuid": lots[0]["item_uuid"], "name": "Cooler",
+                                    }]))
+                                    .unwrap(),
+                                ),
+                                Catalog::Ready(
+                                    serde_json::from_value(json!([{
+                                        "uuid": lots[1]["item_uuid"], "name": "Jericho",
+                                        "vehicle_weapon": {"type":"Rocket Pod"},
+                                    }]))
+                                    .unwrap(),
+                                ),
+                            ];
+                            stock.open_editor(None, window, cx);
+                            let second = stock.editor_row(None, window, cx);
+                            let editor = stock.editor.as_mut().unwrap();
+                            editor.rows.push(second);
+                            for (row, lot) in editor.rows.iter_mut().zip(&lots) {
+                                row.id = lot["id"].as_str().unwrap().into();
+                                row.component.update(cx, |select, cx| {
+                                    select.set_selected_value(
+                                        &lot["item_uuid"].as_str().unwrap().into(),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }
+                            stock.submit(cx);
+                            assert!(stock.pending.is_empty());
+                            let editor = stock.editor.as_ref().unwrap();
+                            editor.location.select.update(cx, |select, cx| {
+                                select.set_selected_value(&"Orison".into(), window, cx);
+                            });
+                            stock.submit(cx);
+                            assert!(stock.editor.is_none());
+                            assert_eq!(stock.pending.len(), 2);
+                            stock
+                        });
+                        let stock = view.clone();
+                        let executor = cx.background_executor().clone();
+                        cx.spawn(async move |cx| {
+                            let _account = account;
+                            for _ in 0..120 {
+                                executor.timer(Duration::from_millis(25)).await;
+                                if cx.update(|cx| stock.read(cx).pending.is_empty()) {
+                                    completed.set(true);
+                                    break;
+                                }
+                            }
+                            cx.update(|cx| cx.quit());
+                        })
+                        .detach();
+                        view
+                    },
+                )
+                .unwrap();
+            });
+        assert!(finished.get());
+        let calls = server.join().unwrap();
+        assert_eq!(calls[1]["action"], "component_stock_deposit_many");
+        let deposits = calls[1]["deposits"].as_array().unwrap();
+        assert_eq!(deposits.len(), 2);
+        for (deposit, name) in deposits.iter().zip(["Cooler", "Jericho"]) {
+            assert_eq!(deposit["data"]["name"], name);
+            assert_eq!(deposit["data"]["location"], "Orison");
+        }
+        assert_eq!(deposits[1]["data"]["classification"], "Rocket Pod");
     }
 }

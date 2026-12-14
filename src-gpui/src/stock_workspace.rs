@@ -53,6 +53,7 @@ impl StockWorkspace {
         let components = cx.new(|cx| {
             ComponentStock::new(
                 data.clone(),
+                account.clone(),
                 endpoint,
                 member,
                 locations.clone(),

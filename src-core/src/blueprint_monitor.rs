@@ -239,25 +239,22 @@ fn identify(
             .filter(|c| !c.names.is_empty())
             .unwrap_or_else(|| inventory::load_catalog(&cache))
     };
-    let load_labels = || {
-        recent_cache::<inventory::Labels>(&labels_path)
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| inventory::load_english_labels(&labels_path))
-    };
-    let (mut catalog, mut labels) = std::thread::scope(|s| {
-        let labels = s.spawn(load_labels);
-        (Arc::new(load_catalog()), labels.join().unwrap_or_default())
-    });
+    let mut catalog = Arc::new(load_catalog());
     let mut waiting = Vec::new();
     loop {
         if stopped.load(Ordering::Acquire) {
             return Ok(());
         }
-        let localizations = inventory::read_localizations(dir, &labels, &catalog, None)?;
+        let matcher = inventory::read_notification_matcher(dir, None)?;
         let offline = catalog.names.is_empty();
         let publish = |serial, label: String, revisited| {
-            let associations = inventory::load_recipe_associations(&aliases);
-            let key = inventory::resolve_recipe(&label, &catalog, &localizations, &associations)
+            let key = inventory::exact_catalog_match(&label, &catalog)
+                .or_else(|| {
+                    let associations = inventory::load_recipe_associations(&aliases);
+                    inventory::resolve_recipe_lazy(dir, &label, &catalog, &associations, || {
+                        inventory::load_catalog_labels(&labels_path, &catalog, true)
+                    })
+                })
                 .and_then(|name| {
                     catalog
                         .canonical_key(&inventory::recipe_key(&name))
@@ -302,7 +299,7 @@ fn identify(
                 return Ok(());
             }
             if let Some(line) = line
-                && let Ok(Some(label)) = inventory::notification(&line, &localizations)
+                && let Ok(Some(label)) = inventory::notification(&line, &matcher)
             {
                 let serial = SERIAL.fetch_add(1, Ordering::Relaxed);
                 if offline {
@@ -314,9 +311,6 @@ fn identify(
                 let refreshed = load_catalog();
                 if !refreshed.names.is_empty() {
                     catalog = Arc::new(refreshed);
-                    if labels.is_empty() {
-                        labels = load_labels();
-                    }
                     break;
                 }
                 retry = Instant::now() + Duration::from_secs(60);

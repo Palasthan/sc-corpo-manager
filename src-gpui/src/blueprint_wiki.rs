@@ -4,14 +4,14 @@ use std::{
     thread,
 };
 
-use gpui_kit::Image;
+use gpui_kit::RenderImage;
 use reqwest::{Url, blocking::Client};
 use serde_json::Value;
 use uuid::Uuid;
 
 use crate::{
     blueprint_quality::QualityData,
-    vehicles::thumbnail_at,
+    image_cache::{self, ImageSpec},
     wiki::{api_url, get, wiki_client},
 };
 
@@ -33,13 +33,28 @@ pub(super) struct Recipe {
     pub name: String,
     pub game_version: Option<String>,
     pub craft_time: Option<String>,
-    pub image: Option<Arc<Image>>,
+    pub image: Option<Arc<RenderImage>>,
     pub url: Option<Url>,
     pub available_by_default: bool,
     pub missions: Vec<Mission>,
     pub ingredients: Vec<Ingredient>,
     pub quality: QualityData,
     pub base_stats: BTreeMap<String, (f64, &'static str)>,
+}
+
+impl Recipe {
+    pub(super) fn take_images(&mut self) -> Vec<Arc<RenderImage>> {
+        let mut images = Vec::new();
+        if let Some(image) = self.image.take() {
+            images.push(image);
+        }
+        for ingredient in &mut self.ingredients {
+            if let Some(image) = ingredient.image.take() {
+                images.push(image);
+            }
+        }
+        images
+    }
 }
 
 #[derive(Clone)]
@@ -59,7 +74,7 @@ pub(super) struct Ingredient {
     pub name: String,
     pub quantity: Option<f64>,
     pub quantity_scu: Option<f64>,
-    pub image: Option<Arc<Image>>,
+    pub image: Option<Arc<RenderImage>>,
     pub tags: Vec<String>,
     pub methods: Vec<String>,
     pub locations: Vec<Location>,
@@ -140,7 +155,7 @@ pub(super) fn recipe(name: &str, recipe_id: Option<Uuid>) -> Result<Option<Recip
                             Some((modifier.key().to_owned(), modifier.base_value(&item)?))
                         })
                         .collect();
-                    (image(&item), stats)
+                    (image(&item, ImageSpec::THUMBNAIL), stats)
                 })
         });
         let ingredients: Vec<_> = rows(&data["ingredients"])
@@ -317,7 +332,7 @@ fn ingredient(client: &Client, row: &Value) -> Ingredient {
     };
     if row["kind"] == "item" {
         if let Some(item) = id(&row["item_uuid"]).and_then(|id| item(client, id)) {
-            detail.image = image(&item);
+            detail.image = image(&item, ImageSpec::ICON);
             detail.tags = rows(&item["entity_tag_map"])
                 .iter()
                 .filter_map(|tag| string(&tag["name"]))
@@ -350,13 +365,13 @@ fn ingredient(client: &Client, row: &Value) -> Ingredient {
                 .unwrap_or(0.0)
                 .total_cmp(&left.chance.unwrap_or(0.0))
         });
-        detail.image = image(commodity).or_else(|| {
+        detail.image = image(commodity, ImageSpec::ICON).or_else(|| {
             let matches = search(client, commodity["name"].as_str()?).ok()?;
             let id = rows(&matches["data"])
                 .iter()
                 .flat_map(|group| rows(&group["results"]))
                 .find_map(|hit| linked_id(&hit["api_url"], "/api/items/"))?;
-            image(&item(client, id)?)
+            image(&item(client, id)?, ImageSpec::ICON)
         });
     }
     detail
@@ -375,12 +390,12 @@ fn item_for_version(client: &Client, id: Uuid, version: Option<&str>) -> Option<
     response.get("data").cloned()
 }
 
-fn image(data: &Value) -> Option<Arc<Image>> {
+fn image(data: &Value, spec: ImageSpec) -> Option<Arc<RenderImage>> {
     let address = data["images"][0]["thumbnail_url"].as_str()?;
-    thumbnail_at(wiki_link(address)?)
+    image_cache::load(wiki_link(address)?, spec)
 }
 
-fn wiki_link(address: &str) -> Option<Url> {
+pub(crate) fn wiki_link(address: &str) -> Option<Url> {
     let url = Url::parse(address).ok()?;
     (url.scheme() == "https"
         && url.port_or_known_default() == Some(443)

@@ -14,14 +14,8 @@ pub(super) struct OcrState {
 }
 
 impl OcrState {
-    pub(super) fn deposit_location<'a>(&'a self, row: &'a DepositRow) -> &'a LocationPicker {
-        match &row.ocr {
-            Some(source) => &self.locations[&source.session],
-            None => row
-                .location
-                .as_ref()
-                .expect("Manual stock rows have a location picker"),
-        }
+    pub(super) fn deposit_location(&self, session: &str) -> &LocationPicker {
+        &self.locations[session]
     }
 
     pub(super) fn new(inbox: Result<OcrInbox, String>) -> Self {
@@ -74,7 +68,7 @@ fn deposit_seed(row: OcrRow, catalog: &[CommodityId]) -> DepositSeed {
     let unit = catalog_index
         .map(|index| catalog[index].stock_unit())
         .unwrap_or(row.unit);
-    let (quantity, quality, location) = match &row.review {
+    let (quantity, quality) = match &row.review {
         Some(review) => (
             if review.unit.unwrap_or(row.unit) == unit {
                 review.quantity.clone()
@@ -82,7 +76,6 @@ fn deposit_seed(row: OcrRow, catalog: &[CommodityId]) -> DepositSeed {
                 String::new()
             },
             review.quality.clone(),
-            review.location.clone(),
         ),
         None => (
             if row.unit == unit {
@@ -91,14 +84,12 @@ fn deposit_seed(row: OcrRow, catalog: &[CommodityId]) -> DepositSeed {
                 String::new()
             },
             row.q.to_string(),
-            String::new(),
         ),
     };
     DepositSeed {
         catalog_index,
         quantity,
         quality,
-        location,
         ocr: Some(row),
     }
 }
@@ -207,12 +198,23 @@ impl Stock {
                 continue;
             };
             let session = row.session.clone();
+            let saved_location = row
+                .review
+                .as_ref()
+                .map(|review| review.location.clone())
+                .unwrap_or_default();
             let seed = deposit_seed(row, catalog);
-            self.remove_empty_placeholders(cx);
+            if self
+                .batch_location
+                .as_ref()
+                .is_none_or(|picker| picker.value(cx).is_none())
+            {
+                self.remove_empty_placeholders(cx);
+            }
             if !self.ocr.locations.contains_key(&session) {
                 let location = LocationPicker::new(
                     &self.locations,
-                    LocationSeed::Draft(seed.location.clone()),
+                    LocationSeed::Draft(saved_location),
                     window,
                     cx,
                 );
@@ -231,6 +233,7 @@ impl Stock {
             added = true;
         }
         if added {
+            self.clean_batch_locations();
             self.ocr.message = None;
         }
         cx.notify();
@@ -326,6 +329,7 @@ impl Stock {
     pub(super) fn close_batch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.batch.iter().any(|row| row.ocr.is_some()) {
             self.batch.clear();
+            self.batch_location = None;
             cx.notify();
             return;
         }

@@ -198,7 +198,11 @@ impl LiveBlueprints {
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.cards.pop_front();
+        if let Some(mut card) = self.cards.pop_front()
+            && let Some(Ok(Some(recipe))) = &mut card.recipe
+        {
+            crate::image_cache::release_images(recipe.take_images(), cx);
+        }
         self.search
             .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
@@ -255,6 +259,7 @@ impl LiveBlueprints {
             let _ = view.update(cx, |this, cx| {
                 if let Some(card) = this.cards.iter_mut().find(|c| c.id == id) {
                     card.recipe = Some(recipe);
+                    crate::image_cache::flush_gpu_drops(cx);
                     cx.notify();
                 }
             });

@@ -3,8 +3,9 @@ use std::collections::HashSet;
 use gpui_kit::{
     base::Disableable,
     component::{
-        Placement, WindowExt,
+        Icon, IconName, Placement, WindowExt,
         button::{Button, ButtonVariants},
+        skeleton::Skeleton,
         slider::{Slider, SliderState, SliderValue},
     },
     prelude::FluentBuilder,
@@ -38,7 +39,10 @@ pub(super) fn open(name: &str, id: Option<Uuid>, holders: &str, window: &mut Win
                 _ => None,
             };
             if view
-                .update(cx, |detail, cx| detail.set_result(result, cx))
+                .update(cx, |detail, cx| {
+                    detail.mission_details_loading = mission_request.is_some();
+                    detail.set_result(result, cx);
+                })
                 .is_err()
             {
                 return;
@@ -53,8 +57,9 @@ pub(super) fn open(name: &str, id: Option<Uuid>, holders: &str, window: &mut Win
                 let _ = view.update(cx, |detail, cx| {
                     if let Some(Ok(Some(recipe))) = &mut detail.result {
                         recipe.missions = missions;
-                        cx.notify();
                     }
+                    detail.mission_details_loading = false;
+                    cx.notify();
                 });
             }
         })
@@ -64,6 +69,19 @@ pub(super) fn open(name: &str, id: Option<Uuid>, holders: &str, window: &mut Win
             ..Detail::default()
         }
     });
+    cx.observe_release(&detail, |detail, cx| {
+        let mut images = Vec::new();
+        if let Some(Ok(Some(recipe))) = &mut detail.result {
+            images.extend(recipe.take_images());
+        }
+        for material in &mut detail.materials {
+            if let Some(image) = material.image.take() {
+                images.push(image);
+            }
+        }
+        crate::image_cache::release_images(images, cx);
+    })
+    .detach();
     window.open_sheet_at(Placement::Right, cx, move |sheet, _, _| {
         sheet
             .size(px(530.0))
@@ -75,6 +93,8 @@ pub(super) fn open(name: &str, id: Option<Uuid>, holders: &str, window: &mut Win
 #[derive(Default)]
 struct Detail {
     result: Option<Result<Option<Recipe>, String>>,
+    acquisition_open: bool,
+    mission_details_loading: bool,
     holders: String,
     expanded: HashSet<usize>,
     materials: Vec<Ingredient>,
@@ -84,26 +104,40 @@ struct Detail {
 
 impl Render for Detail {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let recipe = match &self.result {
-            None => muted("Recherche du blueprint sur le Wiki Star Citizen…").into_any_element(),
-            Some(Err(error)) => {
-                data_error("blueprint-detail-error", error.clone()).into_any_element()
-            }
-            Some(Ok(None)) => {
+        let (recipe, acquisition) = match &self.result {
+            None => (
+                loading_recipe().into_any_element(),
+                Some(self.acquisition_card(None, cx)),
+            ),
+            Some(Err(error)) => (
+                data_error("blueprint-detail-error", error.clone()).into_any_element(),
+                None,
+            ),
+            Some(Ok(None)) => (
                 muted("Aucune recette de fabrication trouvée sur le Wiki Star Citizen.")
-                    .into_any_element()
-            }
-            Some(Ok(Some(recipe))) => self.recipe(recipe, cx).into_any_element(),
+                    .into_any_element(),
+                None,
+            ),
+            Some(Ok(Some(recipe))) => (
+                self.recipe(recipe, cx).into_any_element(),
+                Some(self.acquisition_card(Some(recipe), cx)),
+            ),
         };
-        div().flex().flex_col().gap_3().child(recipe).child(
-            card()
-                .child(heading("Qui peut le fabriquer dans la corporation"))
-                .child(if self.holders.trim().is_empty() {
-                    "Aucun détenteur déclaré".to_owned()
-                } else {
-                    self.holders.clone()
-                }),
-        )
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(recipe)
+            .children(acquisition)
+            .child(
+                card()
+                    .child(heading("Qui peut le fabriquer dans la corporation"))
+                    .child(if self.holders.trim().is_empty() {
+                        "Aucun détenteur déclaré".to_owned()
+                    } else {
+                        self.holders.clone()
+                    }),
+            )
     }
 }
 
@@ -128,6 +162,7 @@ impl Detail {
                 .collect();
         }
         self.result = Some(result);
+        crate::image_cache::flush_gpu_drops(cx);
         cx.notify();
     }
 
@@ -173,65 +208,96 @@ impl Detail {
             .when(!self.materials.is_empty(), |detail| {
                 detail.child(self.materials_card(recipe, cx))
             })
-            .child(
-                card()
-                    .child(heading("Où obtenir le blueprint"))
-                    .when(recipe.available_by_default, |missions| {
-                        missions.child(div().child("Disponible par défaut."))
-                    })
-                    .when(
-                        !recipe.available_by_default && recipe.missions.is_empty(),
-                        |missions| {
-                            missions.child(muted("Aucune mission de déblocage répertoriée."))
-                        },
-                    )
-                    .children(
-                        recipe
-                            .missions
-                            .iter()
-                            .enumerate()
-                            .filter(|_| !recipe.available_by_default)
-                            .map(|(index, mission)| {
+    }
+
+    fn acquisition_card(&self, recipe: Option<&Recipe>, cx: &Context<Self>) -> Div {
+        let title = "Où obtenir le blueprint";
+        let chevron = if self.acquisition_open {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        };
+        let panel = card().child(
+            Button::new("blueprint-toggle-acquisition")
+                .ghost()
+                .w_full()
+                .px_0()
+                .accessibility_label(title)
+                .aria_expanded(self.acquisition_open)
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(heading(title))
+                        .child(Icon::new(chevron).size(px(16.)).flex_shrink_0()),
+                )
+                .on_click(cx.listener(|detail, _, _, cx| {
+                    detail.acquisition_open = !detail.acquisition_open;
+                    cx.notify();
+                })),
+        );
+        if !self.acquisition_open {
+            return panel;
+        }
+        let Some(recipe) = recipe else {
+            return panel.child(
+                div()
+                    .id("blueprint-acquisition-loading")
+                    .role(Role::Status)
+                    .aria_label("Chargement des moyens d’obtention du blueprint")
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(skeleton(180., 14.))
+                    .child(skeleton(114., 12.)),
+            );
+        };
+        if recipe.available_by_default {
+            return panel.child(div().child("Disponible par défaut."));
+        }
+        if recipe.missions.is_empty() {
+            return panel.child(muted("Aucune mission de déblocage répertoriée."));
+        }
+        panel.children(recipe.missions.iter().enumerate().map(|(index, mission)| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .child(mission.title.clone())
+                        .when_some(mission_metadata(mission), |row, text| {
+                            row.child(muted(text).text_sm())
+                        })
+                        .when(self.mission_details_loading, |row| {
+                            row.child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_col()
-                                            .min_w_0()
-                                            .child(mission.title.clone())
-                                            .when_some(
-                                                mission_metadata(mission),
-                                                |mission, text| {
-                                                    mission.child(muted(text).text_sm())
-                                                },
-                                            )
-                                            .when_some(
-                                                mission.chance.filter(|chance| *chance < 1.0),
-                                                |mission, chance| {
-                                                    mission.child(
-                                                        muted(format!(
-                                                            "{:.0} % de chance",
-                                                            chance * 100.0
-                                                        ))
-                                                        .text_sm(),
-                                                    )
-                                                },
-                                            ),
-                                    )
-                                    .when_some(mission.url.clone(), |mission, url| {
-                                        mission.child(wiki_link(
-                                            ("blueprint-mission-wiki", index),
-                                            "Wiki",
-                                            url,
-                                        ))
-                                    })
-                            }),
-                    ),
-            )
+                                    .id(("blueprint-mission-loading", index))
+                                    .role(Role::Status)
+                                    .aria_label("Chargement des détails de la mission")
+                                    .child(skeleton(144., 12.)),
+                            )
+                        })
+                        .when_some(
+                            mission.chance.filter(|chance| *chance < 1.0),
+                            |row, chance| {
+                                row.child(
+                                    muted(format!("{:.0} % de chance", chance * 100.0)).text_sm(),
+                                )
+                            },
+                        ),
+                )
+                .when_some(mission.url.clone(), |row, url| {
+                    row.child(wiki_link(("blueprint-mission-wiki", index), "Wiki", url))
+                })
+        }))
     }
 
     fn materials_card(&self, recipe: &Recipe, cx: &Context<Self>) -> Div {
@@ -522,6 +588,73 @@ impl Detail {
                     }),
             )
     }
+}
+
+fn loading_recipe() -> impl IntoElement {
+    div()
+        .id("blueprint-recipe-loading")
+        .role(Role::Status)
+        .aria_label("Chargement du blueprint depuis le Wiki Star Citizen")
+        .flex()
+        .flex_col()
+        .gap_3()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(skeleton(100., 100.).flex_shrink_0())
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(skeleton(180., 18.))
+                        .child(skeleton(138., 12.))
+                        .child(skeleton(112., 16.)),
+                ),
+        )
+        .child(
+            card()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(heading("Matériaux nécessaires"))
+                        .child(skeleton(110., 16.)),
+                )
+                .children((0..2).map(|_| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .border_t_1()
+                        .border_color(rgba(crate::theme::BORDER))
+                        .pt_2()
+                        .child(skeleton(44., 44.).flex_shrink_0())
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(skeleton(96., 14.))
+                                .child(skeleton(64., 10.)),
+                        )
+                        .child(skeleton(144., 8.))
+                })),
+        )
+}
+
+fn skeleton(width: f32, height: f32) -> Skeleton {
+    Skeleton::new()
+        .w(px(width))
+        .max_w_full()
+        .h(px(height))
+        .rounded_md()
 }
 
 fn mission_metadata(mission: &blueprint_wiki::Mission) -> Option<String> {

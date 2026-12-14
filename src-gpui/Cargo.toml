@@ -1,6 +1,6 @@
 [package]
 name = "corpo-manager"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2024"
 publish = false
 
@@ -11,7 +11,7 @@ gpui-kit = "=0.11.0"
 hex = "0.4"
 icu_collator = "2"
 icu_locale = "2"
-image = { version = "0.25", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif"] }
 jiff = "1"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "native-tls"] }
 rfd = "0.15"
@@ -27,6 +27,7 @@ rand = "0.9"
 raw-window-handle = "0.6"
 semver = "1"
 tempfile = "3"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com"] }
 windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Media_Audio", "Win32_System_Threading"] }
 wry = { package = "lb-wry", version = "0.53.3" }
 

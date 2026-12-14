@@ -23,8 +23,12 @@ SolidCompression=yes
 [Languages]
 Name: "french"; MessagesFile: "compiler:Languages\French.isl"
 
+[InstallDelete]
+Type: files; Name: "{app}\assets\intro*.mp4"
+
 [Files]
 Source: "..\src-gpui\target\release\corpo-manager.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\src-gpui\assets\intro*.mp4"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\src-gpui\target\release\ocr\MineraiOCR.exe"; DestDir: "{app}\ocr"; Flags: ignoreversion
 Source: "..\src-gpui\target\release\ocr\_internal\*"; DestDir: "{app}\ocr\_internal"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#PackageDir}\MicrosoftEdgeWebview2Setup.exe"; Flags: dontcopy

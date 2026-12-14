@@ -20,6 +20,7 @@ mod expense_queue;
 mod expenses;
 mod fleet;
 mod hangar;
+mod image_cache;
 #[cfg(windows)]
 mod intro;
 mod market;
@@ -414,6 +415,7 @@ impl Shell {
             self.planning = None;
             self.catalog = None;
             self.live_blueprints = None;
+            image_cache::clear(cx);
         }
         cx.notify();
     }

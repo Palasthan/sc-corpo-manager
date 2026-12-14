@@ -213,17 +213,6 @@ impl LocationCatalog {
         )
     }
 
-    pub fn resolve(&self, value: &str) -> Option<&str> {
-        let Self::Ready(choices) = self else {
-            return None;
-        };
-        let key = stock_key(value);
-        choices
-            .iter()
-            .find(|choice| stock_key(choice.value()) == key)
-            .map(|choice| choice.value().as_str())
-    }
-
     pub fn load(&mut self, cx: &mut Context<Self>) {
         if matches!(self, Self::Ready(_) | Self::Loading) {
             return;
@@ -442,10 +431,8 @@ mod tests {
         let draft = LocationSeed::Draft(" orison ".into());
         assert!(draft.choices(&LocationCatalog::Loading).1.is_none());
         assert!(draft.choices(&catalogue).1.is_some());
-        assert_eq!(catalogue.resolve(" orison "), Some("Orison"));
         let unknown = LocationSeed::Draft("Hangar perso".into());
         assert!(unknown.choices(&catalogue).1.is_none());
-        assert_eq!(catalogue.resolve("Hangar perso"), None);
         let saved = LocationSeed::Existing("Hangar perso".into());
         assert_eq!(
             saved.choices(&catalogue).0.last().unwrap().value(),

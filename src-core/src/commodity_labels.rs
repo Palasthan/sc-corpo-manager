@@ -1,11 +1,11 @@
-use std::{collections::HashMap, fs, path::Path};
+use std::{collections::HashMap, path::Path};
 
 use unicode_normalization::UnicodeNormalization;
 
 use crate::{
     blueprint_import::blueprint_folder,
-    inventory::{find_live, ini_entries, resource_paths},
-    resources::bundled_globals,
+    inventory::{find_live, for_each_ini_file_entry, ini_entries, resource_paths},
+    resources::read_bundled_commodities,
 };
 
 pub fn label_key(value: &str) -> String {
@@ -19,39 +19,41 @@ pub fn commodity_aliases(names: &[&str]) -> Vec<Vec<String>> {
         .ok()
         .filter(|folder| !folder.trim().is_empty())
         .and_then(|folder| find_live(Path::new(&folder)).ok());
-    let local = installed
-        .into_iter()
-        .flat_map(|live| resource_paths(&live.join("data").join("Localization")))
-        .filter_map(|path| fs::read(path).ok())
-        .flat_map(|data| commodity_entries(&data).collect::<Vec<_>>())
-        .collect();
-    let mut english = Vec::new();
-    let mut bundled = Vec::new();
-    if let Ok(globals) = bundled_globals() {
-        for (language, data) in globals.map_while(Result::ok) {
-            if language.eq_ignore_ascii_case("english") {
-                english.extend(commodity_entries(&data));
-            } else {
-                bundled.extend(commodity_entries(&data));
-            }
+    let mut local = Vec::new();
+    if let Some(live) = installed {
+        for path in resource_paths(&live.join("data").join("Localization")) {
+            let _ = for_each_ini_file_entry(&path, |key, value| {
+                if let Some(entry) = parse_commodity_entry(key, value) {
+                    local.push(entry);
+                }
+            });
         }
     }
+    let (english, bundled) = match read_bundled_commodities() {
+        Ok((english_bytes, bundled_bytes)) => (
+            commodity_entries(&english_bytes).collect(),
+            commodity_entries(&bundled_bytes).collect(),
+        ),
+        Err(_) => (Vec::new(), Vec::new()),
+    };
     resolve_aliases(names, english, local, bundled)
 }
 
-fn commodity_entries(data: &[u8]) -> impl Iterator<Item = (String, String)> {
+fn parse_commodity_entry(key: &str, value: &[u8]) -> Option<(String, String)> {
     const PREFIX: &str = "items_commodities_";
-    ini_entries(data).filter_map(|(key, value)| {
-        let key = key.split(',').next()?.trim();
-        if !key
-            .get(..PREFIX.len())
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
-        {
-            return None;
-        }
-        let label = label_key(std::str::from_utf8(value).ok()?);
-        (!label.is_empty()).then(|| (key.to_ascii_lowercase(), label))
-    })
+    let key = key.split(',').next()?.trim();
+    if !key
+        .get(..PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
+    {
+        return None;
+    }
+    let label = label_key(std::str::from_utf8(value).ok()?);
+    (!label.is_empty()).then(|| (key.to_ascii_lowercase(), label))
+}
+
+fn commodity_entries(data: &[u8]) -> impl Iterator<Item = (String, String)> {
+    ini_entries(data).filter_map(|(key, value)| parse_commodity_entry(key, value))
 }
 
 #[cfg(test)]

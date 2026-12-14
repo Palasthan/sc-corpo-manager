@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::time::Duration;
@@ -8,11 +9,12 @@ use std::time::Duration;
 use regex::Regex;
 use reqwest::Url;
 use reqwest::blocking::Client;
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeSeed, IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::resources::bundled_globals;
+use crate::resources::{for_each_fallback_entry, notification_templates};
 use crate::storage::read_json;
 pub use crate::storage::write_json as write_cache;
 
@@ -253,51 +255,224 @@ pub fn load_catalog(cache: &Path) -> Catalog {
     load_catalog_from(cache, fetch_catalog)
 }
 
-fn string_entries(value: Value) -> Option<BTreeMap<String, String>> {
-    let Value::Object(object) = value else {
-        return None;
-    };
-    Some(
-        object
-            .into_iter()
-            .filter_map(|(key, value)| {
-                if let Value::String(value) = value {
-                    Some((key, value))
-                } else {
-                    None
+struct StringMapVisitor;
+
+impl<'de> Visitor<'de> for StringMapVisitor {
+    type Value = Labels;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("un objet JSON de chaînes")
+    }
+
+    fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+    where
+        M: MapAccess<'de>,
+    {
+        let mut labels = Labels::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if let Ok(Some(value)) = map.next_value::<OptionalString>().map(|v| v.0) {
+                labels.insert(key, value);
+            }
+        }
+        Ok(labels)
+    }
+}
+
+struct OptionalString(Option<String>);
+
+impl<'de> Deserialize<'de> for OptionalString {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct OptionalStringVisitor;
+
+        impl<'de> Visitor<'de> for OptionalStringVisitor {
+            type Value = OptionalString;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("une valeur JSON quelconque")
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(OptionalString(Some(value.to_owned())))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(OptionalString(Some(value)))
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OptionalString(None))
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OptionalString(None))
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OptionalString(None))
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OptionalString(None))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OptionalString(None))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(OptionalString(None))
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(OptionalString(None))
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: MapAccess<'de>,
+            {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                Ok(OptionalString(None))
+            }
+        }
+
+        deserializer.deserialize_any(OptionalStringVisitor)
+    }
+}
+
+struct CatalogLabelsSeed<'a> {
+    catalog: &'a Catalog,
+}
+
+impl<'de> DeserializeSeed<'de> for CatalogLabelsSeed<'_> {
+    type Value = (Labels, usize);
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_map(self)
+    }
+}
+
+impl<'de> Visitor<'de> for CatalogLabelsSeed<'_> {
+    type Value = (Labels, usize);
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("un objet JSON de libellés")
+    }
+
+    fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+    where
+        M: MapAccess<'de>,
+    {
+        let mut matched = Labels::new();
+        let mut total_strings = 0usize;
+        while let Some(key) = map.next_key::<String>()? {
+            if let Some(value) = map.next_value::<OptionalString>()?.0 {
+                total_strings += 1;
+                if value.len() <= 1000 && self.catalog.names.contains_key(&recipe_key(&value)) {
+                    matched.insert(key, value);
                 }
-            })
-            .collect(),
-    )
+            }
+        }
+        Ok((matched, total_strings))
+    }
+}
+
+fn read_filtered_labels(reader: impl io::Read, catalog: &Catalog) -> io::Result<(Labels, usize)> {
+    let mut reader = BufReader::with_capacity(64 * 1024, reader);
+    // Skip an optional UTF-8 BOM without loading the full file into memory.
+    let buf = reader.fill_buf()?;
+    if buf.starts_with(b"\xef\xbb\xbf") {
+        reader.consume(3);
+    }
+    let mut de = serde_json::Deserializer::from_reader(reader);
+    CatalogLabelsSeed { catalog }
+        .deserialize(&mut de)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn read_all_string_labels(reader: impl io::Read) -> io::Result<Labels> {
+    let mut reader = BufReader::with_capacity(64 * 1024, reader);
+    let buf = reader.fill_buf()?;
+    if buf.starts_with(b"\xef\xbb\xbf") {
+        reader.consume(3);
+    }
+    let mut de = serde_json::Deserializer::from_reader(reader);
+    de.deserialize_map(StringMapVisitor)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn cache_is_recent(path: &Path) -> bool {
+    path.metadata()
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age < Duration::from_secs(24 * 3600))
+}
+
+fn download_labels_to_temp(cache: &Path) -> Option<tempfile::NamedTempFile> {
+    let directory = cache
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(directory).ok()?;
+    let mut response = wiki_client()
+        .and_then(|client| client.get(LABELS_URL).send())
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .ok()?;
+    let mut temporary = tempfile::NamedTempFile::new_in(directory).ok()?;
+    io::copy(&mut response, &mut temporary).ok()?;
+    temporary.seek(SeekFrom::Start(0)).ok()?;
+    Some(temporary)
 }
 
 pub fn load_recipe_associations(path: &Path) -> Associations {
-    read_json::<Value>(path)
+    File::open(path)
         .ok()
-        .flatten()
-        .and_then(string_entries)
+        .and_then(|file| read_all_string_labels(file).ok())
         .unwrap_or_default()
 }
 
-pub fn load_english_labels(cache: &Path) -> Labels {
-    let remote = wiki_client()
-        .and_then(|client| client.get(LABELS_URL).send())
-        .and_then(reqwest::blocking::Response::error_for_status)
-        .and_then(reqwest::blocking::Response::json::<Value>)
-        .ok()
-        .and_then(string_entries)
-        .filter(|labels| !labels.is_empty());
-    if let Some(labels) = remote {
-        let _ = write_cache(cache, &labels);
+pub(crate) fn load_catalog_labels(
+    cache: &Path,
+    catalog: &Catalog,
+    prefer_recent_cache: bool,
+) -> Labels {
+    if catalog.names.is_empty() {
+        return Labels::new();
+    }
+    if prefer_recent_cache
+        && cache_is_recent(cache)
+        && let Ok(file) = File::open(cache)
+        && let Ok((labels, total)) = read_filtered_labels(file, catalog)
+        && total > 0
+    {
         return labels;
     }
-    read_json::<Value>(cache)
+    if let Some(mut temporary) = download_labels_to_temp(cache)
+        && let Ok((labels, total)) = read_filtered_labels(temporary.as_file_mut(), catalog)
+        && total > 0
+    {
+        let _ = temporary.persist(cache);
+        return labels;
+    }
+    File::open(cache)
         .ok()
-        .flatten()
-        .and_then(string_entries)
+        .and_then(|file| read_filtered_labels(file, catalog).ok())
+        .map(|(labels, _)| labels)
         .unwrap_or_default()
 }
 
+#[derive(Clone, Copy)]
 enum Candidate<'a> {
     Unique(&'a str),
     Ambiguous,
@@ -330,7 +505,7 @@ fn notification_text_pattern(text: &str) -> String {
     output
 }
 
-fn known_label_keys<'a>(labels: &'a Labels, catalog: &'a Catalog) -> HashMap<&'a str, &'a str> {
+fn known_label_keys<'a>(labels: &Labels, catalog: &'a Catalog) -> HashMap<String, &'a str> {
     labels
         .iter()
         .filter(|(_, label)| label.len() <= 1000)
@@ -338,7 +513,7 @@ fn known_label_keys<'a>(labels: &'a Labels, catalog: &'a Catalog) -> HashMap<&'a
             catalog
                 .names
                 .get(&recipe_key(label))
-                .map(|canonical| (key.as_str(), canonical.as_str()))
+                .map(|canonical| (key.clone(), canonical.as_str()))
         })
         .collect()
 }
@@ -367,52 +542,69 @@ pub(crate) fn ini_entries(data: &[u8]) -> impl Iterator<Item = (&str, &[u8])> {
         })
 }
 
-fn index_translations<'a>(
-    data: &[u8],
-    known_keys: &HashMap<&str, &'a str>,
-    templates: &mut Templates,
-    index: &mut TranslationIndex<'a>,
-) {
-    for (key, value) in ini_entries(data) {
-        if key
-            .split(',')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .eq_ignore_ascii_case(NOTIFICATION_KEY)
+pub(crate) fn for_each_ini_file_entry(
+    path: &Path,
+    mut visit: impl FnMut(&str, &[u8]),
+) -> io::Result<()> {
+    let mut reader = BufReader::with_capacity(64 * 1024, File::open(path)?);
+    let mut line = Vec::with_capacity(512);
+    let mut first = true;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            break;
+        }
+        let mut slice = line.as_slice();
+        if first {
+            slice = slice.strip_prefix(b"\xef\xbb\xbf").unwrap_or(slice);
+            first = false;
+        }
+        let slice = slice.strip_suffix(b"\n").unwrap_or(slice);
+        let slice = slice.strip_suffix(b"\r").unwrap_or(slice);
+        if let Some(split) = slice.iter().position(|&byte| byte == b'=')
+            && let Ok(key) = std::str::from_utf8(&slice[..split])
         {
-            let value = String::from_utf8_lossy(value);
-            let cleaned = HUD_TAG.replace_all(&value, "");
-            if let Some(slot) = PLACEHOLDER.find(&cleaned) {
-                let prefix = cleaned[..slot.start()].trim_start();
-                let suffix = cleaned[slot.end()..].trim_end();
-                if !prefix.trim().is_empty() || !suffix.trim().is_empty() {
-                    templates.insert((prefix.to_owned(), suffix.to_owned()));
-                }
-            }
-        } else if let Some(&name) = known_keys.get(key) {
-            let key = localized_key(&String::from_utf8_lossy(value));
-            let candidate = index.entry(key).or_insert(Candidate::Unique(name));
-            if matches!(candidate, Candidate::Unique(previous) if *previous != name) {
-                *candidate = Candidate::Ambiguous;
-            }
+            visit(key.trim(), &slice[split + 1..]);
+        }
+    }
+    Ok(())
+}
+
+fn push_notification_template(raw_value: &str, templates: &mut Templates) {
+    let cleaned = HUD_TAG.replace_all(raw_value, "");
+    if let Some(slot) = PLACEHOLDER.find(&cleaned) {
+        let prefix = cleaned[..slot.start()].trim_start();
+        let suffix = cleaned[slot.end()..].trim_end();
+        if !prefix.trim().is_empty() || !suffix.trim().is_empty() {
+            templates.insert((prefix.to_owned(), suffix.to_owned()));
         }
     }
 }
 
-pub(crate) struct Localizations<'a> {
-    markers: Regex,
-    patterns: Vec<Regex>,
-    translations: TranslationIndex<'a>,
-    fallback: TranslationIndex<'a>,
+fn record_translation<'a>(
+    key: &str,
+    value: &[u8],
+    known_keys: &HashMap<String, &'a str>,
+    index: &mut TranslationIndex<'a>,
+) {
+    if let Some(&name) = known_keys.get(key) {
+        let normalized = localized_key(&String::from_utf8_lossy(value));
+        let candidate = index.entry(normalized).or_insert(Candidate::Unique(name));
+        if matches!(candidate, Candidate::Unique(previous) if *previous != name) {
+            *candidate = Candidate::Ambiguous;
+        }
+    }
 }
 
-pub(crate) fn read_localizations<'a>(
+pub(crate) struct NotificationMatcher {
+    markers: Regex,
+    patterns: Vec<Regex>,
+}
+
+pub(crate) fn read_notification_matcher(
     root: &Path,
-    english_labels: &'a Labels,
-    catalog: &'a Catalog,
     resources: Option<&Path>,
-) -> Result<Localizations<'a>, String> {
+) -> Result<NotificationMatcher, String> {
     let mut templates: Templates = [
         ("Received Blueprint: ", ""),
         ("Received Blueprint: ", " [BP]"),
@@ -423,25 +615,31 @@ pub(crate) fn read_localizations<'a>(
     .into_iter()
     .map(|(prefix, suffix)| (prefix.to_owned(), suffix.to_owned()))
     .collect();
-    let known_keys = known_label_keys(english_labels, catalog);
-    let mut translations = HashMap::new();
-    let mut fallback = HashMap::new();
+
+    let mut scan_templates = |path: &Path| {
+        let _ = for_each_ini_file_entry(path, |key, value| {
+            if key
+                .split(',')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case(NOTIFICATION_KEY)
+            {
+                push_notification_template(&String::from_utf8_lossy(value), &mut templates);
+            }
+        });
+    };
 
     for path in resource_paths(&root.join("data").join("Localization")) {
-        if let Ok(bytes) = fs::read(path) {
-            index_translations(&bytes, &known_keys, &mut templates, &mut translations);
-        }
+        scan_templates(&path);
     }
     if let Some(directory) = resources {
         for path in resource_paths(directory) {
-            if let Ok(bytes) = fs::read(path) {
-                index_translations(&bytes, &known_keys, &mut templates, &mut fallback);
-            }
+            scan_templates(&path);
         }
     } else {
-        for entry in bundled_globals().map_err(|error| error.to_string())? {
-            let (_, bytes) = entry.map_err(|error| error.to_string())?;
-            index_translations(&bytes, &known_keys, &mut templates, &mut fallback);
+        for template in notification_templates() {
+            push_notification_template(template, &mut templates);
         }
     }
 
@@ -472,19 +670,10 @@ pub(crate) fn read_localizations<'a>(
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
 
-    Ok(Localizations {
-        markers,
-        patterns,
-        translations,
-        fallback,
-    })
+    Ok(NotificationMatcher { markers, patterns })
 }
 
-fn canonical_recipe(
-    name: &str,
-    catalog: &Catalog,
-    localizations: &Localizations<'_>,
-) -> Option<String> {
+pub(crate) fn exact_catalog_match(name: &str, catalog: &Catalog) -> Option<String> {
     let key = recipe_key(name);
     if let Some(canonical) = catalog.names.get(&key) {
         return Some(canonical.to_owned());
@@ -492,43 +681,186 @@ fn canonical_recipe(
     if catalog.categories.contains_key(&key) {
         return Some(name.to_owned());
     }
+    None
+}
 
-    let base = EQUIPMENT_PREFIX.replace(name, "");
-    let lookup = localized_key(name);
-    let direct = catalog.names.get(&recipe_key(&base)).map(String::as_str);
-    let candidate = match (localizations.translations.get(&lookup), direct) {
-        (Some(Candidate::Ambiguous), _) => return None,
-        (Some(Candidate::Unique(name)), Some(direct)) if *name != direct => return None,
-        (Some(Candidate::Unique(name)), _) => *name,
-        (None, Some(direct)) => direct,
-        (None, None) => match localizations.fallback.get(&lookup)? {
-            Candidate::Unique(name) => name,
-            Candidate::Ambiguous => return None,
-        },
-    };
-
-    if let Some(prefix) = EQUIPMENT_PREFIX.captures(name) {
-        if let (Some(class), Some(grade)) = (prefix.get(1), prefix.get(2)) {
-            let class = match class.as_str().to_ascii_lowercase().as_str() {
-                "civ" => Some("Civilian"),
-                "comp" => Some("Competition"),
-                "ind" => Some("Industrial"),
-                "mil" => Some("Military"),
-                "ste" | "stl" => Some("Stealth"),
-                _ => None,
-            };
-            if let Some(class) = class {
-                let qualified = format!(
-                    "{candidate} {class} {}",
-                    grade.as_str().to_ascii_uppercase()
-                );
-                if catalog.categories.contains_key(&recipe_key(&qualified)) {
-                    return Some(qualified);
-                }
+fn qualify_component(name: &str, candidate: &str, catalog: &Catalog) -> String {
+    if let Some(prefix) = EQUIPMENT_PREFIX.captures(name)
+        && let (Some(class), Some(grade)) = (prefix.get(1), prefix.get(2))
+    {
+        let class = match class.as_str().to_ascii_lowercase().as_str() {
+            "civ" => Some("Civilian"),
+            "comp" => Some("Competition"),
+            "ind" => Some("Industrial"),
+            "mil" => Some("Military"),
+            "ste" | "stl" => Some("Stealth"),
+            _ => None,
+        };
+        if let Some(class) = class {
+            let qualified = format!(
+                "{candidate} {class} {}",
+                grade.as_str().to_ascii_uppercase()
+            );
+            if catalog.categories.contains_key(&recipe_key(&qualified)) {
+                return qualified;
             }
         }
     }
-    Some(candidate.to_owned())
+    candidate.to_owned()
+}
+
+struct LazyResolver<'a, F> {
+    root: &'a Path,
+    catalog: &'a Catalog,
+    resources: Option<&'a Path>,
+    load_labels: Option<F>,
+    known_keys: Option<HashMap<String, &'a str>>,
+    local_paths: Option<Vec<PathBuf>>,
+    local: Option<TranslationIndex<'a>>,
+    fallback: Option<TranslationIndex<'a>>,
+}
+
+impl<'a, F: FnOnce() -> Labels> LazyResolver<'a, F> {
+    fn new(
+        root: &'a Path,
+        catalog: &'a Catalog,
+        resources: Option<&'a Path>,
+        load_labels: F,
+    ) -> Self {
+        Self {
+            root,
+            catalog,
+            resources,
+            load_labels: Some(load_labels),
+            known_keys: None,
+            local_paths: None,
+            local: None,
+            fallback: None,
+        }
+    }
+
+    fn local_ini_paths(&mut self) -> &[PathBuf] {
+        self.local_paths
+            .get_or_insert_with(|| resource_paths(&self.root.join("data").join("Localization")))
+    }
+
+    fn ensure_known_keys(&mut self) -> &HashMap<String, &'a str> {
+        if self.known_keys.is_none() {
+            let labels = self
+                .load_labels
+                .take()
+                .map(|load| load())
+                .unwrap_or_default();
+            self.known_keys = Some(known_label_keys(&labels, self.catalog));
+        }
+        self.known_keys.as_ref().unwrap()
+    }
+
+    fn ensure_local(&mut self) -> &TranslationIndex<'a> {
+        if self.local.is_none() {
+            let paths = self.local_ini_paths().to_vec();
+            let mut index = HashMap::new();
+            if !paths.is_empty() {
+                let known_keys = self.ensure_known_keys();
+                if !known_keys.is_empty() {
+                    for path in paths {
+                        let _ = for_each_ini_file_entry(&path, |key, value| {
+                            record_translation(key, value, known_keys, &mut index);
+                        });
+                    }
+                }
+            }
+            self.local = Some(index);
+        }
+        self.local.as_ref().unwrap()
+    }
+
+    fn ensure_fallback(&mut self) -> Result<&TranslationIndex<'a>, String> {
+        if self.fallback.is_none() {
+            let resources = self.resources;
+            let mut index = HashMap::new();
+            let known_keys = self.ensure_known_keys();
+            if !known_keys.is_empty() {
+                if let Some(directory) = resources {
+                    for path in resource_paths(directory) {
+                        let _ = for_each_ini_file_entry(&path, |key, value| {
+                            record_translation(key, value, known_keys, &mut index);
+                        });
+                    }
+                } else {
+                    for_each_fallback_entry(|key, value| {
+                        record_translation(key, value, known_keys, &mut index);
+                    })
+                    .map_err(|error| error.to_string())?;
+                }
+            }
+            self.fallback = Some(index);
+        }
+        Ok(self.fallback.as_ref().unwrap())
+    }
+
+    fn canonical_recipe(&mut self, name: &str) -> Result<Option<String>, String> {
+        // 1st resort: direct Wiki catalog match.
+        if let Some(exact) = exact_catalog_match(name, self.catalog) {
+            return Ok(Some(exact));
+        }
+
+        let base = EQUIPMENT_PREFIX.replace(name, "");
+        let lookup = localized_key(name);
+        let direct = self
+            .catalog
+            .names
+            .get(&recipe_key(&base))
+            .map(String::as_str);
+
+        // 2nd resort: local game global.ini + equipment-prefix stripped direct match.
+        let local_match = if direct.is_some() && self.local_ini_paths().is_empty() {
+            None
+        } else {
+            self.ensure_local().get(&lookup).copied()
+        };
+        let candidate = match (local_match, direct) {
+            (Some(Candidate::Ambiguous), _) => return Ok(None),
+            (Some(Candidate::Unique(found)), Some(direct)) if found != direct => return Ok(None),
+            (Some(Candidate::Unique(found)), _) => found,
+            (None, Some(direct)) => direct,
+            // 3rd resort: bundled extracted global.ini fallback loaded only on demand.
+            (None, None) => match self.ensure_fallback()?.get(&lookup).copied() {
+                Some(Candidate::Unique(found)) => found,
+                Some(Candidate::Ambiguous) | None => return Ok(None),
+            },
+        };
+
+        Ok(Some(qualify_component(name, candidate, self.catalog)))
+    }
+
+    fn resolve(
+        &mut self,
+        name: &str,
+        associations: &Associations,
+    ) -> Result<Option<String>, String> {
+        if let Some(found) = self.canonical_recipe(name)? {
+            return Ok(Some(found));
+        }
+        Ok(associations.get(&recipe_key(name)).and_then(|target| {
+            self.catalog
+                .item_ids
+                .get(target)
+                .or_else(|| self.catalog.names.get(target))
+                .cloned()
+        }))
+    }
+}
+
+pub(crate) fn resolve_recipe_lazy(
+    root: &Path,
+    name: &str,
+    catalog: &Catalog,
+    associations: &Associations,
+    load_labels: impl FnOnce() -> Labels,
+) -> Option<String> {
+    let mut resolver = LazyResolver::new(root, catalog, None, load_labels);
+    resolver.resolve(name, associations).ok().flatten()
 }
 
 pub(crate) fn current_log(root: &Path) -> PathBuf {
@@ -579,11 +911,11 @@ pub struct Scan {
 
 pub(crate) fn notification(
     bytes: &[u8],
-    localizations: &Localizations<'_>,
+    matcher: &NotificationMatcher,
 ) -> Result<Option<String>, ()> {
     let contents = String::from_utf8_lossy(bytes);
     let line = contents.trim_start_matches('\u{feff}');
-    if !localizations.markers.is_match(line) || ECHO.is_match(line) {
+    if !matcher.markers.is_match(line) || ECHO.is_match(line) {
         return Ok(None);
     }
     let name = line
@@ -592,7 +924,7 @@ pub(crate) fn notification(
         .flatten()
         .and_then(|notice| {
             let message = HUD_TAG.replace_all(notice.get(1)?.as_str(), "");
-            let matched = localizations
+            let matched = matcher
                 .patterns
                 .iter()
                 .find_map(|pattern| pattern.captures(message.trim()))?;
@@ -603,7 +935,7 @@ pub(crate) fn notification(
 
 fn read_log(
     path: &Path,
-    localizations: &Localizations<'_>,
+    matcher: &NotificationMatcher,
     unknown: &mut usize,
     acquisitions: &mut Vec<UnidentifiedRecipe>,
 ) -> std::io::Result<()> {
@@ -616,7 +948,7 @@ fn read_log(
             break;
         }
         line_number += 1;
-        match notification(&buffer, localizations) {
+        match notification(&buffer, matcher) {
             Ok(Some(name)) => acquisitions.push(UnidentifiedRecipe {
                 name,
                 source: path.to_owned(),
@@ -629,26 +961,29 @@ fn read_log(
     Ok(())
 }
 
-pub(crate) fn resolve_recipe(
-    name: &str,
-    catalog: &Catalog,
-    localizations: &Localizations<'_>,
-    associations: &Associations,
-) -> Option<String> {
-    canonical_recipe(name, catalog, localizations).or_else(|| {
-        let target = associations.get(&recipe_key(name))?;
-        catalog
-            .item_ids
-            .get(target)
-            .or_else(|| catalog.names.get(target))
-            .cloned()
-    })
-}
-
-pub fn scan(
+#[cfg(test)]
+fn scan(
     folder: &Path,
     catalog: &Catalog,
     english_labels: &Labels,
+    resources: Option<&Path>,
+    associations: &Associations,
+    progress: impl FnMut(String),
+) -> Result<Scan, String> {
+    scan_with_lazy_labels(
+        folder,
+        catalog,
+        || english_labels.clone(),
+        resources,
+        associations,
+        progress,
+    )
+}
+
+pub(crate) fn scan_with_lazy_labels(
+    folder: &Path,
+    catalog: &Catalog,
+    load_labels: impl FnOnce() -> Labels,
     resources: Option<&Path>,
     associations: &Associations,
     mut progress: impl FnMut(String),
@@ -656,7 +991,7 @@ pub fn scan(
     let root = find_live(folder)?;
     let mut result = Scan::default();
     progress("Lecture des fichiers de traduction…".into());
-    let localizations = read_localizations(&root, english_labels, catalog, resources)?;
+    let matcher = read_notification_matcher(&root, resources)?;
     let mut sources = vec![current_log(&root)];
     let backups = root.join("logbackups");
     if backups.is_dir() {
@@ -691,7 +1026,7 @@ pub fn scan(
         if number == 1 || number % 10 == 0 {
             progress(format!("Lecture des journaux ({number}/{total})…"));
         }
-        if read_log(path, &localizations, &mut result.unknown, &mut acquisitions).is_ok() {
+        if read_log(path, &matcher, &mut result.unknown, &mut acquisitions).is_ok() {
             result.files_read += 1;
         } else {
             result.unread.push(
@@ -704,10 +1039,11 @@ pub fn scan(
     }
 
     progress("Identification des recettes et de leurs catégories…".into());
+    let mut resolver = LazyResolver::new(&root, catalog, resources, load_labels);
     let mut seen = HashSet::new();
     for acquisition in acquisitions {
         let key = recipe_key(&acquisition.name);
-        let canonical = resolve_recipe(&acquisition.name, catalog, &localizations, associations);
+        let canonical = resolver.resolve(&acquisition.name, associations)?;
         if let Some(name) = canonical {
             if seen.insert(recipe_key(&name)) {
                 result.recipes.push(name);
@@ -977,5 +1313,85 @@ mod tests {
         let resolved = run(&load_recipe_associations(&path));
         assert_eq!(resolved.recipes, result.recipes);
         assert!(resolved.unidentified.is_empty());
+    }
+
+    #[test]
+    fn lazy_resolver_loads_labels_and_fallback_only_as_needed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let french = "Fresnel LMG à Énergie \"Molten\"";
+        let molten = "Fresnel \"Molten\" Energy LMG";
+        let catalog = catalog(&[molten, "Local label"]);
+        let root = tempdir().unwrap();
+        let local = root.path().join("data/Localization/fr");
+        let bundled = root.path().join("bundled/old_fr");
+        fs::create_dir_all(&local).unwrap();
+        fs::create_dir_all(&bundled).unwrap();
+        fs::write(
+            bundled.join("global.ini"),
+            format!("item_bundled={french}\n"),
+        )
+        .unwrap();
+        let english = Labels::from([
+            ("item_bundled".into(), molten.into()),
+            ("item_local".into(), "Local label".into()),
+        ]);
+        let resources = root.path().join("bundled");
+        let associations = Associations::new();
+
+        // 1st resort (Wiki exact match): never touches labels, local, or fallback.
+        let loads = AtomicUsize::new(0);
+        let mut resolver = LazyResolver::new(root.path(), &catalog, Some(&resources), || {
+            loads.fetch_add(1, Ordering::Relaxed);
+            english.clone()
+        });
+        assert_eq!(
+            resolver.resolve(molten, &associations).unwrap().as_deref(),
+            Some(molten)
+        );
+        assert_eq!(loads.load(Ordering::Relaxed), 0);
+        assert!(resolver.local.is_none());
+        assert!(resolver.fallback.is_none());
+
+        // 2nd resort (local global.ini match): loads local, never loads fallback.
+        fs::write(local.join("global.ini"), format!("item_local={french}\n")).unwrap();
+        let loads = AtomicUsize::new(0);
+        let mut resolver = LazyResolver::new(root.path(), &catalog, Some(&resources), || {
+            loads.fetch_add(1, Ordering::Relaxed);
+            english.clone()
+        });
+        assert_eq!(
+            resolver.resolve(french, &associations).unwrap().as_deref(),
+            Some("Local label")
+        );
+        assert_eq!(loads.load(Ordering::Relaxed), 1);
+        assert!(resolver.local.is_some());
+        assert!(resolver.fallback.is_none());
+
+        // 3rd resort (bundled fallback): loads fallback only when both Wiki and local miss.
+        fs::remove_file(local.join("global.ini")).unwrap();
+        let loads = AtomicUsize::new(0);
+        let mut resolver = LazyResolver::new(root.path(), &catalog, Some(&resources), || {
+            loads.fetch_add(1, Ordering::Relaxed);
+            english.clone()
+        });
+        assert_eq!(
+            resolver.resolve(french, &associations).unwrap().as_deref(),
+            Some(molten)
+        );
+        assert_eq!(loads.load(Ordering::Relaxed), 1);
+        assert!(resolver.fallback.is_some());
+    }
+
+    #[test]
+    fn streaming_labels_reader_filters_to_catalog_and_handles_bom_and_non_strings() {
+        let catalog = catalog(&["Surveyor"]);
+        let raw = "\u{feff}{\"item_keep\":\"Surveyor\",\"item_drop\":\"Unrelated\",\"nested\":{\"a\":1},\"num\":42,\"arr\":[1,2]}";
+        let (labels, total) = read_filtered_labels(raw.as_bytes(), &catalog).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(
+            labels,
+            Labels::from([("item_keep".into(), "Surveyor".into())])
+        );
     }
 }

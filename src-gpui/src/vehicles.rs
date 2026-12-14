@@ -1,12 +1,13 @@
-use std::{collections::BTreeSet, io::Read, sync::Arc};
+use std::{collections::BTreeSet, sync::Arc};
 
-use gpui_kit::{Image, ImageFormat};
+use gpui_kit::RenderImage;
 use reqwest::Url;
 use serde_json::Value;
 
-use crate::wiki::{api_url, get, is_rsi_url, wiki_client};
-
-const THUMBNAIL_LIMIT: u64 = 8 * 1024 * 1024;
+use crate::{
+    image_cache::{self, ImageSpec},
+    wiki::{api_url, get, is_rsi_url, wiki_client},
+};
 
 pub struct Vehicle {
     pub name: String,
@@ -94,45 +95,8 @@ pub fn find_by_name(model: &str) -> Result<Option<Vehicle>, String> {
         .then(|| decode_vehicle(data, model)))
 }
 
-pub fn thumbnail(vehicle: &Vehicle) -> Option<Arc<Image>> {
-    thumbnail_at(vehicle.thumbnail.clone()?)
-}
-
-pub(super) fn thumbnail_at(url: Url) -> Option<Arc<Image>> {
-    let response = wiki_client()
-        .ok()?
-        .get(url)
-        .send()
-        .ok()?
-        .error_for_status()
-        .ok()?;
-    if response
-        .content_length()
-        .is_some_and(|length| length > THUMBNAIL_LIMIT)
-    {
-        return None;
-    }
-    let mime = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)?
-        .to_str()
-        .ok()?
-        .split(';')
-        .next()?
-        .trim();
-    let format = ImageFormat::from_mime_type(mime)?;
-    if !matches!(
-        format,
-        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Webp | ImageFormat::Gif
-    ) {
-        return None;
-    }
-    let mut bytes = Vec::new();
-    response
-        .take(THUMBNAIL_LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() as u64 <= THUMBNAIL_LIMIT).then(|| Arc::new(Image::from_bytes(format, bytes)))
+pub fn thumbnail(vehicle: &Vehicle) -> Option<Arc<RenderImage>> {
+    image_cache::load(vehicle.thumbnail.clone()?, ImageSpec::SHIP_PREVIEW)
 }
 
 fn decode_vehicle(value: &Value, model: &str) -> Vehicle {

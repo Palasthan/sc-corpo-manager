@@ -19,9 +19,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     dashboard::{data_error, muted},
+    image_cache::{self, ImageSpec},
     news_api::{self, Article, Category, Media},
     theme::{BORDER, HEADING, Preferences, card, heading},
-    vehicles::thumbnail_at,
 };
 
 const TAG_COLUMN_WIDTH: f32 = 96.0;
@@ -342,59 +342,73 @@ fn open_article(article: Arc<Article>, window: &mut Window, cx: &mut App) {
             .media
             .iter()
             .any(|media| matches!(media, Media::Video(_)))
+            && let Some(parent) = RawParent::from_window(window)
         {
             let (send, commands) = async_channel::bounded(4);
-            if let Some(gallery) = media_gallery(&article.media, send, window, cx) {
-                cx.spawn_in(window, async move |detail: WeakEntity<NewsDetail>, cx| {
-                    while let Ok(command) = commands.recv().await {
-                        let updated = cx.update(|window, cx| {
-                            detail.update(cx, |detail, cx| {
-                                detail.handle_gallery_command(command, window, cx);
-                            })
-                        });
-                        if !matches!(updated, Ok(Ok(()))) {
-                            break;
-                        }
-                    }
-                })
-                .detach();
-                return NewsDetail {
-                    article,
-                    media: vec![MediaView::Gallery(gallery)],
-                    gallery_expansion: None,
-                };
-            }
-        }
-        let media = article
-            .media
-            .iter()
-            .enumerate()
-            .map(|(index, media)| match media {
-                Media::Image(url) => {
-                    let url = url.clone();
-                    let task = cx.background_spawn(async move { thumbnail_at(url) });
-                    cx.spawn(async move |view: WeakEntity<NewsDetail>, cx| {
-                        let image = task.await;
-                        let _ = view.update(cx, |this, cx| {
-                            this.media[index] = image
-                                .map(MediaView::Image)
-                                .unwrap_or(MediaView::ImageUnavailable);
+            let builder = media_gallery_builder(&article.media, send);
+            cx.spawn_in(window, async move |detail: WeakEntity<NewsDetail>, cx| {
+                let built = builder.build_as_child_async(&parent).await;
+                let attached = cx.update(|window, cx| {
+                    detail.update(cx, |detail, cx| match built {
+                        Ok(raw_webview) => {
+                            let gallery =
+                                cx.new(|cx| gpui_webview::WebView::new(raw_webview, window, cx));
+                            detail.media = vec![MediaView::Gallery(gallery)];
                             cx.notify();
-                        });
+                            true
+                        }
+                        Err(_) => {
+                            detail.load_static_media(cx);
+                            cx.notify();
+                            false
+                        }
                     })
-                    .detach();
-                    MediaView::ImageLoading
+                });
+                if !matches!(attached, Ok(Ok(true))) {
+                    return;
                 }
-                Media::Video(url) => MediaView::VideoLink(url.clone()),
+                while let Ok(command) = commands.recv().await {
+                    let updated = cx.update(|window, cx| {
+                        detail.update(cx, |detail, cx| {
+                            detail.handle_gallery_command(command, window, cx);
+                        })
+                    });
+                    if !matches!(updated, Ok(Ok(()))) {
+                        break;
+                    }
+                }
             })
-            .collect();
-        NewsDetail {
+            .detach();
+            return NewsDetail {
+                article,
+                media: vec![MediaView::GalleryLoading],
+                gallery_expansion: None,
+            };
+        }
+        let mut detail = NewsDetail {
             article,
-            media,
+            media: Vec::new(),
             #[cfg(windows)]
             gallery_expansion: None,
-        }
+        };
+        detail.load_static_media(cx);
+        detail
     });
+    cx.observe_release(&detail, |detail, cx| {
+        let mut images = Vec::new();
+        for item in detail.media.drain(..) {
+            match item {
+                MediaView::Image(image) => images.push(image),
+                #[cfg(windows)]
+                MediaView::Gallery(gallery) => {
+                    gallery.update(cx, |gallery, _| gallery.hide());
+                }
+                _ => {}
+            }
+        }
+        image_cache::release_images(images, cx);
+    })
+    .detach();
     window.open_sheet_at(Placement::Right, cx, move |sheet, _, _| {
         #[cfg(windows)]
         let sheet = {
@@ -425,6 +439,40 @@ struct NewsDetail {
     gallery_expansion: Option<GalleryExpansion>,
 }
 
+impl NewsDetail {
+    fn load_static_media(&mut self, cx: &mut Context<Self>) {
+        self.media = self
+            .article
+            .media
+            .iter()
+            .enumerate()
+            .map(|(index, media)| match media {
+                Media::Image(url) => {
+                    let url = url.clone();
+                    let task = cx.background_spawn(async move {
+                        image_cache::load(url, ImageSpec::NEWS_MEDIA)
+                    });
+                    cx.spawn(async move |view: WeakEntity<NewsDetail>, cx| {
+                        let image = task.await;
+                        let _ = view.update(cx, |this, cx| {
+                            if let Some(slot) = this.media.get_mut(index) {
+                                *slot = image
+                                    .map(MediaView::Image)
+                                    .unwrap_or(MediaView::ImageUnavailable);
+                            }
+                            image_cache::flush_gpu_drops(cx);
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                    MediaView::ImageLoading
+                }
+                Media::Video(url) => MediaView::VideoLink(url.clone()),
+            })
+            .collect();
+    }
+}
+
 #[cfg(windows)]
 struct GalleryExpansion {
     restore_window: bool,
@@ -440,8 +488,10 @@ enum GalleryCommand {
 enum MediaView {
     ImageLoading,
     ImageUnavailable,
-    Image(Arc<Image>),
+    Image(Arc<RenderImage>),
     VideoLink(Url),
+    #[cfg(windows)]
+    GalleryLoading,
     #[cfg(windows)]
     Gallery(Entity<gpui_webview::WebView>),
 }
@@ -479,6 +529,8 @@ impl MediaView {
                     )
                     .into_any_element()
             }
+            #[cfg(windows)]
+            Self::GalleryLoading => muted("Chargement du lecteur vidéo…").into_any_element(),
             #[cfg(windows)]
             Self::Gallery(gallery) => div()
                 .w_full()
@@ -561,14 +613,29 @@ fn media_height(window: &Window) -> Pixels {
     (window.viewport_size().height - px(116.0)).max(px(80.0))
 }
 
-fn open_image(image: Arc<Image>, window: &mut Window, cx: &mut App) {
+struct LightboxImage(Option<Arc<RenderImage>>);
+
+impl Render for LightboxImage {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w_full()
+            .h(media_height(window))
+            .when_some(self.0.clone(), |view, image| {
+                view.child(img(image).size_full().object_fit(ObjectFit::Contain))
+            })
+    }
+}
+
+fn open_image(image: Arc<RenderImage>, window: &mut Window, cx: &mut App) {
+    let preview = cx.new(|_| LightboxImage(Some(image)));
+    cx.observe_release(&preview, |preview, cx| {
+        if let Some(image) = preview.0.take() {
+            image_cache::release_images([image], cx);
+        }
+    })
+    .detach();
     window.open_dialog(cx, move |dialog, window, _| {
-        media_dialog(dialog, window).child(
-            img(image.clone())
-                .w_full()
-                .h(media_height(window))
-                .object_fit(ObjectFit::Contain),
-        )
+        media_dialog(dialog, window).child(preview.clone())
     });
 }
 
@@ -592,7 +659,7 @@ impl NewsDetail {
         if self.gallery_expansion.is_some() {
             return;
         }
-        let gallery = gallery.clone();
+        let gallery = gallery.downgrade();
         let restore_window = matches!(command, GalleryCommand::Video) && !window.is_fullscreen();
         self.gallery_expansion = Some(GalleryExpansion { restore_window });
         if restore_window {
@@ -600,22 +667,24 @@ impl NewsDetail {
         }
         let detail = cx.weak_entity();
         window.open_dialog(cx, move |dialog, window, cx| {
-            let open = detail
+            let expanded = detail
                 .upgrade()
-                .is_some_and(|detail| detail.read(cx).gallery_expansion.is_some());
+                .is_some_and(|detail| detail.read(cx).gallery_expansion.is_some())
+                .then(|| gallery.upgrade())
+                .flatten();
             let detail = detail.clone();
             media_dialog(dialog, window)
                 .overlay_closable(false)
                 .on_close(move |_, window, cx| {
                     let _ = detail.update(cx, |detail, cx| detail.restore_gallery(window, cx));
                 })
-                .when(open, |dialog| {
+                .when_some(expanded, |dialog, gallery| {
                     dialog.child(
                         div()
                             .w_full()
                             .h(media_height(window))
                             .overflow_hidden()
-                            .child(gallery.clone()),
+                            .child(gallery),
                     )
                 })
         });
@@ -640,12 +709,34 @@ impl NewsDetail {
 }
 
 #[cfg(windows)]
-fn media_gallery(
+struct RawParent(raw_window_handle::RawWindowHandle);
+
+#[cfg(windows)]
+impl RawParent {
+    fn from_window(window: &Window) -> Option<Self> {
+        use raw_window_handle::HasWindowHandle;
+        HasWindowHandle::window_handle(window)
+            .ok()
+            .map(|handle| Self(handle.as_raw()))
+    }
+}
+
+#[cfg(windows)]
+impl raw_window_handle::HasWindowHandle for RawParent {
+    fn window_handle(
+        &self,
+    ) -> std::result::Result<raw_window_handle::WindowHandle<'_>, raw_window_handle::HandleError>
+    {
+        // SAFETY: `RawParent` is only awaited on the UI thread while the GPUI window lives.
+        Ok(unsafe { raw_window_handle::WindowHandle::borrow_raw(self.0) })
+    }
+}
+
+#[cfg(windows)]
+fn media_gallery_builder(
     media: &[Media],
     commands: async_channel::Sender<GalleryCommand>,
-    window: &mut Window,
-    cx: &mut App,
-) -> Option<Entity<gpui_webview::WebView>> {
+) -> wry::WebViewBuilder<'static> {
     use wry::{WebViewBuilderExtWindows, http::Response};
 
     const GALLERY_URL: &str = "https://corpo-news.gallery.localhost/";
@@ -665,7 +756,7 @@ fn media_gallery(
         }
     }
     let page = include_str!("news_media.html").replace("<!-- attachments -->", &attachments);
-    let builder = wry::WebViewBuilder::new()
+    wry::WebViewBuilder::new()
         .with_https_scheme(true)
         .with_custom_protocol("corpo-news".into(), move |_, _| {
             Response::builder()
@@ -690,9 +781,7 @@ fn media_gallery(
             };
             let _ = commands.try_send(command);
         })
-        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny);
-    let player = gpui_webview::WebView::build(builder, window, cx).ok()?;
-    Some(cx.new(|_| player))
+        .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
 }
 
 #[cfg(test)]

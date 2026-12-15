@@ -11,11 +11,16 @@ use std::{
 };
 
 pub use crate::inventory::Catalog;
-use crate::{inventory, storage};
+use crate::{
+    inventory,
+    presence::{PresenceSnapshot, PresenceTracker},
+    storage,
+};
 use notify::{EventKind, RecursiveMode, Watcher};
 use same_file::Handle;
 
 pub enum Event {
+    Presence(PresenceSnapshot),
     Status(String),
     Acquisition {
         serial: u64,
@@ -36,13 +41,25 @@ impl Drop for Monitor {
 }
 
 impl Monitor {
-    pub fn start(folder: String, emit: impl Fn(Event) + Send + Sync + 'static) -> Self {
+    pub fn start(
+        folder: String,
+        detect_blueprints: bool,
+        emit: impl Fn(Event) + Send + Sync + 'static,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
         std::thread::spawn(move || {
             let result = storage::app_data_dir()
                 .map_err(|e| e.to_string())
-                .and_then(|root| run(Path::new(&folder), &root, &stopped, &emit));
+                .and_then(|root| {
+                    run(
+                        Path::new(&folder),
+                        &root,
+                        detect_blueprints,
+                        &stopped,
+                        &emit,
+                    )
+                });
             if let Err(message) = result {
                 emit(Event::Status(message));
             }
@@ -54,6 +71,7 @@ impl Monitor {
 fn run(
     folder: &Path,
     root: &Path,
+    detect_blueprints: bool,
     stopped: &AtomicBool,
     emit: &(impl Fn(Event) + Sync),
 ) -> Result<(), String> {
@@ -81,12 +99,34 @@ fn run(
     let mut initial = true;
     let (send, lines) = mpsc::channel();
     std::thread::scope(|scope| {
-        let identify = scope.spawn(|| identify(&dir, root, lines, stopped, emit));
+        let mut worker = None;
+        let mut receiver = detect_blueprints.then_some(lines);
+        // Tail fixes the initial EOF before the first callback. Loading the Wiki
+        // earlier would classify acquisitions during the download as old ones.
+        let mut presence: Option<PresenceTracker> = None;
+        let mut startup = None;
         let mut last_error = None;
-        while !stopped.load(Ordering::Acquire) && !identify.is_finished() {
+        while !stopped.load(Ordering::Acquire) {
             let result = tail.refresh(&inventory::current_log(&dir), initial, |line| {
-                // Both the manual and live parsers require this exact HUD event.
-                if String::from_utf8_lossy(line).contains("<SHUDEvent_OnNotification>") {
+                let Some(line) = line else {
+                    if let Some(tracker) = &mut presence {
+                        tracker.on_file_reset();
+                    }
+                    return;
+                };
+                let text = String::from_utf8_lossy(line);
+                if let Some(event) = PresenceTracker::event(&text)
+                    && let Some(snapshot) = presence
+                        .get_or_insert_with(|| PresenceTracker::new(&dir, root))
+                        .apply(event)
+                {
+                    if initial {
+                        startup = Some(snapshot)
+                    } else {
+                        emit(Event::Presence(snapshot))
+                    }
+                }
+                if !initial && detect_blueprints && text.contains("<SHUDEvent_OnNotification>") {
                     let _ = send.send(line.to_vec());
                 }
             });
@@ -95,7 +135,13 @@ fn run(
                     if initial || last_error.take().is_some() {
                         emit(Event::Status("Surveillance du journal active.".into()));
                     }
+                    if let Some(snapshot) = startup.take() {
+                        emit(Event::Presence(snapshot))
+                    }
                     initial = false;
+                    if let Some(lines) = receiver.take() {
+                        worker = Some(scope.spawn(|| identify(&dir, root, lines, stopped, emit)));
+                    }
                 }
                 Err(error) if last_error != Some(error.kind()) => {
                     last_error = Some(error.kind());
@@ -110,6 +156,9 @@ fn run(
             }
         }
         drop(send);
+        let Some(identify) = worker else {
+            return Ok(());
+        };
         identify
             .join()
             .map_err(|_| "Identification des blueprints interrompue.")?
@@ -134,7 +183,7 @@ impl Tail {
         &mut self,
         path: &Path,
         initial: bool,
-        mut emit: impl FnMut(&[u8]),
+        mut emit: impl FnMut(Option<&[u8]>),
     ) -> io::Result<()> {
         let next = match File::open(path).and_then(Handle::from_file) {
             Ok(handle) => Some(handle),
@@ -143,24 +192,22 @@ impl Tail {
         };
         if next != self.handle {
             self.drain(&mut emit)?;
+            emit(None);
             *self = Self {
                 handle: next,
                 ..Self::default()
             };
-            if initial && let Some(file) = &mut self.handle {
-                let file = file.as_file_mut();
-                self.offset = file.seek(SeekFrom::End(0))?;
-                let count = self.offset.min(CHECKPOINT as u64) as usize;
-                self.checkpoint.resize(count, 0);
-                file.seek(SeekFrom::Start(self.offset - count as u64))?;
-                file.read_exact(&mut self.checkpoint)?;
-                self.skip_line = self.checkpoint.last().is_some_and(|b| *b != b'\n');
-            }
         }
-        self.drain(&mut emit)
+        self.drain(&mut emit)?;
+        if initial && !self.fragment.is_empty() {
+            // Never replay an old, incomplete HUD notification as a live acquisition.
+            self.fragment.clear();
+            self.skip_line = true;
+        }
+        Ok(())
     }
 
-    fn drain(&mut self, emit: &mut impl FnMut(&[u8])) -> io::Result<()> {
+    fn drain(&mut self, emit: &mut impl FnMut(Option<&[u8]>)) -> io::Result<()> {
         let Some(handle) = &mut self.handle else {
             return Ok(());
         };
@@ -179,13 +226,14 @@ impl Tail {
             reset = file.read(&mut probe[..n])? != n || probe[..n] != self.checkpoint;
         }
         if reset {
+            emit(None);
             self.fragment.clear();
             self.checkpoint.clear();
             self.skip_line = false;
             self.offset = 0;
         }
         file.seek(SeekFrom::Start(self.offset))?;
-        let mut buffer = [0u8; 32 * 1024];
+        let mut buffer = [0u8; 64 * 1024];
         let mut reader = file.take(meta.len().saturating_sub(self.offset));
         loop {
             let n = reader.read(&mut buffer)?;
@@ -211,7 +259,7 @@ impl Tail {
                 }
                 if piece.ends_with(b"\n") {
                     if !self.skip_line {
-                        emit(&self.fragment);
+                        emit(Some(&self.fragment));
                     }
                     self.fragment.clear();
                     self.skip_line = false;
@@ -342,6 +390,35 @@ mod tests {
             .unwrap();
     }
 
+    fn seed_locations(root: &Path) {
+        storage::write_json(
+            &root.join("locations-cache.json"),
+            &serde_json::json!([{"name":"Orison","parent":"","system":"","label":"Orison"}]),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn appends_during_initial_scan_are_live_and_only_delivered_once() {
+        let dir = tempdir().unwrap();
+        let log = dir.path().join("Game.log");
+        fs::write(&log, b"old notification\n").unwrap();
+        let mut tail = Tail::default();
+        tail.refresh(&log, true, |line| {
+            if let Some(line) = line {
+                assert_eq!(line, b"old notification\n");
+                append(&log, b"new notification\n");
+            }
+        })
+        .unwrap();
+        let mut live = Vec::new();
+        for _ in 0..2 {
+            tail.refresh(&log, false, |line| live.extend_from_slice(line.unwrap()))
+                .unwrap();
+        }
+        assert_eq!(live, b"new notification\n");
+    }
+
     #[test]
     fn follows_appends_partial_utf8_truncation_and_replacement() {
         let dir = tempdir().unwrap();
@@ -350,8 +427,12 @@ mod tests {
         let mut tail = Tail::default();
         let mut received = Vec::new();
         let mut poll = |initial| {
-            tail.refresh(&log, initial, |line| received.push(line.to_vec()))
-                .unwrap()
+            tail.refresh(&log, initial, |line| {
+                if !initial && let Some(line) = line {
+                    received.push(line.to_vec())
+                }
+            })
+            .unwrap()
         };
         poll(true);
         append(&log, b" old data\nnew \xc3");
@@ -381,10 +462,46 @@ mod tests {
     }
 
     #[test]
+    fn startup_and_live_presence_without_blueprint_detection() {
+        let root = tempdir().unwrap();
+        let live = root.path().join("LIVE");
+        fs::create_dir(&live).unwrap();
+        seed_locations(root.path());
+        let log = live.join("Game.log");
+        fs::write(&log,concat!(
+            "<2026-12-13T21:00:09.508Z> [Notice] <Join PU> shard[pub_euw1b_13165946_510]\n",
+            "<2026-12-13T21:00:50.243Z> [Notice] <RequestLocationInventory> Location[Stanton2_Orison]\n",
+            "<2026-12-13T21:01:50.243Z> [Notice] <SHUDEvent_OnNotification> Added notification \"Received Blueprint: Surveyor: \" [42] to queue.\n",
+            "<2026-12-13T21:02:50.243Z> [Notice] <SystemQuit>\n"
+        )).unwrap();
+        let stop = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope
+                .spawn(|| run(&live, root.path(), false, &stop, &|e| tx.send(e).unwrap()).unwrap());
+            let first = rx.recv_timeout(Duration::from_secs(5));
+            let second = rx.recv_timeout(Duration::from_secs(5));
+            append(&log,b"<2026-12-13T22:00:09.508Z> [Notice] <Update Shard Id> New Shard Id: pub_use1b_13165946_260. Old\n");
+            let third = rx.recv_timeout(Duration::from_secs(5));
+            stop.store(true, Ordering::Release);
+            assert!(matches!(first, Ok(Event::Status(_))));
+            let Ok(Event::Presence(initial)) = second else {
+                panic!()
+            };
+            assert_eq!(initial.updated_at, "2026-12-13T21:00:50.243Z");
+            assert_eq!(initial.location, "Orison");
+            assert_eq!(initial.shard, "pub_euw1b_13165946_510");
+            assert!(matches!(third,Ok(Event::Presence(s)) if s.shard=="pub_use1b_13165946_260"));
+        });
+        assert!(!root.path().join("blueprint-categories.json").exists());
+    }
+
+    #[test]
     fn starts_before_game_and_handles_duplicate_acquisitions_echoes_and_aliases() {
         let root = tempdir().unwrap();
         let live = root.path().join("LIVE");
         fs::create_dir(&live).unwrap();
+        seed_locations(root.path());
         let catalog = Catalog {
             names: [("surveyor".into(), "Surveyor".into())].into(),
             categories: [("surveyor industrial c".into(), "Radar".into())].into(),
@@ -405,7 +522,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         std::thread::scope(|s| {
             let worker = s.spawn(|| {
-                run(&live, root.path(), &stop, &|e| {
+                run(&live, root.path(), true, &stop, &|e| {
                     let _ = tx.send(e);
                 })
             });

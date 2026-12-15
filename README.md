@@ -132,8 +132,12 @@ Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
 - **Mon hangar** rassemble la flotte, les opérations, le suivi du raffinage, les blueprints et
   le solde Tricount d’un membre. **Tableau de bord** affiche les compteurs de la corporation
   et sa prochaine opération.
-- **Membres** permet de chercher par pseudo et de changer son propre statut. Dans **Flotte**,
-  déclare un vaisseau et gère le pledge de tes vaisseaux. La catégorie en français et la capacité
+- **Membres** affiche la dernière shard et la position connue de chaque pilote. Recherche par
+  pseudo, shard ou lieu. La pastille indique le temps écoulé depuis le dernier changement
+  enregistré. Elle est verte avant 2 h, orange de 2 h à moins de 4 h, rouge à partir de 4 h
+  et grise en l’absence de date. Elle peut donc passer à l’orange pendant une longue session
+  au même endroit. Fermer le jeu conserve la dernière présence.
+- Dans **Flotte**, déclare un vaisseau et gère le pledge de tes vaisseaux. La catégorie en français et la capacité
   cargo en SCU proviennent du Wiki. La fiche affiche les caractéristiques du Wiki et peut ouvrir
   le visualiseur 3D RSI sous Windows.
 - **Planning** affiche les opérations de la corporation par semaine. La fiche d’une opération
@@ -172,7 +176,11 @@ Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
 - **News** filtre les Comm-links par canal et ouvre la traduction française lorsqu’elle est disponible.
 - **Blueprints** présente le catalogue partagé et les recettes du Wiki. Dans **Importer depuis le jeu**,
   sélectionne `StarCitizen` ou `LIVE`, associe les recettes à identifier, puis partage ta sélection.
-  Les journaux restent sur le poste. L’application réutilise le dossier et les associations
+  Une fois le dossier configuré, le client connecté lit automatiquement `Game.log`, même si
+  la détection des blueprints est désactivée. Il partage avec la corporation la shard,
+  la position et l’heure du dernier changement, y compris au démarrage si le journal
+  contient une présence plus récente. Les journaux restent sur le poste.
+  L’application réutilise le dossier et les associations
   d’OrgaBlueprint stockés dans `%LOCALAPPDATA%\OrgaBlueprint`. Pour fusionner les anciens noms de
   recettes, utilise **Corpo Manager → Normaliser les noms depuis le Wiki** dans le classeur.
 - **Paramètres** rassemble la connexion, l’apparence et les mesures de performance du classeur.
@@ -186,6 +194,11 @@ Dans le classeur partagé, l’onglet `corpo` contient une ligne par enregistrem
 colonnes `table`, `id` et `json`. Les tables couvrent les membres, la flotte, les opérations,
 les inscriptions, le Tricount, la fonderie, le stockage et le salvage. Le catalogue des
 possessions est dans l’onglet `Blueprints`.
+
+Pour activer la présence, publie la version de `Code.gs` qui gère `member_presence` sur
+le déploiement existant. La première écriture crée la feuille `membre`. Chaque pilote
+y conserve une seule ligne, sans historique. Les lectures de `members` associent cette
+ligne au profil sans modifier les données de `corpo`.
 
 Les anciennes lignes `users` servent à retrouver les identifiants historiques par pseudo.
 Ces identifiants préservent les liens avec la flotte, les opérations et les dépenses.

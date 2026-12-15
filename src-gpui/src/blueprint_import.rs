@@ -301,6 +301,7 @@ impl BlueprintImport {
         let has_folder = !self.folder.read(cx).value().trim().is_empty();
         card()
             .child(heading("Journaux Star Citizen"))
+            .child(muted("Ce dossier sert aussi à partager automatiquement ta shard, ta position et l’heure du dernier changement avec la corporation."))
             .child(
                 div()
                     .flex()

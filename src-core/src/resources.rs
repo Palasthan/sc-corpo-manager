@@ -177,3 +177,23 @@ mod tests {
         assert!(FALLBACK_ARCHIVE.len() < 2 * 1024 * 1024);
     }
 }
+
+pub fn read_presence_resources() -> io::Result<String> {
+    let mut text = String::new();
+    GzDecoder::new(&include_bytes!(concat!(env!("OUT_DIR"), "/presence_l10n.gz"))[..])
+        .read_to_string(&mut text)?;
+    Ok(text)
+}
+
+#[test]
+fn presence_archive_contains_templates_and_canonical_names() {
+    let data = read_presence_resources().unwrap();
+    for expected in [
+        "pattern:hud_law_enteredjurisdiction=",
+        "canonical:jurisdictions_name_002=Crusader Industries",
+        "translation:jurisdictions_name_",
+        "location:stanton2_orison=Orison",
+    ] {
+        assert!(data.contains(expected), "{expected}");
+    }
+}

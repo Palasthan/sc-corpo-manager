@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use crate::{
-    backend::{ApiError, Authenticated, Member, MemberStatus},
+    backend::{ApiError, Authenticated, Member, SavedPresence},
     component_stock_data::{
         self, ComponentChange, ComponentDeposit, ComponentLot, ComponentUpdate,
     },
@@ -142,65 +142,16 @@ impl Corporation {
         cx.notify();
     }
 
-    pub fn set_status(&mut self, status: MemberStatus, cx: &mut Context<Self>) {
-        if self.reading || self.saving {
-            return;
+    pub fn apply_own_presence(&mut self, saved: SavedPresence, cx: &mut Context<Self>) {
+        if let Some(snapshot) = &mut self.members
+            && let Some(row) = snapshot.rows.iter_mut().find(|m| m.id == saved.id)
+            && parse_time(&row.presence_at) <= parse_time(&saved.presence_at)
+        {
+            row.shard = saved.shard;
+            row.location = saved.location;
+            row.presence_at = saved.presence_at;
+            cx.notify();
         }
-        let Some(account) = self.account.upgrade() else {
-            return;
-        };
-        let account = account.read(cx);
-        let Some(member) = account.member() else {
-            return;
-        };
-        if !account.api().is_some_and(|api| Arc::ptr_eq(api, &self.api)) {
-            return;
-        }
-        self.saving = true;
-        self.error = None;
-        let api = self.api.clone();
-        let id = member.id.clone();
-        #[cfg(windows)]
-        let pending_write = crate::updates::PendingWrite::new();
-        let request = cx.background_spawn(async move { api.update_member_status(&id, status) });
-        cx.spawn(async move |data, cx| {
-            #[cfg(windows)]
-            let _pending_write = pending_write;
-            let result = request.await;
-            let _ = data.update(cx, |this, cx| {
-                this.saving = false;
-                match result {
-                    Ok(member) => {
-                        if let Some(snapshot) = &mut this.members {
-                            if let Some(previous) =
-                                snapshot.rows.iter_mut().find(|row| row.id == member.id)
-                            {
-                                *previous = member.clone();
-                            }
-                            snapshot.expires = Instant::now();
-                        }
-                        let _ = this.account.update(cx, |account, cx| {
-                            account.apply_profile(&this.api, member, cx)
-                        });
-                        this.load(false, cx);
-                    }
-                    Err(ApiError::InvalidToken) => {
-                        this.reject_token(cx);
-                        return;
-                    }
-                    Err(error) => {
-                        if this.target == Some(View::Members) {
-                            this.error = Some(error.message());
-                        } else {
-                            this.load(false, cx);
-                        }
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
     }
 
     pub fn change_operation(
@@ -782,7 +733,12 @@ impl Corporation {
 
     fn store(&mut self, rows: Rows) {
         match rows {
-            Rows::Members(rows) => self.members = Some(Snapshot::new(rows)),
+            Rows::Members(mut rows) => {
+                if let Some(previous) = &self.members {
+                    preserve_newer_presence(&mut rows, &previous.rows);
+                }
+                self.members = Some(Snapshot::new(rows));
+            }
             Rows::Ships(rows) => self.ships = Some(Snapshot::new(rows)),
             Rows::Operations(rows) => self.operations = Some(Snapshot::new(rows)),
             Rows::Participants(rows) => self.participants = Some(Snapshot::new(rows)),
@@ -1292,6 +1248,25 @@ pub fn owner_names(members: &[Member]) -> HashMap<&str, &str> {
         .collect()
 }
 
+// A list request may finish after a more recent member_presence write.
+fn preserve_newer_presence(incoming: &mut [Member], current: &[Member]) {
+    let known: HashMap<_, _> = current
+        .iter()
+        .filter(|m| !m.presence_at.is_empty())
+        .map(|m| (m.id.as_str(), m))
+        .collect();
+    for row in incoming {
+        if let Some(saved) = known.get(row.id.as_str())
+            && saved.presence_at != row.presence_at
+            && parse_time(&saved.presence_at) > parse_time(&row.presence_at)
+        {
+            row.shard.clone_from(&saved.shard);
+            row.location.clone_from(&saved.location);
+            row.presence_at.clone_from(&saved.presence_at);
+        }
+    }
+}
+
 pub fn parse_time(input: &str) -> Option<Timestamp> {
     input
         .parse()
@@ -1332,6 +1307,26 @@ mod tests {
     };
     use crate::backend::tests::fixture;
     use crate::expenses::{ExpenseChange, ExpenseUpdate};
+
+    #[test]
+    fn delayed_member_read_updates_profile_without_reverting_presence() {
+        let member = |name, place, time| -> super::Member {
+            serde_json::from_value(json!({
+                "id": "m", "handle": "Ada", "display_name": name,
+                "location": place, "presence_at": time
+            }))
+            .unwrap()
+        };
+        let current = [member("Ada", "Orison", "2026-01-01T10:00:00Z")];
+        let mut rows = [member("Pilot", "Daymar", "2026-01-01T09:00:00Z")];
+        super::preserve_newer_presence(&mut rows, &current);
+        assert_eq!(rows[0].display_name, "Pilot");
+        assert_eq!(rows[0].location, "Orison");
+        assert_eq!(rows[0].presence_at, current[0].presence_at);
+        rows[0] = member("Pilot", "Levski", "2026-01-01T11:00:00Z");
+        super::preserve_newer_presence(&mut rows, &current);
+        assert_eq!(rows[0].location, "Levski");
+    }
 
     #[test]
     fn dashboard_reads_in_one_batch_and_matches_the_next_operation() {

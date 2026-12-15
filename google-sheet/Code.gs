@@ -107,7 +107,7 @@ function doPost(e) {
     const rows = readCorpoRows(sheet);
     const sheetReadMs = Date.now() - readStart;
     const response = handleCorpoRequest(body, book, sheet, rows, corpoMember(handle, rows), members);
-    if (response.ok && ['upsert', 'del', 'operation_create', 'participation_change', 'blueprints_import', 'stock_deposit', 'stock_edit', 'stock_move', 'component_stock_edit', 'component_stock_delete', 'expense_receive', 'refinery_status', 'salvage_update', 'salvage_close'].includes(body.action)) SpreadsheetApp.flush();
+    if (response.ok && ['member_presence', 'upsert', 'del', 'operation_create', 'participation_change', 'blueprints_import', 'stock_deposit', 'stock_edit', 'stock_move', 'component_stock_edit', 'component_stock_delete', 'expense_receive', 'refinery_status', 'salvage_update', 'salvage_close'].includes(body.action)) SpreadsheetApp.flush();
     if (body.metrics === true) {
       response.metrics = { scriptMs: Date.now() - scriptStart, sheetReadMs, lockWaitMs: readStart - lockStart, rowsRead: rows.length };
     }
@@ -121,6 +121,7 @@ function doPost(e) {
 
 function handleCorpoRequest(body, book, sheet, rows, member, tokens) {
   const { action, table } = body;
+  if (action === 'member_presence') return writeMemberPresence(book, member, body);
   if ((action.startsWith('stock_') || table === 'stock' ||
       (action === 'list_many' && Array.isArray(body.tables) && body.tables.includes('stock'))) &&
       rows.some((row) => row.table === 'stock' && Object.hasOwn(row.data, 'scu'))) {
@@ -181,12 +182,12 @@ function handleCorpoRequest(body, book, sheet, rows, member, tokens) {
       return closeCorpoSalvage(body, sheet, rows, member, tokens);
     case 'list': {
       if (!CORPO_TABLES.has(table)) return { ok: false, error: 'Table inconnue' };
-      return { ok: true, items: corpoTableItems(table, rows, tokens, body.expenseLedger === true) };
+      return { ok: true, items: corpoTableItems(table, rows, tokens, body.expenseLedger === true, book) };
     }
     case 'list_many': {
       if (!Array.isArray(body.tables) || !body.tables.length || body.tables.length > CORPO_TABLES.size ||
           body.tables.some((name) => !CORPO_TABLES.has(name))) return { ok: false, error: 'Tables inconnues' };
-      const tables = [...new Set(body.tables)].map((name) => [name, corpoTableItems(name, rows, tokens, body.expenseLedger === true)]);
+      const tables = [...new Set(body.tables)].map((name) => [name, corpoTableItems(name, rows, tokens, body.expenseLedger === true, book)]);
       return { ok: true, tables: Object.fromEntries(tables) };
     }
     case 'upsert':
@@ -916,7 +917,7 @@ function changeComponentStock({ action, id, expectedRevision, data }, sheet, row
   return { ok: true, item: { ...item, id } };
 }
 
-function corpoTableItems(table, rows, tokens, expenseLedger) {
+function corpoTableItems(table, rows, tokens, expenseLedger, book) {
   if (table === 'stock') return rows.filter((r) => r.table === table).map((r) => publicStockLot(r.id, r.data));
   if (table === COMPONENT_STOCK) return rows.filter((r) => r.table === table && !r.data.deleted).map((r) => ({ ...r.data, id: r.id }));
   if (table === 'salvage') return rows.filter((r) => r.table === table).map((r) => salvageItem(r.id, r.data));
@@ -934,7 +935,70 @@ function corpoTableItems(table, rows, tokens, expenseLedger) {
     const profile = corpoMember(handle.trim(), rows);
     items.set(profile.id, profile);
   }
-  return [...items.values()];
+  const index = readMemberPresences(book);
+  return [...items.values()].map(profile => {
+    const saved = memberPresence(index, profile);
+    if (saved) {
+      const { shard, location, presence_at } = saved.item;
+      return { ...profile, shard, location, presence_at };
+    }
+    return profile;
+  });
+}
+
+const MEMBER_PRESENCE_SHEET = 'membre';
+
+function ensureMemberPresenceSheet(book) {
+  const sheet = book.getSheetByName(MEMBER_PRESENCE_SHEET) || book.insertSheet(MEMBER_PRESENCE_SHEET);
+  if (!sheet.getLastRow()) sheet.appendRow(['member_id', 'handle', 'shard', 'location', 'updated_at']);
+  return sheet;
+}
+
+function presenceHandle(handle) {
+  return 'handle:' + String(handle).normalize('NFC').trim().toLowerCase();
+}
+
+function memberPresence(index, member) {
+  return index.get(member.id) || index.get(presenceHandle(member.handle));
+}
+
+function readMemberPresences(book) {
+  const index = new Map();
+  const sheet = book?.getSheetByName(MEMBER_PRESENCE_SHEET);
+  const count = sheet ? sheet.getLastRow() - 1 : 0;
+  if (count > 0) sheet.getRange(2, 1, count, 5).getValues().forEach(([id, handle, shard, location, date], i) => {
+    const presence_at = date instanceof Date ? date.toISOString() : String(date);
+    const entry = { row: i + 2, item: { id, handle, shard: String(shard), location: String(location), presence_at } };
+    index.set(id, entry);
+    index.set(presenceHandle(handle), entry);
+  });
+  return index;
+}
+
+function writeMemberPresence(book, member, body) {
+  const { shard = '', location = '' } = body;
+  if (typeof shard !== 'string' || !/^[A-Za-z0-9._-]{0,80}$/.test(shard.trim()))
+    return { ok: false, error: 'Shard invalide.' };
+  if (typeof location !== 'string' || location.trim().length > 140 || /[\x00-\x1f\x7f]/.test(location))
+    return { ok: false, error: 'Position invalide.' };
+  if (!shard.trim() && !location.trim()) return { ok: false, error: 'Présence vide.' };
+  const time = body.presence_at === undefined ? Date.now() :
+    typeof body.presence_at === 'string' ? Date.parse(body.presence_at) : NaN;
+  if (!Number.isFinite(time)) return { ok: false, error: 'Date invalide.' };
+  const ms = Math.min(time, Date.now());
+  const saved = memberPresence(readMemberPresences(book), member);
+  if (saved && Date.parse(saved.item.presence_at) > ms) return { ok: true, item: saved.item };
+  const item = {
+    id: member.id, handle: member.handle,
+    shard: shard.trim() || saved?.item.shard || '',
+    location: location.trim() || saved?.item.location || '',
+    presence_at: new Date(ms).toISOString(),
+  };
+  const sheet = ensureMemberPresenceSheet(book);
+  const values = Object.values(item).map(value => value.startsWith('=') ? "'" + value : value);
+  if (saved) sheet.getRange(saved.row, 1, 1, 5).setValues([values]);
+  else sheet.appendRow(values);
+  return { ok: true, item };
 }
 
 function expenseDigest(data) {

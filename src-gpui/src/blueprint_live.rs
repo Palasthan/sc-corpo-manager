@@ -1,8 +1,13 @@
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use std::{
+    collections::VecDeque,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use corpo_core::{
     blueprint_import,
     blueprint_monitor::{Catalog, Event, Monitor},
+    presence::PresenceSnapshot,
 };
 use gpui_kit::{
     component::{
@@ -22,6 +27,7 @@ use crate::{
     blueprint_import::Imported,
     blueprint_wiki,
     connection::Connection,
+    corporation::Corporation,
     dashboard::muted,
     expense_queue::{PendingEntry, PendingQueue},
     theme::{BACKGROUND, card, heading},
@@ -50,7 +56,65 @@ struct Acquisition {
     recipe: Option<Result<Option<blueprint_wiki::Recipe>, String>>,
 }
 
+#[derive(Default)]
+struct PresenceQueue {
+    pending: Option<(PresenceSnapshot, Instant)>,
+    last_sent: Option<(String, String)>,
+    last_post: Option<(String, Instant)>,
+    sending: bool,
+    disabled: bool,
+}
+
+impl PresenceQueue {
+    fn push(&mut self, snapshot: PresenceSnapshot, now: Instant) {
+        if self.disabled {
+            return;
+        }
+        let mut due = now + Duration::from_secs(5);
+        if let Some((shard, posted)) = &self.last_post
+            && (snapshot.shard.is_empty() || *shard == snapshot.shard)
+        {
+            due = due.max(*posted + Duration::from_secs(60));
+        }
+        self.pending = Some((snapshot, due));
+    }
+
+    fn redundant(&self, next: &PresenceSnapshot, server: Option<&crate::backend::Member>) -> bool {
+        if self
+            .last_sent
+            .as_ref()
+            .is_some_and(|(shard, location)| *shard == next.shard && *location == next.location)
+        {
+            return true;
+        }
+        server.is_some_and(|m| {
+            let time = |s: &str| s.parse::<jiff::Timestamp>().ok();
+            time(&m.presence_at) > time(&next.updated_at)
+                || ((next.shard.is_empty() || next.shard == m.shard)
+                    && (next.location.is_empty() || next.location == m.location))
+        })
+    }
+
+    fn failed(&mut self, error: &ApiError, snapshot: PresenceSnapshot, now: Instant) {
+        match error {
+            ApiError::UnknownAction | ApiError::InvalidToken => {
+                self.disabled = true;
+                self.pending = None;
+            }
+            ApiError::Backend(_) => {
+                self.pending
+                    .get_or_insert((snapshot, now + Duration::from_secs(120)));
+            }
+        }
+    }
+}
+
 pub struct LiveBlueprints {
+    corporation: Entity<Corporation>,
+    member_id: String,
+    presence: PresenceQueue,
+    presence_timer: Option<Task<()>>,
+    detect: bool,
     account: WeakEntity<Connection>,
     api: Arc<Authenticated>,
     folder: Option<String>,
@@ -68,16 +132,15 @@ impl EventEmitter<Imported> for LiveBlueprints {}
 
 impl LiveBlueprints {
     pub fn new(
+        corporation: Entity<Corporation>,
         account: Entity<Connection>,
         api: Arc<Authenticated>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let session = account.read(cx);
-        let outbox = PendingQueue::open(
-            session.endpoint(),
-            &session.member().expect("authenticated member").id,
-        );
+        let member_id = session.member().expect("authenticated member").id.clone();
+        let outbox = PendingQueue::open(session.endpoint(), &member_id);
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder("Rechercher une recette du Wiki"));
         cx.subscribe(&search, |_, _, event, cx| {
@@ -106,6 +169,11 @@ impl LiveBlueprints {
             });
         }
         let mut this = Self {
+            corporation,
+            member_id,
+            presence: PresenceQueue::default(),
+            presence_timer: None,
+            detect: false,
             api,
             account: account.downgrade(),
             folder: None,
@@ -122,15 +190,20 @@ impl LiveBlueprints {
         this
     }
 
-    pub fn watch(&mut self, folder: Option<String>, cx: &mut Context<Self>) {
-        if self.folder == folder {
+    pub fn watch(&mut self, folder: Option<String>, detect: bool, cx: &mut Context<Self>) {
+        if self.folder == folder && self.detect == detect {
             return;
+        }
+        self.detect = detect;
+        if self.folder != folder {
+            self.presence_timer = None;
+            self.presence.pending = None;
         }
         self.listener = None;
         self.folder = folder.clone();
         let Some(folder) = folder else { return };
         let (tx, rx) = async_channel::unbounded();
-        let monitor = Monitor::start(folder, move |event| {
+        let monitor = Monitor::start(folder, detect, move |event| {
             let _ = tx.try_send(event);
         });
         let task = cx.spawn(async move |view, cx| {
@@ -153,6 +226,10 @@ impl LiveBlueprints {
             return;
         }
         match event {
+            Event::Presence(snapshot) => {
+                self.presence.push(snapshot, Instant::now());
+                self.schedule_presence(cx);
+            }
             Event::Status(message) => {
                 let _ = self.account.update(cx, |account, cx| {
                     account.journal_status = Some(message);
@@ -206,6 +283,80 @@ impl LiveBlueprints {
         self.search
             .update(cx, |input, cx| input.set_value("", window, cx));
         cx.notify();
+    }
+
+    fn schedule_presence(&mut self, cx: &mut Context<Self>) {
+        if self.presence.sending || !self.current_session(cx) {
+            return;
+        }
+        let Some((next, due)) = &self.presence.pending else {
+            return;
+        };
+        let data = self.corporation.read(cx);
+        let own = data
+            .members
+            .as_ref()
+            .and_then(|s| s.rows.iter().find(|m| m.id == self.member_id));
+        if self.presence.redundant(next, own) {
+            self.presence.pending = None;
+            self.presence_timer = None;
+            return;
+        }
+        let mut wait = due.saturating_duration_since(Instant::now());
+        if data.reading && data.members.is_none() {
+            wait = wait.max(Duration::from_secs(1))
+        }
+        if !wait.is_zero() {
+            let timer = cx.background_executor().timer(wait);
+            self.presence_timer = Some(cx.spawn(async move |view, cx| {
+                timer.await;
+                let _ = view.update(cx, |this, cx| this.schedule_presence(cx));
+            }));
+            return;
+        }
+        let (snapshot, _) = self.presence.pending.take().unwrap();
+        self.presence.sending = true;
+        self.presence.last_post = Some((snapshot.shard.clone(), Instant::now()));
+        let api = self.api.clone();
+        let request = cx.background_spawn(async move {
+            #[cfg(windows)]
+            let _write = crate::updates::PendingWrite::new();
+            let result = api.update_member_presence(
+                &snapshot.shard,
+                &snapshot.location,
+                &snapshot.updated_at,
+            );
+            (snapshot, result)
+        });
+        cx.spawn(async move |view, cx| {
+            let (snapshot, result) = request.await;
+            let _ = view.update(cx, |this, cx| {
+                if !this.current_session(cx) {
+                    return;
+                }
+                this.presence.sending = false;
+                match result {
+                    Ok(saved) => {
+                        this.presence.last_sent = Some((snapshot.shard, snapshot.location));
+                        if saved.id == this.member_id {
+                            this.corporation
+                                .update(cx, |data, cx| data.apply_own_presence(saved, cx));
+                        }
+                    }
+                    Err(error) => {
+                        this.presence.failed(&error, snapshot, Instant::now());
+                        if matches!(error, ApiError::InvalidToken) {
+                            let _ = this
+                                .account
+                                .update(cx, |a, cx| a.reject_token(&this.api, cx));
+                            return;
+                        }
+                    }
+                }
+                this.schedule_presence(cx);
+            });
+        })
+        .detach();
     }
 
     fn current_session(&self, cx: &App) -> bool {
@@ -568,6 +719,96 @@ mod tests {
 
     #[test]
     #[ignore = "requires Windows desktop and LOCALAPPDATA in an isolated temporary directory"]
+    fn presence_reaches_member_list_with_blueprint_detection_off() {
+        use crate::corporation::{Corporation, View};
+        let local = std::env::var_os("LOCALAPPDATA").unwrap();
+        assert!(std::path::Path::new(&local).starts_with(std::env::temp_dir()));
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path().join("LIVE");
+        fs::create_dir(&folder).unwrap();
+        let time = "2026-01-01T10:00:00.123Z";
+        fs::write(
+            folder.join("Game.log"),
+            format!(
+                "<{time}> [Notice] <Join PU> shard[pub_euw1b_1_510]\n\
+             <{time}> [Notice] <RequestLocationInventory> Location[Stanton2_Orison]\n"
+            ),
+        )
+        .unwrap();
+        storage::write_json(
+            &storage::app_data_dir().unwrap().join("locations-cache.json"),
+            &json!([{"name":"Orison","parent":"Crusader","system":"Stanton","label":"Orison · Crusader · Stanton"}]),
+        ).unwrap();
+        let member = json!({"id":"pilot-1","handle":"Ada","display_name":"Ada"});
+        let saved = json!({
+            "id":"pilot-1", "shard":"pub_euw1b_1_510",
+            "location":"Orison · Crusader · Stanton", "presence_at":time
+        });
+        let (api, server) = fixture_with_timeout(
+            vec![
+                json!({"ok":true,"items":[member]}),
+                json!({"ok":true,"item":saved}),
+            ],
+            Duration::from_secs(20),
+        );
+        gpui_kit::application()
+            .with_assets(gpui_kit::assets::Assets)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                let mut entities = None;
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    let account = cx.new(|cx| Connection::new(window, cx));
+                    let profile = serde_json::from_value(member).unwrap();
+                    account.update(cx, |a, cx| a.install_test_session(api, profile, cx));
+                    let api = account.read(cx).api().unwrap().clone();
+                    let data = cx.new(|_| Corporation::new(api.clone(), account.downgrade()));
+                    let live = cx.new(|cx| {
+                        LiveBlueprints::new(data.clone(), account.clone(), api, window, cx)
+                    });
+                    data.update(cx, |d, cx| d.visit(Some(View::Members), cx));
+                    live.update(cx, |v, cx| {
+                        v.watch(Some(folder.to_string_lossy().into_owned()), false, cx)
+                    });
+                    entities = Some((account, data));
+                    live
+                })
+                .unwrap();
+                let (account, data) = entities.unwrap();
+                let executor = cx.background_executor().clone();
+                cx.spawn(async move |cx| {
+                    for _ in 0..300 {
+                        executor.timer(Duration::from_millis(50)).await;
+                        if cx.update(|cx| {
+                            data.read(cx).members.as_ref().is_some_and(|s| {
+                                s.rows.iter().any(|m| {
+                                    m.presence_at == time
+                                        && m.location == "Orison · Crusader · Stanton"
+                                })
+                            })
+                        }) {
+                            break;
+                        }
+                    }
+                    cx.update(|cx| {
+                        let row = &data.read(cx).members.as_ref().unwrap().rows[0];
+                        assert_eq!(row.shard, "pub_euw1b_1_510");
+                        assert_eq!(row.presence_at, time);
+                        assert_eq!(row.location, "Orison · Crusader · Stanton");
+                        drop(account);
+                        cx.quit();
+                    });
+                })
+                .detach();
+            });
+        let requests = server.join().unwrap();
+        assert_eq!(requests[1]["action"], "member_presence");
+        assert_eq!(requests[1]["presence_at"], time);
+        assert_eq!(requests[1]["location"], "Orison · Crusader · Stanton");
+        assert_eq!(requests[1]["shard"], "pub_euw1b_1_510");
+    }
+
+    #[test]
+    #[ignore = "requires Windows desktop and LOCALAPPDATA in an isolated temporary directory"]
     fn acquisitions_while_minimized_retry_and_keep_their_cards_until_dismissed() {
         let local = std::env::var_os("LOCALAPPDATA").unwrap();
         assert!(std::path::Path::new(&local).starts_with(std::env::temp_dir()));
@@ -615,14 +856,14 @@ mod tests {
                         let account = cx.new(|cx| Connection::new(window, cx));
                         account.update(cx, |a, cx| a.install_test_session(api, member, cx));
                         let api = account.read(cx).api().unwrap().clone();
-                        let live =
-                            cx.new(|cx| LiveBlueprints::new(account.clone(), api, window, cx));
+                        let data=cx.new(|_|crate::corporation::Corporation::new(api.clone(),account.downgrade()));
+                        let live=cx.new(|cx| LiveBlueprints::new(data,account.clone(), api, window, cx));
                         entities = Some((account, live.clone()));
                         live
                     })
                     .unwrap();
                 let (account, live) = entities.unwrap();
-                live.update(cx, |v,cx| v.watch(Some(folder.to_string_lossy().into_owned()),cx));
+                live.update(cx, |v,cx| v.watch(Some(folder.to_string_lossy().into_owned()),true,cx));
                 let executor = cx.background_executor().clone();
                 cx.spawn(async move |cx| {
                     for _ in 0..200 {
@@ -690,5 +931,47 @@ mod tests {
                 json!([{"name":"Surveyor","category":""}])
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod presence_tests {
+    use super::{ApiError, Duration, Instant, PresenceQueue, PresenceSnapshot};
+    #[test]
+    fn coalesces_latest_position_except_when_shard_changes() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let event = |shard: &str, place: &str| PresenceSnapshot {
+            shard: shard.into(),
+            location: place.into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+        };
+        let mut q = PresenceQueue::default();
+        q.push(event("a", ""), start);
+        q.push(event("a", "Orison"), at(2));
+        let (next, due) = q.pending.take().unwrap();
+        assert_eq!(due, at(7));
+        assert_eq!(next.location, "Orison");
+        let mut member: crate::backend::Member = serde_json::from_value(serde_json::json!({
+            "id":"1", "handle":"Ada", "display_name":"Ada", "shard":"a", "location":"Orison"
+        }))
+        .unwrap();
+        assert!(q.redundant(&next, Some(&member)));
+        member.location = "Daymar".into();
+        member.presence_at = "2026-01-02T00:00:00Z".into();
+        assert!(q.redundant(&next, Some(&member)));
+        q.last_sent = Some(("a".into(), "Orison".into()));
+        q.last_post = Some(("a".into(), due));
+        assert!(q.redundant(&next, None));
+        q.push(event("a", "Daymar"), at(12));
+        q.push(event("a", "Yela"), at(17));
+        assert_eq!(q.pending, Some((event("a", "Yela"), at(67))));
+        q.push(event("b", "Yela"), at(18));
+        assert_eq!(q.pending.take(), Some((event("b", "Yela"), at(23))));
+        q.failed(&ApiError::Backend("busy".into()), next.clone(), at(24));
+        assert_eq!(q.pending.as_ref().unwrap().1, at(144));
+        q.failed(&ApiError::UnknownAction, next.clone(), at(145));
+        q.push(next, at(146));
+        assert!(q.disabled && q.pending.is_none());
     }
 }

@@ -27,7 +27,8 @@ function deployment(initialRows = []) {
     if (corpoWrites === failAtWrite) throw new Error('Simulated spreadsheet write failure');
   };
   const sheetReads = [];
-  let messageSheet;
+  let messageSheet, presenceSheet;
+  const presence = [];
   const messageCells = [];
   const menu = [];
   const catalog = {
@@ -98,10 +99,21 @@ function deployment(initialRows = []) {
           getId: () => id,
           getSheetByName(name) {
             sheetReads.push(name);
-            return { Blueprints: catalog, corpo, operation_messages: messageSheet }[name];
+            return { Blueprints: catalog, corpo, membre: presenceSheet, operation_messages: messageSheet }[name];
           },
           insertSheet(name) {
             assert.equal(locked, true);
+            if (name === 'membre') {
+              assert.equal(presenceSheet, undefined);
+              return presenceSheet = {
+                getLastRow: () => presence.length,
+                appendRow: row => presence.push(row),
+                getRange: (row, col, count) => ({
+                  getValues: () => presence.slice(row - 1, row - 1 + count),
+                  setValues: ([values]) => { assert.ok(locked); presence[row - 1] = values; },
+                }),
+              };
+            }
             assert.equal(name, 'operation_messages');
             assert.equal(messageSheet, undefined);
             messageSheet = {
@@ -145,7 +157,7 @@ function deployment(initialRows = []) {
     runInContext(readFileSync(new URL(name, import.meta.url), 'utf8'), context, { filename: name });
   }
   return {
-    post: (body) => context.doPost({ postData: { contents: JSON.stringify(body) } }),
+    presence, post: (body) => context.doPost({ postData: { contents: JSON.stringify(body) } }),
     writes: () => catalogWrites,
     corpoReads: () => corpoReads,
     corpoWrites: () => corpoWrites,
@@ -961,4 +973,54 @@ test('replying to a legacy invitation with missing status preserves the assigned
     member_id: 'u_aurore', expected: 'registered', status: 'bench' });
   assert.equal(result.item.role, 'pilote');
   assert.equal(result.item.status, 'bench');
+});
+
+test('la présence dépend uniquement du membre authentifié et retrouve un ancien identifiant par pseudo', () => {
+  const { post, presence, corpoWrites } = deployment();
+  const action = 'member_presence';
+  assert.equal(post({ action, location: 'Daymar' }).code, 'invalid_token');
+  assert.equal(presence.length, 0);
+  const first = post({ action, token: legacyToken, location: 'Orison' }).item;
+  const second = post({
+    action, token: secondToken, id: first.id, handle: first.handle, location: 'Levski',
+  }).item;
+  assert.notEqual(first.id, second.id);
+  assert.equal(presence.length, 3);
+  assert.equal(presence[1][3], 'Orison');
+  assert.equal(presence[2][3], 'Levski');
+  presence[1][0] = 'old-id';
+  presence[1][1] = ' AURORE ';
+  const updated = post({ action, token: legacyToken, shard: 'pub_a' }).item;
+  assert.equal(presence.length, 3);
+  assert.equal(presence[1][0], first.id);
+  assert.equal(updated.location, 'Orison');
+  assert.equal(corpoWrites(), 0);
+});
+
+test('présence unique, fusion et protection des dates', () => {
+  const { post, presence, corpoWrites } = deployment();
+  const token = legacyToken;
+  const send = fields => post({ token, action: 'member_presence', ...fields });
+  for (const fields of [{}, { shard: 'a b' }, { shard: 1 }, { location: null },
+    { shard: 'x'.repeat(81) }, { location: 'x'.repeat(141) }, { location: 'a\nb' },
+    { location: 'a', presence_at: 'invalid' }]) assert.equal(send(fields).ok, false);
+  assert.equal(presence.length, 0);
+  const first = send({ shard: 'pub_a', presence_at: '2020-01-01' });
+  assert.equal(first.item.id, 'u_aurore');
+  assert.deepEqual([...presence[0]], ['member_id', 'handle', 'shard', 'location', 'updated_at']);
+  send({ location: 'Orison', presence_at: '2021-01-01' });
+  const before = Date.now();
+  const latest = send({ shard: 'pub_b', presence_at: '2999-01-01' }).item;
+  assert.ok(Date.parse(latest.presence_at) >= before && Date.parse(latest.presence_at) <= Date.now());
+  assert.equal(latest.location, 'Orison');
+  assert.equal(send({ location: 'Old', presence_at: '2019-01-01' }).item.location, 'Orison');
+  assert.equal(presence.length, 2);
+  for (const members of [post({ token, action: 'list', table: 'members' }).items,
+    post({ token, action: 'list_many', tables: ['members', 'ships'] }).tables.members]) {
+    const own = members.find(m => m.id === latest.id);
+    assert.equal(own.shard, 'pub_b');
+    assert.equal(own.location, latest.location);
+    assert.equal(own.presence_at, latest.presence_at);
+  }
+  assert.equal(corpoWrites(), 0);
 });

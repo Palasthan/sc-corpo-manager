@@ -174,6 +174,24 @@ impl Authenticated {
         })
     }
 
+    // Use the server's merged row, including when a newer PC has already updated it.
+    pub fn update_member_presence(
+        &self,
+        shard: &str,
+        location: &str,
+        presence_at: &str,
+    ) -> Result<SavedPresence, ApiError> {
+        let response = self.call(json!({
+            "action": "member_presence",
+            "shard": shard,
+            "location": location,
+            "presence_at": presence_at
+        }))?;
+        serde_json::from_value(response.item)
+            .map_err(|_| ApiError::Backend("Réponse de présence invalide.".into()))
+    }
+
+    #[cfg(test)]
     pub fn update_member_status(&self, id: &str, status: MemberStatus) -> Result<Member, ApiError> {
         let response = self.call(json!({
             "action": "upsert",
@@ -443,15 +461,27 @@ pub struct BlueprintImportResult {
     pub wishlist_removed: usize,
 }
 
+#[derive(Deserialize)]
+pub struct SavedPresence {
+    pub id: String,
+    pub shard: String,
+    pub location: String,
+    pub presence_at: String,
+}
+
 #[derive(Clone, Deserialize)]
 pub struct Member {
+    #[serde(default)]
+    pub shard: String,
+    #[serde(default)]
+    pub location: String,
+    #[serde(default)]
+    pub presence_at: String,
     pub id: String,
     pub handle: String,
     pub display_name: String,
     #[serde(default)]
     pub rank: String,
-    #[serde(default)]
-    pub joined_at: String,
     #[serde(default)]
     pub status: MemberStatus,
 }
@@ -463,18 +493,6 @@ pub enum MemberStatus {
     Active,
     Away,
     Inactive,
-}
-
-impl MemberStatus {
-    pub const ALL: [Self; 3] = [Self::Active, Self::Away, Self::Inactive];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Active => "Actif",
-            Self::Away => "Absent",
-            Self::Inactive => "Inactif",
-        }
-    }
 }
 
 pub enum ApiError {
@@ -588,6 +606,36 @@ pub(crate) mod tests {
         ));
         assert!(!may_redirect(&source, &unrelated, StatusCode::FOUND));
         assert!(!may_redirect(&source, &insecure, StatusCode::FOUND));
+    }
+
+    #[test]
+    fn presence_supports_legacy_profiles_and_actions() {
+        let member: Member =
+            serde_json::from_value(json!({"id":"m","handle":"Ada","display_name":"Ada"})).unwrap();
+        assert!(
+            member.shard.is_empty() && member.location.is_empty() && member.presence_at.is_empty()
+        );
+        let time = "2026-01-01T12:00:00Z";
+        let (api, server) = fixture(vec![
+            json!({"ok":true,"item":{"id":"m","shard":"pub_a","location":"Orison","presence_at":time}}),
+            json!({"ok":false,"error":"Action inconnue."}),
+        ]);
+        assert_eq!(
+            api.update_member_presence("", "Orison", time)
+                .ok()
+                .unwrap()
+                .shard,
+            "pub_a"
+        );
+        assert!(matches!(
+            api.update_member_presence("", "Orison", time),
+            Err(ApiError::UnknownAction)
+        ));
+        let posts = server.join().unwrap();
+        assert_eq!(posts[0]["action"], "member_presence");
+        assert_eq!(posts[0]["presence_at"], time);
+        assert_eq!(posts[0]["location"], "Orison");
+        assert_eq!(posts[0]["shard"], "");
     }
 
     #[test]

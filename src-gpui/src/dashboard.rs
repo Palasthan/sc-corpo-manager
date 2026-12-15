@@ -8,8 +8,8 @@ use jiff::Timestamp;
 
 use crate::{
     Page, Shell,
-    backend::MemberStatus,
     corporation::{local_date, owner_names, participation_summary},
+    members::{active_member, presence_color},
     theme::{MUTED, card, heading},
 };
 
@@ -44,7 +44,7 @@ impl Shell {
         if let Some(members) = members {
             let active = members
                 .iter()
-                .filter(|member| member.status == MemberStatus::Active)
+                .filter(|member| active_member(member, now))
                 .count();
             member_label = format!("Membres ({active} actifs)");
         }
@@ -181,7 +181,7 @@ impl Shell {
                                 summary_line(
                                     member.display_name.clone(),
                                     format!("@{} · {}", member.handle, member.rank),
-                                    Some(member.status),
+                                    Some(presence_color(&member.presence_at, now)),
                                 )
                             }))
                             .when(members.is_none_or(<[_]>::is_empty), |list| {
@@ -251,7 +251,7 @@ fn section_header(
         )
 }
 
-fn summary_line(label: String, detail: String, status: Option<MemberStatus>) -> Div {
+fn summary_line(label: String, detail: String, status: Option<u32>) -> Div {
     div()
         .flex()
         .items_center()
@@ -263,12 +263,7 @@ fn summary_line(label: String, detail: String, status: Option<MemberStatus>) -> 
                 .items_center()
                 .min_w_0()
                 .gap_2()
-                .when_some(status, |line, status| {
-                    let color = match status {
-                        MemberStatus::Active => 0x3ddc97,
-                        MemberStatus::Away => 0xffb020,
-                        MemberStatus::Inactive => 0x6b7fa3,
-                    };
+                .when_some(status, |line, color| {
                     line.child(
                         div()
                             .size(px(8.0))

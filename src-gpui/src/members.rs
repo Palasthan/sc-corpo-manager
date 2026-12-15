@@ -3,7 +3,6 @@ use gpui_kit::{
     component::{
         button::{Button, ButtonVariants},
         input::Input,
-        menu::{DropdownMenu, PopupMenuItem},
     },
     prelude::FluentBuilder,
     *,
@@ -12,11 +11,48 @@ use gpui_kit::{
 use crate::table_sort::{self, Key, Table};
 use crate::{
     Shell,
-    backend::{Member, MemberStatus},
-    corporation::{local_date, parse_time},
+    backend::Member,
     dashboard::{data_error, muted},
     theme::{BORDER, HEADING, card},
 };
+
+use corpo_core::presence::format_shard;
+use jiff::{Timestamp, tz::TimeZone};
+use std::collections::BTreeMap;
+
+const GREEN: u32 = 0x3ddc97;
+
+fn age(time: Timestamp, now: Timestamp) -> i64 {
+    (now - time).as_secs().max(0)
+}
+
+pub(super) fn presence_color(value: &str, now: Timestamp) -> u32 {
+    match value.parse().ok().map(|t| age(t, now)) {
+        None => 0x6b7fa3,
+        Some(0..7200) => GREEN,
+        Some(7200..14400) => 0xffb020,
+        Some(_) => 0xef5350,
+    }
+}
+
+pub(super) fn active_member(member: &Member, now: Timestamp) -> bool {
+    presence_color(&member.presence_at, now) == GREEN
+}
+
+fn since(value: &str, now: Timestamp) -> String {
+    let Ok(time) = value.parse::<Timestamp>() else {
+        return "—".into();
+    };
+    match age(time, now) {
+        0..60 => "À l’instant".into(),
+        s @ 60..3600 => format!("Il y a {} min", s / 60),
+        s @ 3600..86400 => format!("Il y a {} h", s / 3600),
+        _ => time
+            .to_zoned_datetime(TimeZone::system())
+            .strftime("%d/%m · %H:%M")
+            .to_string(),
+    }
+}
 
 impl Shell {
     pub(super) fn members(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -24,16 +60,29 @@ impl Shell {
             return muted("Chargement des membres…").into_any_element();
         };
         let data = corporation.read(cx);
-        let me = self
-            .account
-            .read(cx)
-            .member()
-            .map(|member| member.id.as_str());
+        let now = Timestamp::now();
         let query = self.members_search.read(cx).value().to_lowercase();
         let members = data
             .members
             .as_ref()
             .map(|snapshot| snapshot.rows.as_slice());
+        let mut groups = BTreeMap::new();
+        let rows = members.unwrap_or_default();
+        let mut active = 0;
+        for member in rows.iter().filter(|m| active_member(m, now)) {
+            active += 1;
+            if !member.shard.is_empty() {
+                *groups.entry(member.shard.as_str()).or_insert(0usize) += 1;
+            }
+        }
+        let mut summary = format!("{} pilotes · {active} actifs", rows.len());
+        if let Some((shard, count)) = groups
+            .iter()
+            .max_by_key(|(_, count)| **count)
+            .filter(|(_, count)| **count >= 2)
+        {
+            summary.push_str(&format!(" · {count} sur {}", format_shard(shard)));
+        }
         let mut filtered = members
             .unwrap_or_default()
             .iter()
@@ -41,6 +90,9 @@ impl Shell {
                 query.is_empty()
                     || member.display_name.to_lowercase().contains(&query)
                     || member.handle.to_lowercase().contains(&query)
+                    || member.shard.to_lowercase().contains(&query)
+                    || format_shard(&member.shard).to_lowercase().contains(&query)
+                    || member.location.to_lowercase().contains(&query)
             })
             .collect::<Vec<_>>();
         table_sort::sort(
@@ -49,10 +101,9 @@ impl Shell {
             &mut filtered,
             |member, column| match column {
                 0 => Key::text(member.display_name.as_str()),
-                1 => Key::text(member.handle.as_str()),
-                2 => Key::text(member.rank.as_str()),
-                3 => Key::text(member.status.label()),
-                4 => Key::time(parse_time(&member.joined_at)),
+                1 => Key::text(format_shard(&member.shard)),
+                2 => Key::text(member.location.as_str()),
+                3 => Key::time(member.presence_at.parse().ok()),
                 _ => unreachable!(),
             },
         );
@@ -76,23 +127,18 @@ impl Shell {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .child(muted(match members {
-                        Some(rows) => format!("{} pilote(s) dans la corporation.", rows.len()),
-                        None => "Annuaire de la corporation".into(),
-                    }))
-                    .when(data.error.is_some(), |header| {
-                        header.child(
-                            Button::new("members-retry")
-                                .ghost()
-                                .label("Réessayer")
-                                .disabled(pending)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(data) = &this.corporation {
-                                        data.update(cx, |data, cx| data.load(true, cx));
-                                    }
-                                })),
-                        )
-                    }),
+                    .child(muted(summary))
+                    .child(
+                        Button::new("members-refresh")
+                            .ghost()
+                            .label("Actualiser")
+                            .disabled(pending)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(data) = &this.corporation {
+                                    data.update(cx, |data, cx| data.load(true, cx));
+                                }
+                            })),
+                    ),
             )
             .children(
                 data.error
@@ -121,28 +167,22 @@ impl Shell {
                                 0,
                                 "Membre",
                             )))
-                            .child(name_cell(table_sort::header(
+                            .child(shard_cell().child(table_sort::header(
                                 cx,
                                 Table::Members,
                                 1,
-                                "Handle RSI",
+                                "Shard",
                             )))
-                            .child(rank_cell(table_sort::header(
+                            .child(name_cell(table_sort::header(
                                 cx,
                                 Table::Members,
                                 2,
-                                "Grade",
-                            )))
-                            .child(status_cell().child(table_sort::header(
-                                cx,
-                                Table::Members,
-                                3,
-                                "Statut",
+                                "Position",
                             )))
                             .child(date_cell().child(table_sort::header(
                                 cx,
                                 Table::Members,
-                                4,
+                                3,
                                 "Depuis",
                             ))),
                     )
@@ -158,9 +198,12 @@ impl Shell {
                             .children(filtered.into_iter().map(|member| {
                                 member_row(
                                     member,
-                                    me == Some(member.id.as_str()),
-                                    pending,
-                                    corporation,
+                                    now,
+                                    groups
+                                        .get(member.shard.as_str())
+                                        .copied()
+                                        .unwrap_or_default()
+                                        >= 2,
                                 )
                             })),
                     ),
@@ -169,54 +212,9 @@ impl Shell {
     }
 }
 
-fn member_row(
-    member: &Member,
-    is_me: bool,
-    pending: bool,
-    corporation: &Entity<crate::corporation::Corporation>,
-) -> Div {
-    let status = member.status;
-    let dot = match status {
-        MemberStatus::Active => 0x3ddc97,
-        MemberStatus::Away => 0xffb020,
-        MemberStatus::Inactive => 0x6b7fa3,
-    };
-    let rank = if member.rank.is_empty() {
-        "—"
-    } else {
-        &member.rank
-    };
-    let date = parse_time(&member.joined_at)
-        .map(|value| local_date(value, false))
-        .unwrap_or_else(|| "—".into());
-    let status_control = if is_me {
-        let corporation = corporation.downgrade();
-        Button::new("own-member-status")
-            .ghost()
-            .label(status.label())
-            .accessibility_label("Mon statut")
-            .dropdown_caret(true)
-            .disabled(pending)
-            .dropdown_menu(move |mut menu, _, _| {
-                for choice in MemberStatus::ALL {
-                    let corporation = corporation.clone();
-                    menu = menu.item(
-                        PopupMenuItem::new(choice.label())
-                            .checked(choice == status)
-                            .on_click(move |_, _, cx| {
-                                if choice != status {
-                                    let _ = corporation
-                                        .update(cx, |data, cx| data.set_status(choice, cx));
-                                }
-                            }),
-                    );
-                }
-                menu
-            })
-            .into_any_element()
-    } else {
-        div().child(status.label()).into_any_element()
-    };
+fn member_row(member: &Member, now: Timestamp, shared: bool) -> Div {
+    let dot = presence_color(&member.presence_at, now);
+    let date = since(&member.presence_at, now);
     row()
         .child(
             name_cell("")
@@ -237,9 +235,22 @@ fn member_row(
                         .child(member.display_name.clone()),
                 ),
         )
-        .child(name_cell(format!("@{}", member.handle)).font_family("Consolas"))
-        .child(rank_cell(rank.to_owned()))
-        .child(status_cell().child(status_control))
+        .child(
+            shard_cell()
+                .font_family("Consolas")
+                .truncate()
+                .when(shared && dot == GREEN, |cell| {
+                    cell.text_color(rgb(GREEN))
+                        .bg(rgba(0x3ddc9718))
+                        .rounded_sm()
+                })
+                .child(format_shard(&member.shard)),
+        )
+        .child(name_cell(if member.location.is_empty() {
+            "—".to_string()
+        } else {
+            member.location.clone()
+        }))
         .child(date_cell().child(muted(date)))
 }
 
@@ -259,14 +270,32 @@ fn name_cell(content: impl IntoElement) -> Div {
     div().flex_1().min_w_0().truncate().child(content)
 }
 
-fn rank_cell(content: impl IntoElement) -> Div {
-    div().w(px(145.0)).flex_shrink_0().truncate().child(content)
+fn shard_cell() -> Div {
+    div().w(px(120.0)).flex_shrink_0()
 }
-
-fn status_cell() -> Div {
-    div().w(px(105.0)).flex_shrink_0()
-}
-
 fn date_cell() -> Div {
-    div().w(px(98.0)).flex_shrink_0()
+    div().w(px(130.0)).flex_shrink_0()
+}
+
+#[cfg(test)]
+mod presence_tests {
+    use super::*;
+    #[::core::prelude::v1::test]
+    fn exact_presence_thresholds_and_durations() {
+        let now = "2026-12-13T12:00:00Z".parse().unwrap();
+        for (value, color, description) in [
+            ("", 0x6b7fa3, "—"),
+            ("invalid", 0x6b7fa3, "—"),
+            ("2026-12-13T11:59:59Z", GREEN, "À l’instant"),
+            ("2026-12-13T11:48:00Z", GREEN, "Il y a 12 min"),
+            ("2026-12-13T10:00:01Z", GREEN, "Il y a 1 h"),
+            ("2026-12-13T10:00:00Z", 0xffb020, "Il y a 2 h"),
+            ("2026-12-13T08:00:01Z", 0xffb020, "Il y a 3 h"),
+            ("2026-12-13T08:00:00Z", 0xef5350, "Il y a 4 h"),
+        ] {
+            assert_eq!(presence_color(value, now), color);
+            assert_eq!(since(value, now), description);
+        }
+        assert!(since("2026-12-10T12:00:00Z", now).contains(" · "));
+    }
 }

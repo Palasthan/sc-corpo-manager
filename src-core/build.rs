@@ -29,6 +29,7 @@ fn main() -> io::Result<()> {
         }
     }
     paths.sort();
+    let mut presence = BTreeSet::new();
 
     let mut notifications = BTreeSet::new();
     let mut english_commodities = BTreeSet::new();
@@ -83,6 +84,46 @@ fn main() -> io::Result<()> {
 
             let key_lower = key.to_ascii_lowercase();
             let base_lower = base_key.to_ascii_lowercase();
+            let kind = if base_lower == "hud_law_enteredjurisdiction" {
+                "pattern"
+            } else if base_lower.starts_with("jurisdictions_name_") {
+                if is_english {
+                    "canonical"
+                } else {
+                    "translation"
+                }
+            } else if is_english
+                && value.len() <= 120
+                && ["rr_", "stanton", "pyro", "nyx", "delamar_", "outpost_"]
+                    .iter()
+                    .any(|p| base_lower.starts_with(p))
+                && !base_lower.contains("_desc")
+                && ![
+                    "_clinic",
+                    "_hab",
+                    "_lobby",
+                    "_hangar",
+                    "_shop",
+                    "_store",
+                    "_food",
+                    "_bar",
+                    "_armory",
+                    "_clothing",
+                    "_galleria",
+                    "_admin",
+                    "_cargo",
+                    "_refinery",
+                ]
+                .iter()
+                .any(|p| base_lower.ends_with(p))
+            {
+                "location"
+            } else {
+                ""
+            };
+            if !kind.is_empty() && !value.trim().is_empty() {
+                presence.insert((format!("{kind}:{base_lower}"), value.trim().to_owned()));
+            }
             if base_lower.starts_with(COMMODITY_PREFIX)
                 && !base_lower.contains("_desc")
                 && !value.trim().is_empty()
@@ -114,6 +155,13 @@ fn main() -> io::Result<()> {
     }
     templates_rs.push_str("];\n");
     fs::write(target.join("notification_templates.rs"), templates_rs)?;
+
+    let mut archive = GzEncoder::new(
+        fs::File::create(target.join("presence_l10n.gz"))?,
+        Compression::best(),
+    );
+    archive.write_all(&encode_ini_entries(&presence))?;
+    archive.finish()?;
 
     // 2. Deduplicated commodity labels (english + other languages), gzipped.
     let english_bytes = encode_ini_entries(&english_commodities);

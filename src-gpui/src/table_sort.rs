@@ -41,7 +41,23 @@ pub(crate) fn reset(cx: &mut App) {
 }
 
 fn selection(cx: &App, table: Table) -> Option<Selection> {
-    cx.try_global::<Sorts>()?.0.get(&table).copied()
+    effective_selection(
+        table,
+        cx.try_global::<Sorts>()
+            .and_then(|sorts| sorts.0.get(&table))
+            .copied(),
+    )
+}
+
+fn effective_selection(table: Table, saved: Option<Selection>) -> Option<Selection> {
+    if table == Table::Members {
+        saved.filter(|s| s.column < 4).or(Some(Selection {
+            column: 3,
+            descending: true,
+        }))
+    } else {
+        saved
+    }
 }
 
 pub(crate) fn header<V: 'static>(
@@ -289,7 +305,7 @@ mod tests {
                 div()
                     .size_full()
                     .child(header(cx, Table::Members, 0, "Membre"))
-                    .child(header(cx, Table::Members, 1, "Grade"))
+                    .child(header(cx, Table::Members, 1, "Shard"))
             }
         }
 
@@ -309,7 +325,7 @@ mod tests {
                     executor.timer(Duration::from_millis(250)).await;
                     cx.update(|cx| {
                         cx.update_window(window, |_, window, cx| {
-                            assert!(selection(cx, Table::Members).is_none());
+                            assert_eq!(selection(cx, Table::Members).unwrap().column, 3);
                             window.focus_next(cx);
                             let activate = |key, window: &mut Window, cx: &mut App| {
                                 let keystroke = Keystroke::parse(key).unwrap();
@@ -340,5 +356,28 @@ mod tests {
                 .detach();
             });
         assert!(finished.load(Ordering::Relaxed));
+    }
+}
+
+#[cfg(test)]
+mod presence_tests {
+    use super::*;
+    #[::core::prelude::v1::test]
+    fn members_default_to_recent_first_even_with_obsolete_column() {
+        for saved in [
+            None,
+            Some(Selection {
+                column: 4,
+                descending: false,
+            }),
+        ] {
+            let sort = effective_selection(Table::Members, saved).unwrap();
+            let mut dates = ["", "2026-01-01T12:00:00Z", "2026-01-02T12:00:00Z"];
+            sort_rows(&mut dates, sort, |date, column| {
+                assert_eq!(column, 3);
+                Key::time(date.parse().ok())
+            });
+            assert_eq!(dates, ["2026-01-02T12:00:00Z", "2026-01-01T12:00:00Z", ""]);
+        }
     }
 }

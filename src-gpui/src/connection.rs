@@ -88,9 +88,12 @@ impl Connection {
         }
     }
 
-    pub fn watched_folder(&self) -> Option<String> {
-        (self.preferences.detect_blueprints && !self.blueprint_folder.is_empty())
-            .then(|| self.blueprint_folder.clone())
+    pub fn game_folder(&self) -> Option<String> {
+        (!self.blueprint_folder.is_empty()).then(|| self.blueprint_folder.clone())
+    }
+
+    pub fn detect_blueprints(&self) -> bool {
+        self.preferences.detect_blueprints
     }
 
     pub fn accent(&self) -> Accent {
@@ -125,21 +128,6 @@ impl Connection {
 
     pub fn endpoint(&self) -> &str {
         &self.preferences.endpoint
-    }
-
-    pub fn apply_profile(
-        &mut self,
-        api: &Arc<Authenticated>,
-        member: Member,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(session) = &mut self.session
-            && Arc::ptr_eq(api, &session.api)
-            && session.member.id == member.id
-        {
-            session.member = member;
-            cx.notify();
-        }
     }
 
     pub fn reject_token(&mut self, api: &Arc<Authenticated>, cx: &mut Context<Self>) {
@@ -530,7 +518,8 @@ impl Render for Connection {
                         .child(self.backend_settings(cx).flex_1())
                         .child(self.appearance(cx)),
                 )
-                .child(card().child(heading("Blueprints"))
+                  .child(card().child(heading("Présence et blueprints"))
+                      .child(muted("Avec le dossier du jeu configuré, ta shard et ta position sont partagées même si la détection des blueprints est désactivée."))
                     .child(Checkbox::new("settings-blueprint-monitor")
                         .label("Détecter les blueprints acquis en jeu")
                         .checked(self.preferences.detect_blueprints)
@@ -540,7 +529,7 @@ impl Render for Connection {
                             this.save_preferences(prefs);
                             cx.notify();
                         })))
-                    .when(self.preferences.detect_blueprints, |panel| {
+                      .when(self.preferences.detect_blueprints || !self.blueprint_folder.is_empty(), |panel| {
                         panel.child(muted(if self.blueprint_folder.is_empty() {
                             "Choisis le dossier Star Citizen dans Blueprints → Importer depuis le jeu."
                         } else { self.journal_status.as_deref().unwrap_or("Démarrage de la surveillance…") }))

@@ -175,6 +175,7 @@ struct Shell {
     hangar_member: Option<String>,
     planning: Option<Entity<Planning>>,
     members_search: Entity<InputState>,
+    members_timer: Option<Task<()>>,
     catalog: Option<Entity<Catalog>>,
     live_blueprints: Option<Entity<blueprint_live::LiveBlueprints>>,
     starfield: Starfield,
@@ -196,8 +197,10 @@ impl Shell {
         })
         .detach();
         account.update(cx, |account, cx| account.restore(window, cx));
-        let members_search =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Rechercher un nom ou un handle…"));
+        let members_search = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Rechercher un membre, une shard ou une position…")
+        });
         cx.subscribe(&members_search, |_, _, event, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
@@ -230,6 +233,7 @@ impl Shell {
             hangar_member: None,
             planning: None,
             members_search,
+            members_timer: None,
             catalog: None,
             live_blueprints: None,
             starfield: Starfield::new(),
@@ -349,6 +353,7 @@ impl Shell {
                 }
                 self.reset_invitations(window, cx);
                 table_sort::reset(cx);
+                self.members_timer = None;
                 self.page = Page::Dashboard;
                 self.news = None;
                 self.tricount = None;
@@ -365,6 +370,7 @@ impl Shell {
                 cx.observe(&catalog, |_, _, cx| cx.notify()).detach();
                 let live = cx.new(|cx| {
                     blueprint_live::LiveBlueprints::new(
+                        data.clone(),
                         self.account.clone(),
                         api.clone(),
                         window,
@@ -395,9 +401,11 @@ impl Shell {
                 data.update(cx, |data, cx| data.visit(Some(View::Dashboard), cx));
                 self.corporation = Some(data);
             }
-            let folder = self.account.read(cx).watched_folder();
+            let session = self.account.read(cx);
+            let folder = session.game_folder();
+            let detect = session.detect_blueprints();
             if let Some(live) = &self.live_blueprints {
-                live.update(cx, |live, cx| live.watch(folder, cx));
+                live.update(cx, |live, cx| live.watch(folder, detect, cx));
             }
         } else {
             if self.page.has_sheet() && self.corporation.is_some() {
@@ -414,6 +422,7 @@ impl Shell {
             self.hangar_member = None;
             self.planning = None;
             self.catalog = None;
+            self.members_timer = None;
             self.live_blueprints = None;
             image_cache::clear(cx);
         }
@@ -433,6 +442,27 @@ impl Shell {
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
         self.page = page;
+        self.members_timer = (page == Page::Members).then(|| {
+            let executor = cx.background_executor().clone();
+            cx.spawn(async move |shell, cx| {
+                loop {
+                    executor.timer(std::time::Duration::from_secs(60)).await;
+                    if shell
+                        .update(cx, |this, cx| {
+                            if this.page == Page::Members
+                                && let Some(data) = &this.corporation
+                            {
+                                data.update(cx, |data, cx| data.load(true, cx));
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        });
         if page == Page::Planning
             && let Some(planning) = &self.planning
         {

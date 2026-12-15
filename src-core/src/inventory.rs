@@ -37,7 +37,8 @@ static NOTICE: LazyLock<Regex> = LazyLock::new(|| {
 static ECHO: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r#"<UpdateNotificationItem>|^<[^>]+>\s+".*" \[\d+\]\s*$"#).unwrap()
 });
-static HUD_TAG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)</?EM\d+>").unwrap());
+pub(crate) static HUD_TAG: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)</?EM\d+>").unwrap());
 static EQUIPMENT_PREFIX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)^\[(?:([A-Z]+)-)?S\d+(?:-([A-Z]))?\]\s+").unwrap());
 static BLUEPRINT_SUFFIX: LazyLock<Regex> =
@@ -211,7 +212,7 @@ fn catalog_from_pages(
     Ok(catalog)
 }
 
-fn wiki_client() -> Result<Client, reqwest::Error> {
+pub(crate) fn wiki_client() -> Result<Client, reqwest::Error> {
     Client::builder()
         .timeout(Duration::from_secs(5))
         .user_agent("OrgaBlueprint/2.0")
@@ -485,7 +486,7 @@ fn localized_key(name: &str) -> String {
     recipe_key(EQUIPMENT_PREFIX.replace(name, "").as_ref()).replace('-', "")
 }
 
-fn notification_text_pattern(text: &str) -> String {
+pub(crate) fn notification_text_pattern(text: &str) -> String {
     let mut output = String::new();
     let mut start = 0;
     let mut whitespace = false;
@@ -570,7 +571,7 @@ pub(crate) fn for_each_ini_file_entry(
     Ok(())
 }
 
-fn push_notification_template(raw_value: &str, templates: &mut Templates) {
+pub(crate) fn push_notification_template(raw_value: &str, templates: &mut Templates) {
     let cleaned = HUD_TAG.replace_all(raw_value, "");
     if let Some(slot) = PLACEHOLDER.find(&cleaned) {
         let prefix = cleaned[..slot.start()].trim_start();

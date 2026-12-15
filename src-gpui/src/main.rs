@@ -25,6 +25,7 @@ mod image_cache;
 mod intro;
 mod market;
 mod members;
+mod navigation;
 #[cfg(all(test, windows))]
 mod navigation_test;
 mod news;
@@ -96,37 +97,8 @@ impl Page {
     // La page reste déclarée pour conserver son titre et son implémentation.
     const REFINERY_ENABLED: bool = false;
 
-    const DOCK: [(Self, &'static str, &'static str); 12] = [
-        (Self::Hangar, "Mon hangar", "\u{e80f}"),
-        (Self::Dashboard, "Tableau de bord", "\u{e9d9}"),
-        (Self::Members, "Membres", "\u{e716}"),
-        (Self::Fleet, "Flotte", "\u{e709}"),
-        (Self::Planning, "Planning", "\u{e787}"),
-        (Self::Tricount, "Tricount", "\u{e8c7}"),
-        (Self::Refinery, "Fonderie", "\u{e90f}"),
-        (Self::Stock, "Stockage", "\u{e7b8}"),
-        (Self::News, "News", "\u{e8a1}"),
-        (Self::Salvage, "Salvage", "\u{e895}"),
-        (Self::Blueprints, "Blueprints", "\u{e8a5}"),
-        (Self::Settings, "Paramètres", "\u{e713}"),
-    ];
-
     fn is_available(self) -> bool {
         self != Self::Refinery || Self::REFINERY_ENABLED
-    }
-
-    fn dock_entries() -> impl Iterator<Item = (Self, &'static str, &'static str)> {
-        Self::DOCK
-            .into_iter()
-            .filter(|(page, _, _)| page.is_available())
-    }
-
-    fn title(self) -> &'static str {
-        Self::DOCK
-            .iter()
-            .find(|(page, _, _)| *page == self)
-            .unwrap()
-            .1
     }
 
     fn has_sheet(self) -> bool {
@@ -569,103 +541,6 @@ impl Shell {
         }
         cx.notify();
     }
-
-    fn dock(&self, rail: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
-        let expanded = rail > px(theme::COMPACT_RAIL);
-        let accent = self.account.read(cx).accent().color();
-        div()
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .h_full()
-            .w(rail)
-            .bg(rgb(0x0e1723))
-            .border_r_1()
-            .border_color(rgba(theme::BORDER))
-            .px_2()
-            .py_3()
-            .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .h(px(48.))
-                    .mb_2()
-                    .child(
-                        div()
-                            .font_family("Orbitron")
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(accent))
-                            .text_size(px(18.))
-                            .child(if expanded { "CORPO" } else { "CM" }),
-                    )
-                    .when(expanded, |brand| brand.child(heading("Manager").text_sm())),
-            )
-            .children(
-                Page::dock_entries()
-                    .enumerate()
-                    .map(|(index, (page, label, icon))| {
-                        let active = self.page == page;
-                        div()
-                            .flex()
-                            .flex_col()
-                            .when(page == Page::Settings, |item| item.mt_auto())
-                            .when(
-                                matches!(page, Page::Members | Page::Stock | Page::Settings),
-                                |item| item.border_t_1().border_color(rgba(theme::BORDER)).pt_1(),
-                            )
-                            .child(
-                                Button::new(("dock", index))
-                                    .ghost()
-                                    .accessibility_label(label)
-                                    .when(!expanded, |button| button.tooltip(label))
-                                    .h(px(40.))
-                                    .w_full()
-                                    .px_1()
-                                    .rounded(px(9.))
-                                    .when(active, |button| button.bg(rgba((accent << 8) | 0x22)))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.navigate(page, window, cx)
-                                    }))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap_2()
-                                            .w(px(if expanded { 166. } else { 28. }))
-                                            .text_color(rgb(if active { accent } else { TEXT }))
-                                            .child(
-                                                div()
-                                                    .w(px(28.))
-                                                    .text_center()
-                                                    .font_family("Segoe MDL2 Assets")
-                                                    .text_size(px(17.))
-                                                    .child(icon),
-                                            )
-                                            .when(expanded, |row| {
-                                                row.child(
-                                                    div()
-                                                        .text_sm()
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .child(label),
-                                                )
-                                            })
-                                            .when(active && expanded, |row| {
-                                                row.child(
-                                                    div()
-                                                        .ml_auto()
-                                                        .size(px(5.))
-                                                        .rounded_full()
-                                                        .bg(rgb(accent)),
-                                                )
-                                            }),
-                                    ),
-                            )
-                    }),
-            )
-    }
 }
 
 impl Render for Shell {
@@ -885,7 +760,7 @@ fn main() {
         unsafe { std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "true") };
     }
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(navigation::AppAssets)
         .run(|cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);

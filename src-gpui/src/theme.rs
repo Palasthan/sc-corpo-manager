@@ -207,7 +207,7 @@ pub const COMPACT_RAIL: f32 = 64.;
 
 pub fn navigation_width(viewport: Pixels) -> Pixels {
     if viewport >= px(1240.) {
-        px(202.)
+        px(220.)
     } else {
         px(COMPACT_RAIL)
     }

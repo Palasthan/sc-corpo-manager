@@ -61,7 +61,7 @@ fn renders_every_tab_with_an_authenticated_session() {
     let finished = Arc::new(AtomicBool::new(false));
     let completed = finished.clone();
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(super::navigation::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             Theme::change(ThemeMode::Dark, None, cx);
@@ -187,7 +187,7 @@ fn startup_invitations_defer_retry_and_follow_the_authenticated_session() {
         Duration::from_secs(30),
     );
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(super::navigation::AppAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
             let mut shell = None;

@@ -286,6 +286,7 @@ impl Salvage {
         };
         row()
             .id(format!("salvage-session-{id}"))
+            .hover(|row| row.bg(rgba(0xffffff09)))
             .when(draft.is_none(), |row| {
                 row.cursor_pointer()
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -385,7 +386,11 @@ impl Render for Salvage {
                 "Total récolté (RMC + CM)",
                 format!(
                     "{} SCU",
-                    quantity(sessions.iter().map(|s| s.rmc_scu + s.cm_scu).sum())
+                    quantity(
+                        sessions
+                            .iter()
+                            .fold(0.0, |total, s| total + (s.rmc_scu + s.cm_scu))
+                    )
                 ),
             ),
             (
@@ -479,6 +484,7 @@ impl Render for Salvage {
                     .gap_0()
                     .child(
                         row()
+                            .bg(rgb(crate::theme::TABLE_HEAD))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(HEADING))
                             .children(

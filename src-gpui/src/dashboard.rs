@@ -58,10 +58,32 @@ impl Shell {
         } else {
             "Aucune opération planifiée."
         };
+        let open_planning =
+            move |this: &mut Shell, window: &mut Window, cx: &mut Context<Shell>| {
+                this.navigate(Page::Planning, window, cx);
+                if let (Some(start), Some(planning)) = (next_start, &this.planning) {
+                    planning.update(cx, |planning, cx| planning.show_week_of(start, cx));
+                }
+            };
         let statistics = [
-            (member_label, members.map(<[_]>::len)),
-            ("Vaisseaux".into(), ships.map(<[_]>::len)),
-            ("Opérations à venir".into(), upcoming.as_ref().map(Vec::len)),
+            (
+                member_label,
+                members.map(<[_]>::len),
+                Page::Members,
+                0x71e0c2,
+            ),
+            (
+                "Vaisseaux".into(),
+                ships.map(<[_]>::len),
+                Page::Fleet,
+                0x83baff,
+            ),
+            (
+                "Opérations à venir".into(),
+                upcoming.as_ref().map(Vec::len),
+                Page::Planning,
+                0xc0a5ff,
+            ),
         ];
         div()
             .id("dashboard-scroll")
@@ -77,9 +99,7 @@ impl Shell {
                     .justify_between()
                     .items_center()
                     .gap_2()
-                    .child(muted(format!(
-                        "Bonjour {display_name} — vue d’ensemble de la corporation."
-                    )))
+                    .child(heading(format!("Bonjour, {display_name}")).text_size(px(19.)))
                     .child(
                         Button::new("dashboard-refresh")
                             .ghost()
@@ -103,17 +123,38 @@ impl Shell {
                 div()
                     .flex()
                     .gap_3()
-                    .children(statistics.map(|(label, count)| {
+                    .children(statistics.map(|(label, count, page, tint)| {
                         card()
                             .flex_1()
                             .gap_1()
                             .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(muted(label))
+                                    .child(
+                                        Button::new(("dashboard-stat", page as usize))
+                                            .ghost()
+                                            .label("↗")
+                                            .accessibility_label(format!("Ouvrir {}", page.title()))
+                                            .tooltip(page.title())
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if page == Page::Planning {
+                                                    open_planning(this, window, cx);
+                                                } else {
+                                                    this.navigate(page, window, cx);
+                                                }
+                                            })),
+                                    ),
+                            )
+                            .child(
                                 heading(
                                     count.map_or_else(|| "—".to_owned(), |value| value.to_string()),
                                 )
-                                .text_size(px(24.0)),
+                                .text_color(rgb(tint))
+                                .text_size(px(30.)),
                             )
-                            .child(muted(label))
                     })),
             )
             .child(
@@ -122,13 +163,7 @@ impl Shell {
                         "Prochaine opération",
                         "Ouvrir le planning",
                         cx,
-                        move |this, window, cx| {
-                            this.navigate(Page::Planning, window, cx);
-                            if let (Some(start), Some(planning)) = (next_start, &this.planning) {
-                                planning
-                                    .update(cx, |planning, cx| planning.show_week_of(start, cx));
-                            }
-                        },
+                        open_planning,
                     ))
                     .child(if let Some(operation) = next {
                         let start = operation
@@ -241,7 +276,7 @@ fn section_header(
         .items_center()
         .justify_between()
         .gap_2()
-        .child(heading(title))
+        .child(heading(title).text_size(px(17.)))
         .child(
             Button::new(title)
                 .ghost()

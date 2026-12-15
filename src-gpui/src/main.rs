@@ -97,18 +97,18 @@ impl Page {
     const REFINERY_ENABLED: bool = false;
 
     const DOCK: [(Self, &'static str, &'static str); 12] = [
-        (Self::Hangar, "Mon hangar", "⌂"),
-        (Self::Dashboard, "Tableau de bord", "◈"),
-        (Self::Members, "Membres", "◉"),
-        (Self::Fleet, "Flotte", "▲"),
-        (Self::Planning, "Planning", "▦"),
-        (Self::Tricount, "Tricount", "¤"),
-        (Self::Refinery, "Fonderie", "⚒"),
-        (Self::Stock, "Stockage", "▤"),
-        (Self::News, "News", "✧"),
-        (Self::Salvage, "Salvage", "♻"),
-        (Self::Blueprints, "Blueprints", "⌬"),
-        (Self::Settings, "Paramètres", "⚙"),
+        (Self::Hangar, "Mon hangar", "\u{e80f}"),
+        (Self::Dashboard, "Tableau de bord", "\u{e9d9}"),
+        (Self::Members, "Membres", "\u{e716}"),
+        (Self::Fleet, "Flotte", "\u{e709}"),
+        (Self::Planning, "Planning", "\u{e787}"),
+        (Self::Tricount, "Tricount", "\u{e8c7}"),
+        (Self::Refinery, "Fonderie", "\u{e90f}"),
+        (Self::Stock, "Stockage", "\u{e7b8}"),
+        (Self::News, "News", "\u{e8a1}"),
+        (Self::Salvage, "Salvage", "\u{e895}"),
+        (Self::Blueprints, "Blueprints", "\u{e8a5}"),
+        (Self::Settings, "Paramètres", "\u{e713}"),
     ];
 
     fn is_available(self) -> bool {
@@ -163,7 +163,6 @@ struct Shell {
     release_notes: updates::ReleaseNotesState,
     page: Page,
     focused: FocusHandle,
-    hovered: Option<usize>,
     account: Entity<Connection>,
     corporation: Option<Entity<Corporation>>,
     fleet: Option<Entity<Fleet>>,
@@ -186,7 +185,14 @@ impl Shell {
         let focused = cx.focus_handle();
         focused.focus(window, cx);
         let account = cx.new(|cx| Connection::new(window, cx));
-        cx.observe_in(&account, window, |shell, _, window, cx| {
+        let mut accent = account.read(cx).accent();
+        theme::style_controls(accent, cx);
+        cx.observe_in(&account, window, move |shell, account, window, cx| {
+            let next = account.read(cx).accent();
+            if accent != next {
+                accent = next;
+                theme::style_controls(next, cx);
+            }
             shell.sync_account(window, cx);
         })
         .detach();
@@ -221,7 +227,6 @@ impl Shell {
             release_notes: updates::ReleaseNotesState::Idle,
             page: Page::Dashboard,
             focused,
-            hovered: None,
             account,
             corporation: None,
             fleet: None,
@@ -565,84 +570,93 @@ impl Shell {
         cx.notify();
     }
 
-    fn dock(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn dock(&self, rail: Pixels, cx: &mut Context<Self>) -> impl IntoElement {
+        let expanded = rail > px(theme::COMPACT_RAIL);
         let accent = self.account.read(cx).accent().color();
         div()
             .flex()
-            .items_center()
+            .flex_col()
+            .flex_shrink_0()
+            .h_full()
+            .w(rail)
+            .bg(rgb(0x0e1723))
+            .border_r_1()
+            .border_color(rgba(theme::BORDER))
+            .px_2()
+            .py_3()
             .gap_1()
-            .px_3()
-            .py_2()
-            .rounded(px(24.0))
-            .border_1()
-            .border_color(rgba(0xaadcff4d))
-            .bg(rgba(0x101c37e6))
-            .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .h(px(48.))
+                    .mb_2()
+                    .child(
+                        div()
+                            .font_family("Orbitron")
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(accent))
+                            .text_size(px(18.))
+                            .child(if expanded { "CORPO" } else { "CM" }),
+                    )
+                    .when(expanded, |brand| brand.child(heading("Manager").text_sm())),
+            )
             .children(
                 Page::dock_entries()
                     .enumerate()
                     .map(|(index, (page, label, icon))| {
                         let active = self.page == page;
-                        let distance = self.hovered.map(|hovered| hovered.abs_diff(index));
-                        let icon_size = match distance {
-                            Some(0) => 29.0,
-                            Some(1) => 23.0,
-                            _ => 19.0,
-                        };
                         div()
-                            .id(("dock-hover", index))
-                            .on_hover(cx.listener(move |this, entered, _, cx| {
-                                if *entered {
-                                    this.hovered = Some(index);
-                                } else if this.hovered == Some(index) {
-                                    this.hovered = None;
-                                }
-                                cx.notify();
-                            }))
+                            .flex()
+                            .flex_col()
+                            .when(page == Page::Settings, |item| item.mt_auto())
+                            .when(
+                                matches!(page, Page::Members | Page::Stock | Page::Settings),
+                                |item| item.border_t_1().border_color(rgba(theme::BORDER)).pt_1(),
+                            )
                             .child(
                                 Button::new(("dock", index))
                                     .ghost()
                                     .accessibility_label(label)
-                                    .tooltip(label)
-                                    .h(px(57.0))
-                                    .px(px(8.0))
-                                    .rounded(px(15.0))
-                                    .when(active, |button| button.bg(rgba((accent << 8) | 0x29)))
+                                    .when(!expanded, |button| button.tooltip(label))
+                                    .h(px(40.))
+                                    .w_full()
+                                    .px_1()
+                                    .rounded(px(9.))
+                                    .when(active, |button| button.bg(rgba((accent << 8) | 0x22)))
                                     .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.navigate(page, window, cx);
+                                        this.navigate(page, window, cx)
                                     }))
                                     .child(
                                         div()
-                                            .relative()
                                             .flex()
-                                            .flex_col()
                                             .items_center()
-                                            .justify_center()
-                                            .min_w(px(28.0))
-                                            .h_full()
-                                            .gap(px(1.0))
-                                            .text_color(rgb(if active { HEADING } else { TEXT }))
+                                            .gap_2()
+                                            .w(px(if expanded { 166. } else { 28. }))
+                                            .text_color(rgb(if active { accent } else { TEXT }))
                                             .child(
                                                 div()
-                                                    .h(px(29.0))
-                                                    .line_height(px(29.0))
-                                                    .text_size(px(icon_size))
-                                                    .font_family("Segoe UI Symbol")
+                                                    .w(px(28.))
+                                                    .text_center()
+                                                    .font_family("Segoe MDL2 Assets")
+                                                    .text_size(px(17.))
                                                     .child(icon),
                                             )
-                                            .child(
-                                                div()
-                                                    .text_size(px(10.0))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .child(label.to_uppercase()),
-                                            )
-                                            .when(active, |item| {
-                                                item.child(
+                                            .when(expanded, |row| {
+                                                row.child(
                                                     div()
-                                                        .absolute()
-                                                        .bottom(px(2.0))
-                                                        .w(px(16.0))
-                                                        .h(px(2.0))
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(label),
+                                                )
+                                            })
+                                            .when(active && expanded, |row| {
+                                                row.child(
+                                                    div()
+                                                        .ml_auto()
+                                                        .size(px(5.))
                                                         .rounded_full()
                                                         .bg(rgb(accent)),
                                                 )
@@ -675,7 +689,8 @@ impl Render for Shell {
             .relative()
             .size_full()
             .overflow_hidden()
-            .font_family("Rajdhani")
+            .font_family("Segoe UI")
+            .text_size(px(14.))
             .text_color(rgb(TEXT))
             .bg(rgb(BACKGROUND))
             .child(self.starfield.render(window));
@@ -688,16 +703,17 @@ impl Render for Shell {
             root.child(div().relative().size_full().child(self.account.clone()))
         })
         .when_some(member, |root, member| {
-            root.child(self.workspace(member, window.viewport_size().width, cx))
-                .child(
-                    div()
-                        .absolute()
-                        .bottom(px(18.0))
-                        .w_full()
-                        .flex()
-                        .justify_center()
-                        .child(self.dock(cx)),
-                )
+            let width = window.viewport_size().width;
+            let rail = theme::navigation_width(width);
+            let available = theme::workspace_width(width);
+            root.child(
+                div()
+                    .relative()
+                    .flex()
+                    .size_full()
+                    .child(self.dock(rail, cx))
+                    .child(self.workspace(member, available, theme::workspace_padding(width), cx)),
+            )
         })
         .when_some(self.live_blueprints.clone(), |root, live| {
             root.child(deferred(live).with_priority(12))
@@ -711,6 +727,7 @@ impl Shell {
         &self,
         member: backend::Member,
         width: Pixels,
+        padding: Pixels,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let display_name = member.display_name.clone();
@@ -777,25 +794,61 @@ impl Shell {
             .flex()
             .flex_col()
             .gap_4()
-            .mx_auto()
-            .size_full()
-            .max_w(px(1200.0))
-            .px(px(36.0))
-            .pt(px(30.0))
-            .pb(px(110.0))
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .px(padding)
+            .py_4()
             .child(
                 div()
                     .flex()
                     .justify_between()
                     .items_center()
                     .gap_3()
-                    .child(heading(self.page.title()).text_size(px(30.0)))
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div().w(px(4.)).h(px(25.)).rounded_full().bg(rgb(self
+                                    .account
+                                    .read(cx)
+                                    .accent()
+                                    .color())),
+                            )
+                            .child(heading(self.page.title()).text_size(px(24.))),
+                    )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().text_color(rgb(MUTED)).child(display_name))
+                            .child(
+                                div()
+                                    .size(px(30.))
+                                    .rounded_full()
+                                    .flex()
+                                    .justify_center()
+                                    .items_center()
+                                    .bg(rgb(0x243447))
+                                    .text_color(rgb(HEADING))
+                                    .child(
+                                        display_name
+                                            .chars()
+                                            .take(1)
+                                            .collect::<String>()
+                                            .to_uppercase(),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(230.))
+                                    .truncate()
+                                    .text_color(rgb(MUTED))
+                                    .child(display_name),
+                            )
                             .child(
                                 Button::new("sign-out")
                                     .ghost()
@@ -809,12 +862,6 @@ impl Shell {
                                     })),
                             ),
                     ),
-            )
-            .child(
-                div()
-                    .w(px(72.0))
-                    .h(px(2.0))
-                    .bg(rgb(self.account.read(cx).accent().color())),
             )
             .child(content)
     }

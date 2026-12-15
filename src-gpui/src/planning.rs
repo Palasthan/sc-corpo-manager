@@ -431,7 +431,7 @@ impl Render for Planning {
             .account
             .upgrade()
             .map_or(0x35c8ff, |account| account.read(cx).accent().color());
-        let narrow = window.viewport_size().width < px(1100.0);
+        let narrow = crate::theme::workspace_width(window.viewport_size().width) < px(980.);
         div()
             .id("planning-scroll")
             .flex()
@@ -482,6 +482,8 @@ impl Render for Planning {
                     .child(
                         Button::new("week-current")
                             .ghost()
+                            .bg(rgba((accent << 8) | 0x22))
+                            .text_color(rgb(accent))
                             .label("Cette semaine")
                             .disabled(data.saving)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -518,7 +520,7 @@ impl Render for Planning {
                         card()
                             .id(("planning-day", offset as usize))
                             .min_w_0()
-                            .min_h(px(150.0))
+                            .min_h(px(if narrow { 70. } else { 124. }))
                             .p_2()
                             .gap_2()
                             .when(!narrow, |column| column.flex_1())
@@ -607,7 +609,9 @@ impl Render for Planning {
                             } else {
                                 Button::new("add-week-event")
                                     .ghost()
-                                    .label("+")
+                                    .label("+ Ajouter")
+                                    .text_color(rgb(accent))
+                                    .bg(rgba((accent << 8) | 0x10))
                                     .accessibility_label(format!(
                                         "Ajouter un événement · {}",
                                         day_label(day)

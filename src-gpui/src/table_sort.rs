@@ -110,6 +110,13 @@ fn header_with<V: 'static>(
                 .flex()
                 .items_center()
                 .gap_1()
+                .text_size(px(13.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(if active.is_some() {
+                    crate::theme::HEADING
+                } else {
+                    crate::theme::MUTED
+                }))
                 .child(div().min_w_0().truncate().child(label))
                 .child(div().flex_shrink_0().text_xs().child(arrow)),
         )

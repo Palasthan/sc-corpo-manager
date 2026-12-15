@@ -39,7 +39,7 @@ pub(crate) fn confirm(
         dialog
             .bg(rgba(CARD | 0xff))
             .border_color(rgba(BORDER))
-            .font_family("Rajdhani")
+            .font_family("Segoe UI")
             .text_color(rgb(TEXT))
             .title(heading(title.clone()))
             .overlay_closable(false)

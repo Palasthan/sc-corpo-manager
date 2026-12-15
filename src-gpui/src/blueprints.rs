@@ -14,7 +14,7 @@ use crate::{
     connection::Connection,
     corporation::Corporation,
     dashboard::{data_error, muted},
-    theme::{BORDER, HEADING, MUTED, TEXT, card, heading},
+    theme::{BORDER, HEADING, MUTED, card, heading},
 };
 use gpui_kit::{
     base::Disableable,
@@ -876,47 +876,12 @@ impl Render for Catalog {
                         .map(|(tab, id, label)| {
                             let active = self.tab == tab;
                             let highlight_import = tab == Tab::Import && !active;
-                            Button::new(id)
-                                .ghost()
-                                .accessibility_label(label)
-                                .toggled(active)
-                                .h(px(36.0))
-                                .px_3()
-                                .py_0()
-                                .rounded(px(15.0))
-                                .when(active, |button| button.bg(rgba((accent << 8) | 0x29)))
+                            crate::theme::tab(id, label, active, accent)
                                 .when(highlight_import, |button| {
                                     button
-                                        .bg(rgba((import_accent << 8) | 0x29))
-                                        .border_1()
+                                        .bg(rgba((import_accent << 8) | 0x20))
                                         .border_color(rgba((import_accent << 8) | 0x99))
                                 })
-                                .child(
-                                    div()
-                                        .relative()
-                                        .flex()
-                                        .flex_col()
-                                        .items_center()
-                                        .justify_center()
-                                        .h_full()
-                                        .text_color(rgb(if active || highlight_import {
-                                            HEADING
-                                        } else {
-                                            TEXT
-                                        }))
-                                        .child(label)
-                                        .when(active, |item| {
-                                            item.child(
-                                                div()
-                                                    .absolute()
-                                                    .bottom(px(2.0))
-                                                    .w(px(16.0))
-                                                    .h(px(2.0))
-                                                    .rounded_full()
-                                                    .bg(rgb(accent)),
-                                            )
-                                        }),
-                                )
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.select_tab(tab, window, cx)
                                 }))

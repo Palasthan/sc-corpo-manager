@@ -828,7 +828,7 @@ impl Render for Tricount {
                     .p_0()
                     .gap_0()
                     .child(
-                        row()
+                        row().bg(rgb(crate::theme::TABLE_HEAD))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(HEADING))
                             .children(
@@ -1007,8 +1007,8 @@ fn stat(label: &'static str, amount: String, color: u32) -> Div {
         .flex_1()
         .min_w_0()
         .gap_1()
-        .child(heading(amount).text_size(px(23.0)).text_color(rgb(color)))
-        .child(muted(label))
+        .child(muted(label).text_sm())
+        .child(heading(amount).text_size(px(21.)).text_color(rgb(color)))
 }
 
 fn line(label: String, amount: String, color: u32) -> Div {

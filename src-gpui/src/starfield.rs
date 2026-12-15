@@ -174,7 +174,7 @@ impl Star {
         } else {
             unit_sample(random.hash_one((index, pass)))
         };
-        let alpha = 0.2 + 0.8 * (self.phase + self.twinkle * elapsed).sin().abs();
+        let alpha = 0.08 + 0.36 * (self.phase + self.twinkle * elapsed).sin().abs();
         let radius = px(self.radius);
         let center = bounds.origin + point(bounds.size.width * x, px(y));
         let bounds = Bounds::new(

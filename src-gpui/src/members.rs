@@ -159,6 +159,7 @@ impl Shell {
                     .overflow_hidden()
                     .child(
                         row()
+                            .bg(rgb(crate::theme::TABLE_HEAD))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(HEADING))
                             .child(name_cell(table_sort::header(
@@ -216,6 +217,7 @@ fn member_row(member: &Member, now: Timestamp, shared: bool) -> Div {
     let dot = presence_color(&member.presence_at, now);
     let date = since(&member.presence_at, now);
     row()
+        .hover(|row| row.bg(rgba(0xffffff09)))
         .child(
             name_cell("")
                 .flex()

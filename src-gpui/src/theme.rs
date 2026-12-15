@@ -4,12 +4,12 @@ use corpo_core::storage::{read_json, write_json};
 use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
-pub const BACKGROUND: u32 = 0x04070f;
-pub const CARD: u32 = 0x0d162aab;
-pub const BORDER: u32 = 0x5aaaff29;
-pub const TEXT: u32 = 0xb8c7e0;
-pub const HEADING: u32 = 0xeaf3ff;
-pub const MUTED: u32 = 0x8296ba;
+pub const BACKGROUND: u32 = 0x090f18;
+pub const CARD: u32 = 0x141e2bf5;
+pub const BORDER: u32 = 0xa3c4e42e;
+pub const TEXT: u32 = 0xd3deeb;
+pub const HEADING: u32 = 0xf5f9ff;
+pub const MUTED: u32 = 0x9dafc5;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -46,9 +46,9 @@ impl Accent {
 
     pub fn color(self) -> u32 {
         match self {
-            Self::Cyan => 0x35c8ff,
+            Self::Cyan => 0x51d8e6,
             Self::Amber => 0xffb020,
-            Self::Violet => 0x7c5cff,
+            Self::Violet => 0xae95ff,
             Self::Green => 0x3ddc97,
             Self::Pink => 0xff5da2,
             Self::Red => 0xff5d6c,
@@ -115,12 +115,80 @@ pub fn load_fonts(cx: &App) -> Result<()> {
         .add_fonts(fonts.into_iter().map(Cow::Borrowed).collect())
 }
 
+pub fn style_controls(accent: Accent, cx: &mut App) {
+    use gpui_kit::component::theme::Theme;
+    Theme::update(cx, |theme| {
+        theme.font_family = "Segoe UI".into();
+        theme.radius = px(8.);
+        let colors = &mut theme.colors;
+        colors.background = rgb(0x101925).into();
+        colors.foreground = rgb(TEXT).into();
+        colors.muted_foreground = rgb(MUTED).into();
+        colors.border = rgb(0x304052).into();
+        colors.input = rgb(0x415469).into();
+        colors.popover = rgb(0x192534).into();
+        colors.popover_foreground = rgb(HEADING).into();
+        colors.secondary = rgb(0x243447).into();
+        colors.secondary_hover = rgb(0x30465c).into();
+        colors.secondary_active = rgb(0x384f68).into();
+        colors.secondary_foreground = rgb(HEADING).into();
+        colors.primary = rgb(accent.color()).into();
+        colors.ring = colors.primary;
+        colors.primary_foreground = rgb(BACKGROUND).into();
+        colors.primary_hover = colors.primary;
+        colors.primary_hover.l += 0.07;
+        colors.primary_active = colors.primary;
+        colors.primary_active.l -= 0.05;
+        colors.button_primary = colors.primary;
+        colors.button_primary_foreground = colors.primary_foreground;
+        colors.button_primary_hover = colors.primary_hover;
+        colors.button_primary_active = colors.primary_active;
+    });
+}
+
 pub fn heading(label: impl Into<SharedString>) -> Div {
     div()
-        .font_family("Orbitron")
-        .font_weight(FontWeight::BOLD)
+        .font_family("Segoe UI")
+        .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(HEADING))
         .child(label.into())
+}
+
+pub const TABLE_HEAD: u32 = 0x1e2d40;
+
+pub fn tab(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    accent: u32,
+) -> gpui_kit::component::button::Button {
+    use gpui_kit::{
+        component::button::{Button, ButtonVariants},
+        prelude::FluentBuilder,
+    };
+    Button::new(id)
+        .ghost()
+        .accessibility_label(label)
+        .toggled(active)
+        .h(px(36.))
+        .px_3()
+        .py_0()
+        .rounded(px(9.))
+        .border_1()
+        .border_color(rgba(BORDER))
+        .bg(rgba(CARD))
+        .when(active, |button| {
+            button
+                .bg(rgba((accent << 8) | 0x22))
+                .border_color(rgba((accent << 8) | 0x70))
+        })
+        .child(
+            div()
+                .text_sm()
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(if active { accent } else { TEXT }))
+                .child(label),
+        )
 }
 
 pub fn card() -> Div {
@@ -129,16 +197,38 @@ pub fn card() -> Div {
         .flex_col()
         .gap_3()
         .p_4()
-        .rounded_lg()
+        .rounded(px(14.))
         .border_1()
         .border_color(rgba(BORDER))
         .bg(rgba(CARD))
 }
 
+pub const COMPACT_RAIL: f32 = 64.;
+
+pub fn navigation_width(viewport: Pixels) -> Pixels {
+    if viewport >= px(1240.) {
+        px(202.)
+    } else {
+        px(COMPACT_RAIL)
+    }
+}
+
+pub fn workspace_padding(viewport: Pixels) -> Pixels {
+    if viewport - navigation_width(viewport) < px(1050.) {
+        px(14.)
+    } else {
+        px(24.)
+    }
+}
+
+pub fn workspace_width(viewport: Pixels) -> Pixels {
+    viewport - navigation_width(viewport) - workspace_padding(viewport) * 2.
+}
+
 pub fn panel_columns(width: Pixels, panels: impl IntoIterator<Item = Div>) -> Div {
     let column = || div().flex().flex_col().min_w_0().gap_3();
     let panels = panels.into_iter().map(|panel| panel.flex_shrink_0());
-    if width < px(1050.0) {
+    if width < px(980.) {
         return column().flex_shrink_0().children(panels);
     }
 

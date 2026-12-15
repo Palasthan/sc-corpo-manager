@@ -1,8 +1,4 @@
-use gpui_kit::{
-    component::button::{Button, ButtonVariants},
-    prelude::FluentBuilder,
-    *,
-};
+use gpui_kit::*;
 
 use crate::{
     backend::Member,
@@ -11,7 +7,6 @@ use crate::{
     corporation::{Corporation, View},
     stock::Stock,
     stock_locations::LocationCatalog,
-    theme::{HEADING, TEXT},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -112,37 +107,8 @@ impl Render for StockWorkspace {
                     ]
                     .map(|(tab, id, label)| {
                         let active = self.tab == tab;
-                        Button::new(id)
-                            .ghost()
-                            .accessibility_label(label)
-                            .toggled(active)
-                            .h(px(36.0))
-                            .px_3()
-                            .py_0()
-                            .rounded(px(15.0))
-                            .when(active, |button| button.bg(rgba((accent << 8) | 0x29)))
-                            .child(
-                                div()
-                                    .relative()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .h_full()
-                                    .text_color(rgb(if active { HEADING } else { TEXT }))
-                                    .child(label)
-                                    .when(active, |item| {
-                                        item.child(
-                                            div()
-                                                .absolute()
-                                                .bottom(px(2.0))
-                                                .w(px(16.0))
-                                                .h(px(2.0))
-                                                .rounded_full()
-                                                .bg(rgb(accent)),
-                                        )
-                                    }),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                        crate::theme::tab(id, label, active, accent).on_click(cx.listener(
+                            move |this, _, window, cx| {
                                 if this.tab != tab {
                                     this.tab = tab;
                                     let view = this.view();
@@ -150,7 +116,8 @@ impl Render for StockWorkspace {
                                     this.on_visit(window, cx);
                                     cx.notify();
                                 }
-                            }))
+                            },
+                        ))
                     }),
                 ),
             )

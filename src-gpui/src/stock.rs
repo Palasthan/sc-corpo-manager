@@ -230,10 +230,8 @@ impl Stock {
             }
             Err(error) => (Vec::new(), Some(error)),
         };
-        let query = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Rechercher une marchandise, un membre ou un lieu…")
-        });
+        let query =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Marchandise, membre, lieu…"));
         let relocate = LocationPicker::new(&locations, LocationSeed::Empty, window, cx);
         let query_subscription = cx.subscribe(&query, |_, _, event, cx| {
             if matches!(event, InputEvent::Change) {
@@ -1489,6 +1487,8 @@ impl Render for Stock {
                             .ghost()
                             .label(label)
                             .toggled(self.tab == tab)
+                            .when(self.tab == tab, |button| button.bg(rgb(crate::theme::TABLE_HEAD))
+                                .border_1().border_color(rgba(BORDER)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.tab = tab;
                                 cx.notify();
@@ -1541,7 +1541,7 @@ impl Render for Stock {
             })
             .when(!groups.is_empty(), |view| {
                 view.child(panel_columns(
-                    window.viewport_size().width,
+                    crate::theme::workspace_width(window.viewport_size().width),
                     groups.iter().map(|group| self.group_card(group, &pending_rows, locked, cx)),
                 ))
             })

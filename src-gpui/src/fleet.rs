@@ -427,6 +427,7 @@ impl Fleet {
         let button_ship = ship.clone();
         row()
             .id(format!("fleet-row-{id}"))
+            .hover(|row| row.bg(rgba(0xffffff09)))
             .cursor_pointer()
             .on_click(move |_, window, cx| ship_detail::open(&row_ship, window, cx))
             .child(
@@ -589,7 +590,7 @@ impl Render for Fleet {
             .flex_1()
             .min_h_0()
             .gap_3()
-            .child(muted(format!("{} vaisseau(x) enregistré(s).", ships.len())))
+            .child(muted(format!("Vaisseaux enregistrés · {}", ships.len())))
             .child(
                 Input::new(&self.search)
                     .w_full()
@@ -638,6 +639,7 @@ impl Render for Fleet {
                     .overflow_hidden()
                     .child(
                         row()
+                            .bg(rgb(crate::theme::TABLE_HEAD))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(HEADING))
                             .children(

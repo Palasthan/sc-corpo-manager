@@ -695,7 +695,7 @@ impl Render for Refinery {
             .when(running.is_empty(), |view| view.child(muted(jobs_message)))
             .when(!running.is_empty(), |view| {
                 view.child(panel_columns(
-                    window.viewport_size().width,
+                    crate::theme::workspace_width(window.viewport_size().width),
                     running
                         .iter()
                         .map(|(job, draft)| self.running_card(job, *draft, now, busy, cx)),

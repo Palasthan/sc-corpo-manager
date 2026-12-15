@@ -348,11 +348,37 @@ impl Connection {
             .items_center()
             .child(
                 card()
-                    .w(px(420.0))
-                    .p_6()
-                    .child(heading("Corpo Manager").text_size(px(25.0)))
+                    .w(px(448.))
+                    .p_8()
+                    .gap_4()
+                    .shadow_lg()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .size(px(44.))
+                                    .rounded(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(rgb(self.accent().color()))
+                                    .text_color(rgb(crate::theme::BACKGROUND))
+                                    .font_family("Orbitron")
+                                    .font_weight(FontWeight::BOLD)
+                                    .child("CM"),
+                            )
+                            .child(heading("Corpo Manager").text_size(px(25.))),
+                    )
+                    .child(
+                        div()
+                            .text_color(rgb(MUTED))
+                            .child("Accède à l’espace partagé de ta corporation."),
+                    )
                     .when(!self.preferences.endpoint.is_empty(), |form| {
-                        form.child("Jeton membre")
+                        form.child(heading("Jeton membre").text_sm())
                             .child(
                                 Input::new(&self.token_input)
                                     .accessibility_id("account.token")

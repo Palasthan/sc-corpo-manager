@@ -18,6 +18,28 @@ use crate::{
     theme::{self, Preferences},
 };
 
+#[cfg(windows)]
+fn request_accessibility_tree(window: &gpui_kit::Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{OBJID_CLIENT, PostMessageW, WM_GETOBJECT};
+
+    let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).unwrap().as_raw()
+    else {
+        unreachable!()
+    };
+    // AccessKit only builds the tree after a Windows accessibility request.
+    // Queue it for this test window, outside GPUI's current render/update pass.
+    let queued = unsafe {
+        PostMessageW(
+            handle.hwnd.get() as _,
+            WM_GETOBJECT,
+            0,
+            OBJID_CLIENT as isize,
+        )
+    };
+    assert_ne!(queued, 0);
+}
+
 #[test]
 #[ignore = "requires the Windows desktop and a temporary LOCALAPPDATA directory"]
 fn renders_every_tab_with_an_authenticated_session() {
@@ -47,6 +69,8 @@ fn renders_every_tab_with_an_authenticated_session() {
             let mut shell = None;
             let (window, _) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 let view = cx.new(|cx| Shell::new(window, cx));
+                #[cfg(windows)]
+                request_accessibility_tree(window);
                 shell = Some(view.clone());
                 view
             })
@@ -56,12 +80,27 @@ fn renders_every_tab_with_an_authenticated_session() {
             account.update(cx, |account, cx| {
                 account.install_test_session(api, member, cx)
             });
+            // Close the native window before AccessKit's thread-local state is dropped.
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
             let executor = cx.background_executor().clone();
             cx.spawn(async move |cx| {
-                for (page, label, _) in Page::dock_entries() {
+                let pages = Page::dock_entries().map(|(page, _, _)| page).chain([
+                    Page::Dashboard,
+                    Page::Fleet,
+                    Page::Dashboard,
+                ]);
+                for page in pages {
+                    let label = page.title();
                     executor.timer(Duration::from_millis(250)).await;
                     cx.update(|cx| {
                         cx.update_window(window, |_, window, cx| {
+                            #[cfg(windows)]
+                            assert!(window.is_a11y_active(), "Accessibility inactive on {label}");
                             shell.update(cx, |shell, cx| {
                                 assert!(shell.corporation.is_some(), "Lost the session on {label}");
                                 if page == Page::Hangar {
@@ -107,7 +146,8 @@ fn renders_every_tab_with_an_authenticated_session() {
                             .is_some()
                     );
                     completed.store(true, Ordering::Relaxed);
-                    cx.quit();
+                    cx.update_window(window, |_, window, _| window.remove_window())
+                        .unwrap();
                 });
             })
             .detach();

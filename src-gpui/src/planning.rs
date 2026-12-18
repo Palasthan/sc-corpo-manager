@@ -133,12 +133,7 @@ impl Planning {
             return;
         }
         let client = api.clone();
-        let task = cx.background_spawn(async move {
-            let result =
-                client.call(serde_json::json!({"action":"message_counts","operations":ids}))?;
-            serde_json::from_value::<HashMap<String, usize>>(result.item)
-                .map_err(|_| ApiError::Backend("Compteurs de discussion indisponibles.".into()))
-        });
+        let task = cx.background_spawn(async move { client.message_counts(&ids) });
         cx.spawn(async move |view, cx| {
             let result = task.await;
             let _ = view.update(cx, |this, cx| {

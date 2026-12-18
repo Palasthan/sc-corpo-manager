@@ -1,0 +1,23 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "corpo-manager-api",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-01-01",
+  "vars": {
+    "CORPO_ID": "default"
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "CORPO_DB",
+        "class_name": "CorpoDatabase"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["CorpoDatabase"]
+    }
+  ]
+}

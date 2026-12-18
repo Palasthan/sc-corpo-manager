@@ -3,78 +3,44 @@
 Corpo Manager est une application de bureau native pour gérer une corporation Star Citizen,
 sa flotte, ses opérations et ses activités partagées.
 
-Le backend est un **Google Apps Script** déployé en web app, qui stocke tout dans un Google Sheet
-(gratuit, aucune carte bancaire). L'app s'y connecte par HTTP.
+Le backend est une API REST **Cloudflare Workers + Durable Object (SQLite)** (gratuit, sans carte bancaire). L'app s'y connecte par HTTPS (`Authorization: Bearer`).
 
 ## Stack
 
 | Partie | Tech |
 |---|---|
 | Application de bureau | Rust et GPUI |
-| Backend / données | Google Apps Script + Google Sheet (gratuit) |
+| Backend / données | Cloudflare Workers (Hono + TypeScript) + Durable Object SQLite (gratuit) |
 
 ## Mise en place
 
-### 1. Préparer le déploiement Apps Script de Corpo Manager
+### 1. Déployer le backend Cloudflare (`server/`)
 
-Sur une copie de test du classeur Corpo Manager, ouvre **Extensions → Apps Script** et
-reporte les trois fichiers de [`google-sheet/`](google-sheet/) dans le même projet.
+Le guide détaillé de mise en place, migration depuis Google Sheets et administration quotidienne se trouve dans [`audit/specs`](audit/specs/creation-backend.md) (et la spécification technique complète dans [`audit/specs`](audit/specs/migration-backend.md)).
 
-| Fichier | Rôle |
-|---|---|
-| [`Code.gs`](google-sheet/Code.gs) | Point d’entrée HTTP et actions Corpo Manager |
-| [`BlueprintCatalog.gs`](google-sheet/BlueprintCatalog.gs) | Import depuis l’application et maintenance du catalogue partagé |
-| [`CorpoConfig.gs`](google-sheet/CorpoConfig.gs) | Accès au classeur et gestion des jetons membres |
+En résumé depuis `server/` (Node.js LTS requis) :
 
-Dans un projet existant, remplace les scripts par ces versions et retire l’ancien
-`ImportBlueprints.gs`. Le projet doit définir un seul `doPost` et un seul `onOpen`.
-Si `skyse.gs` contient d’anciennes définitions de Corpo Manager, retire-les aussi.
-Dans **Déclencheurs**, retire les éventuels déclencheurs installés pour `onEdit` ou
-`updateRefineriesList`.
+```powershell
+cd server
+npm install
+npx wrangler login
+npx wrangler secret put ADMIN_API_KEY
+npm run deploy
+```
 
-Dans **Paramètres du projet → Propriétés du script**, configure ou conserve :
+Pour développer et tester en local :
 
-- `ORGABLUEPRINT_SPREADSHEET_ID` avec l’identifiant du classeur de ce déploiement.
-- `ORGABLUEPRINT_MEMBERS` avec le registre des empreintes et des pseudos RSI des membres.
-  Sur un nouveau déploiement, initialise la propriété avec `{"version":1,"hashes":{}}`.
+```powershell
+npm --prefix server run typecheck
+npm --prefix server test
+npm --prefix server run dev
+```
 
-Si le catalogue est à créer ou à convertir, exécute `setupBlueprintCatalog` dans l’éditeur.
-Exécute ensuite `verifyBlueprintImportSetup` pour vérifier le catalogue. Le script Corpo Manager
-initialise l’onglet `corpo` au premier accès aux données. Après validation sur la copie de test,
-publie une **nouvelle version du déploiement existant** pour
-conserver son URL `/exec`. Utilise l’exécution sous le compte du propriétaire et l’accès
-**Tout le monde** si le compte le permet.
-
-#### Migrer les quantités de Stockage
-
-Teste la procédure sur une copie du classeur et vérifie que
-`ORGABLUEPRINT_SPREADSHEET_ID` pointe sur cette copie. Lors de la bascule en production,
-sauvegarde le classeur et interromps les écritures Stockage de l’ancien déploiement.
-
-1. Dans l’éditeur Apps Script, exécute `previewStockQuantityMigration`. Le journal
-   affiche les comptes par unité, les identifiants absents du Wiki qui restent en
-   SCU et les lots à examiner. La valeur de l’ancien champ `scu` est reprise
-   telle quelle dans `qty`.
-2. Pour chaque lot à examiner, confirme sa quantité et son unité dans la
-   propriété de script `CORPO_STOCK_MIGRATION_OVERRIDES`. Le format est
-   `{"id_du_lot":{"qty":0.125,"unit":"scu"}}`. Relance l’aperçu après chaque
-   modification de cette propriété.
-3. Après avoir vérifié un aperçu sans exception, exécute `applyStockQuantityMigration`.
-   Si les lots concernés ou les corrections ont changé depuis l’aperçu, refais-le.
-   Une nouvelle exécution après une migration réussie ne réécrit aucune ligne.
-4. Publie le nouveau déploiement à la même URL `/exec` et reprends les écritures
-   avec les clients mis à jour.
-
-#### Convertir les jetons déjà distribués
-
-Publie d’abord une nouvelle version avec `CorpoConfig.gs`, en conservant
-l’URL `/exec`. Dans l’éditeur Apps Script, sélectionne ensuite `migrateMemberTokensToHashes`
-et clique sur **Exécuter**. Cette fonction remplace la propriété par le registre d’empreintes.
-Elle peut être exécutée plusieurs fois. Les membres continuent d’utiliser leur jeton habituel.
+Pour migrer un ancien classeur Google Sheets, utilise [`server/scripts/export-apps-script.gs`](server/scripts/export-apps-script.gs) puis importe le JSON via `POST /v1/admin/import`. Les anciens scripts Apps Script restent archivés dans [`google-sheet/`](google-sheet/) le temps de la bascule.
 
 #### Ajouter, remplacer ou révoquer un jeton
 
-Génère un jeton et son empreinte dans PowerShell :
+Génère un jeton et son empreinte dans PowerShell, puis enregistre l’empreinte via `/v1/admin/tokens` :
 
 ```powershell
 $random = [Security.Cryptography.RandomNumberGenerator]::Create()
@@ -90,9 +56,7 @@ $token
 $fingerprint
 ```
 
-Remets `$token` en privé au membre. Dans `ORGABLUEPRINT_MEMBERS`, ajoute `$fingerprint`
-comme clé dans l’objet `hashes`, avec le pseudo RSI comme valeur. Supprime l’empreinte
-pour révoquer un accès. Pour remplacer un jeton, associe la nouvelle empreinte au même pseudo.
+Remets `$token` en privé au membre. Ajoute `$fingerprint` avec `POST /v1/admin/tokens` (`{ "hash": "...", "handle": "PseudoRSI" }`) ou révoque-le avec `DELETE /v1/admin/tokens/<fingerprint>`.
 
 ### 2. Compiler et lancer sous Windows
 
@@ -106,8 +70,8 @@ WebView2 est utilisé pour les fiches 3D RSI.
   et son dossier compagnon `ocr/`. Le premier build télécharge les dépendances Rust et Python.
   L’installateur Windows inclut le moteur OCR et ses modèles.
 
-Au premier lancement, clique sur **Configurer Apps Script**, teste et enregistre l’URL HTTPS
-`/exec` du déploiement. **Tester la connexion** affiche **Corpo Manager API v3**.
+Au premier lancement, clique sur **Configurer le serveur**, teste et enregistre l’URL HTTPS
+du Worker Cloudflare (ex. `https://corpo-manager-api.<sous-domaine>.workers.dev`). **Tester la connexion** affiche **Corpo Manager API v4**.
 Connecte-toi avec ton jeton membre. Les réglages de connexion et la couleur d’accent sont
 mémorisés dans `%LOCALAPPDATA%\CorpoManagerGPUI\preferences.json`. Un jeton déjà mémorisé
 pour la même URL peut être restauré.
@@ -209,14 +173,16 @@ Ces identifiants préservent les liens avec la flotte, les opérations et les d�
 |---|---|
 | `src-gpui/` | Application de bureau, interface GPUI et exécutable Windows |
 | `src-core/` | Stockage, jetons et analyse des journaux du jeu, avec ressources embarquées |
-| `google-sheet/` | API Apps Script, catalogue et tests du déploiement |
+| `server/` | Backend REST v4 Cloudflare Workers (Hono + TypeScript + Durable Object SQLite) |
+| `google-sheet/` | Ancien backend Apps Script conservé le temps de la bascule |
 
 ### Vérifications locales
 
 ```powershell
+npm --prefix server run typecheck
+npm --prefix server test
 cargo test --locked --manifest-path src-gpui/Cargo.toml
 cargo test --manifest-path src-core/Cargo.toml
-node --test google-sheet/deployment.test.mjs
 ```
 
 ## Jetons et diagnostic

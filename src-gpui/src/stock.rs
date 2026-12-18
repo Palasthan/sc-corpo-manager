@@ -1691,25 +1691,26 @@ mod tests {
         let mut corrected = historical.clone();
         corrected["qty"] = json!(100.0);
         let (api, server) = fixture(vec![
-            json!({"ok": true, "member": profile}),
-            json!({"ok": true, "items": [historical]}),
-            json!({"ok": false, "error": "Action inconnue"}),
-            saved_lot("lot-1", "Orison", "Note historique"),
-            saved_lot("lot-2", "Orison", ""),
-            saved_lot("lot-3", "Area18", ""),
-            json!({"ok": true, "items": [
+            profile,
+            json!([historical]),
+            json!({"results": [
+                {"requestId": "__echo__", "ok": true, "item": saved_lot("lot-1", "Orison", "Note historique")["item"]},
+                {"requestId": "__echo__", "ok": true, "item": saved_lot("lot-2", "Orison", "")["item"]},
+                {"requestId": "__echo__", "ok": true, "item": saved_lot("lot-3", "Area18", "")["item"]},
+            ]}),
+            json!([
                 saved_lot("lot-1", "Orison", "Note historique")["item"],
                 saved_lot("lot-2", "Orison", "")["item"],
                 saved_lot("lot-3", "Area18", "")["item"],
                 historical
-            ]}),
-            json!({"ok": true, "item": {"rows": [corrected], "removed": []}}),
-            json!({"ok": true, "items": [
+            ]),
+            json!({"rows": [corrected], "removed": []}),
+            json!([
                 saved_lot("lot-1", "Orison", "Note historique")["item"],
                 saved_lot("lot-2", "Orison", "")["item"],
                 saved_lot("lot-3", "Area18", "")["item"],
                 corrected
-            ]}),
+            ]),
         ]);
         let member = api.member().map_err(|error| error.message()).unwrap();
         let finished = Rc::new(std::cell::Cell::new(false));
@@ -1835,21 +1836,23 @@ mod tests {
             });
         assert!(finished.get());
         let calls = server.join().unwrap();
-        assert_eq!(calls[2]["action"], "stock_deposit_many");
-        assert_eq!(calls[3]["data"]["location"], "Orison");
-        assert_eq!(calls[3]["data"]["quality"], serde_json::Value::Null);
-        assert_eq!(calls[4]["data"]["location"], "Orison");
-        assert_eq!(calls[4]["data"]["quality"], 0.0);
-        assert_eq!(calls[3]["data"]["qty"], 1.125);
-        assert_eq!(calls[3]["data"]["unit"], "scu");
-        assert_eq!(calls[4]["data"]["qty"], 99.0);
-        assert_eq!(calls[4]["data"]["unit"], "u");
-        assert_eq!(calls[5]["data"]["location"], "Area18");
-        assert_eq!(calls[7]["action"], "stock_edit");
-        assert_eq!(calls[7]["id"], "legacy");
-        assert_eq!(calls[7]["data"]["qty"], 100.0);
-        assert_eq!(calls[7]["data"]["unit"], "u");
-        assert_eq!(calls[7]["data"]["location"], "Everus");
+        assert_eq!(calls[2].method, "POST");
+        assert_eq!(calls[2].path, "/v1/stock/deposits");
+        let deposits = calls[2].body["deposits"].as_array().unwrap();
+        assert_eq!(deposits[0]["data"]["location"], "Orison");
+        assert_eq!(deposits[0]["data"]["quality"], serde_json::Value::Null);
+        assert_eq!(deposits[1]["data"]["location"], "Orison");
+        assert_eq!(deposits[1]["data"]["quality"], 0.0);
+        assert_eq!(deposits[0]["data"]["qty"], 1.125);
+        assert_eq!(deposits[0]["data"]["unit"], "scu");
+        assert_eq!(deposits[1]["data"]["qty"], 99.0);
+        assert_eq!(deposits[1]["data"]["unit"], "u");
+        assert_eq!(deposits[2]["data"]["location"], "Area18");
+        assert_eq!(calls[4].method, "PATCH");
+        assert_eq!(calls[4].path, "/v1/stock/legacy");
+        assert_eq!(calls[4].body["data"]["qty"], 100.0);
+        assert_eq!(calls[4].body["data"]["unit"], "u");
+        assert_eq!(calls[4].body["data"]["location"], "Everus");
     }
 
     fn enter_incomplete_batch(stock: &mut Stock, window: &mut Window, cx: &mut Context<Stock>) {

@@ -82,15 +82,12 @@ impl RefineryChange {
             Self::Create(job) => {
                 let mut payload = json!(job);
                 payload.as_object_mut().expect("job object").remove("id");
-                Ok(Some(
-                    api.save_item::<RefineryJob>("refinery", &job.id, payload, true)?
-                        .filter(|saved| saved.id == job.id)
-                        .unwrap_or(job),
-                ))
+                let saved = api.create_refinery(&job.id, payload)?;
+                Ok(Some(if saved.id == job.id { saved } else { job }))
             }
             Self::Status(id, status) => api.update_refinery_status(&id, status),
             Self::Delete(id) => {
-                api.delete("refinery", &id)?;
+                api.delete_refinery(&id)?;
                 Ok(None)
             }
         }
@@ -181,7 +178,7 @@ pub fn material_name(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::tests::fixture;
+    use crate::backend::tests::{MockResponse, fixture};
 
     #[test]
     fn refinery_keeps_the_original_deposit_and_retries_creation_with_the_same_id() {
@@ -198,10 +195,10 @@ mod tests {
         let mut done = record.clone();
         done["status"] = json!("done");
         let (api, server) = fixture(vec![
-            json!({"ok":true,"item":record.clone()}),
-            json!({"ok":true,"item":record}),
-            json!({"ok":true,"item":done}),
-            json!({"ok":true}),
+            MockResponse::status(201, record.clone()),
+            MockResponse::ok(record),
+            MockResponse::ok(done),
+            MockResponse::empty(204),
         ]);
         for _ in 0..2 {
             assert!(RefineryChange::Create(job.clone()).send(&api).is_ok());
@@ -215,11 +212,13 @@ mod tests {
         assert!(RefineryChange::Delete(job.id).send(&api).is_ok());
         let requests = server.join().unwrap();
         assert_eq!(requests[0], requests[1]);
-        assert_eq!(requests[0]["createOnly"], true);
-        assert_eq!(requests[0]["table"], "refinery");
-        assert_eq!(requests[2]["action"], "refinery_status");
-        assert_eq!(requests[2]["status"], "done");
-        assert_eq!(requests[3]["action"], "del");
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/v1/refinery");
+        assert_eq!(requests[2].method, "PATCH");
+        assert_eq!(requests[2].path, "/v1/refinery/ref_gold/status");
+        assert_eq!(requests[2].body["status"], "done");
+        assert_eq!(requests[3].method, "DELETE");
+        assert_eq!(requests[3].path, "/v1/refinery/ref_gold");
     }
 
     #[test]

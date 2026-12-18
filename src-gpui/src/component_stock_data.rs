@@ -213,17 +213,12 @@ impl ComponentChange {
     pub fn send(self, api: &Authenticated) -> Result<ComponentUpdate, ApiError> {
         match self {
             Self::Edit(deposit, revision) => {
-                let response = api.call(json!({
-                    "action": "component_stock_edit", "id": deposit.id,
-                    "expectedRevision": revision, "data": deposit,
-                }))?;
-                saved(response.item, &deposit.id)
+                let item = api.edit_component_stock(&deposit.id, revision, json!(deposit))?;
+                saved(item, &deposit.id)
             }
             Self::Delete(id, revision) => {
-                let response = api.call(json!({
-                    "action": "component_stock_delete", "id": id, "expectedRevision": revision,
-                }))?;
-                if response.removed_id.as_deref() != Some(&id) {
+                let removed = api.delete_component_stock(&id, revision)?;
+                if removed.as_deref() != Some(&id) {
                     return Err(invalid_response());
                 }
                 Ok(ComponentUpdate::Removed(id))
@@ -233,7 +228,7 @@ impl ComponentChange {
 }
 
 fn invalid_response() -> ApiError {
-    ApiError::Backend("Le classeur a renvoyé une réponse incomplète pour les composants.".into())
+    ApiError::Backend("Le serveur a renvoyé une réponse incomplète pour les composants.".into())
 }
 
 fn saved(item: Value, id: &str) -> Result<ComponentUpdate, ApiError> {
@@ -258,12 +253,13 @@ pub fn send_deposits(
     api: &Authenticated,
     deposits: Vec<ComponentDeposit>,
 ) -> Result<Vec<(String, Result<ComponentUpdate, ApiError>)>, ApiError> {
-    let response = api.call(json!({
-        "action": "component_stock_deposit_many",
-        "deposits": deposits.iter().map(|deposit| json!({"id": deposit.id, "data": deposit})).collect::<Vec<_>>(),
-    }))?;
+    let payload: Vec<_> = deposits
+        .iter()
+        .map(|deposit| json!({"id": deposit.id, "data": deposit}))
+        .collect();
+    let raw_results = api.deposit_component_stock(Value::Array(payload))?;
     let results: Vec<DepositResult> =
-        serde_json::from_value(response.results).map_err(|_| invalid_response())?;
+        serde_json::from_value(raw_results).map_err(|_| invalid_response())?;
     if results.len() != deposits.len() {
         return Err(invalid_response());
     }
@@ -365,7 +361,7 @@ mod tests {
         saved_lot["owner_id"] = json!("member-1");
         saved_lot["owner"] = json!("Ada");
         saved_lot["revision"] = json!(1);
-        let (api, server) = fixture(vec![json!({"ok": true, "results": [
+        let (api, server) = fixture(vec![json!({"results": [
             {"id": second.id, "ok": true, "item": null, "removedId": second.id},
             {"id": first.id, "ok": true, "item": saved_lot},
         ]})]);
@@ -375,8 +371,9 @@ mod tests {
         assert!(matches!(&responses[0].1, Ok(ComponentUpdate::Saved(lot)) if lot.owner == "Ada"));
         assert!(matches!(&responses[1].1, Ok(ComponentUpdate::Removed(id)) if id == "cmp_second"));
         let calls = server.join().unwrap();
-        assert_eq!(calls[0]["action"], "component_stock_deposit_many");
-        assert_eq!(calls[0]["deposits"][0]["data"]["item_uuid"], ITEM);
-        assert_eq!(calls[0]["deposits"][1]["id"], "cmp_second");
+        assert_eq!(calls[0].method, "POST");
+        assert_eq!(calls[0].path, "/v1/component-stock/deposits");
+        assert_eq!(calls[0].body["deposits"][0]["data"]["item_uuid"], ITEM);
+        assert_eq!(calls[0].body["deposits"][1]["id"], "cmp_second");
     }
 }

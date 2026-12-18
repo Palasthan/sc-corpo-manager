@@ -102,15 +102,15 @@ impl ExpenseChange {
                 data.as_object_mut()
                     .expect("expense is an object")
                     .remove("id");
-                let saved = api.save_item::<Expense>("expenses", &expense.id, data, true)?;
-                Ok(ExpenseUpdate::Created(
+                let saved = api.create_expense(&expense.id, data)?;
+                Ok(ExpenseUpdate::Created(if saved.id == expense.id {
                     saved
-                        .filter(|saved| saved.id == expense.id)
-                        .unwrap_or(expense),
-                ))
+                } else {
+                    expense
+                }))
             }
             Self::Delete(id) => {
-                api.delete("expenses", &id)?;
+                api.delete_expense(&id)?;
                 Ok(ExpenseUpdate::Deleted(id))
             }
             Self::Receive {
@@ -436,10 +436,7 @@ mod tests {
         assert!(expense.created_by.is_none());
         let mut saved_record = record;
         saved_record["created_by"] = json!("declarant");
-        let (api, server) = fixture(vec![
-            json!({"ok":true,"item":saved_record.clone()}),
-            json!({"ok":true,"item":saved_record}),
-        ]);
+        let (api, server) = fixture(vec![saved_record.clone(), saved_record]);
         for _ in 0..2 {
             let Ok(ExpenseUpdate::Created(saved)) =
                 ExpenseChange::Create(expense.clone()).send(&api)
@@ -451,14 +448,10 @@ mod tests {
         }
         let requests = server.join().unwrap();
         assert_eq!(requests[0], requests[1]);
-        assert_eq!(requests[0]["id"], "exp_test");
-        assert_eq!(requests[0]["table"], "expenses");
-        assert_eq!(requests[0]["createOnly"], true);
-        assert!(requests[0]["data"].get("id").is_none());
-        assert!(requests[0]["data"].get("created_by").is_none());
-        assert_eq!(
-            requests[0]["data"]["guest_names"]["guest:comet-x"],
-            "Comet-X"
-        );
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/v1/expenses");
+        assert_eq!(requests[0].body["id"], "exp_test");
+        assert!(requests[0].body.get("created_by").is_none());
+        assert_eq!(requests[0].body["guest_names"]["guest:comet-x"], "Comet-X");
     }
 }

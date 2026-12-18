@@ -1,13 +1,14 @@
 # Travailler sur Corpo Manager
 
-Corpo Manager est une application Windows en Rust et GPUI pour gérer une corporation Star Citizen. Elle utilise un classeur partagé via une application Web Google Apps Script. Le client exige une connexion par jeton membre.
+Corpo Manager est une application Windows en Rust et GPUI pour gérer une corporation Star Citizen. Elle utilise une API REST v4 hébergée sur Cloudflare Workers avec un Durable Object SQLite (`server/`). Le client exige une connexion par jeton membre (`Authorization: Bearer`).
 
 ## Où intervenir
 
-- [src-gpui/](src-gpui/) contient l’interface, la navigation, le client HTTP et les vues. `src/main.rs` définit le dock, `src/corporation.rs` gère les données partagées et leur cache, et `src/backend.rs` définit les échanges avec Apps Script.
+- [src-gpui/](src-gpui/) contient l’interface, la navigation, le client HTTP et les vues. `src/main.rs` définit le dock, `src/corporation.rs` gère les données partagées et leur cache, et `src/backend.rs` définit les échanges REST v4 avec le serveur.
 - [src-core/](src-core/) gère le stockage sur le poste, les jetons Windows et la lecture des journaux de Star Citizen. Les ressources embarquées sont dans `assets/globals/` et les journaux de test dans `tests/fixtures/`.
-- [google-sheet/](google-sheet/) contient les scripts du classeur et leurs tests. `Code.gs` traite les requêtes, `BlueprintCatalog.gs` gère le catalogue et `CorpoConfig.gs` fournit la configuration et l’authentification.
-- [README.md](README.md) décrit l’installation et la publication Apps Script. [HANDOFF.md](HANDOFF.md) consigne l’état du travail et les vérifications encore à faire.
+- [server/](server/) contient le backend Cloudflare Workers (Hono + TypeScript + Durable Object SQLite), le schéma SQL (`src/db/schema.ts`), les domaines métier (`src/domain/`), l’export Apps Script (`scripts/export-apps-script.gs`) et les tests Vitest (`tests/`).
+- [google-sheet/](google-sheet/) conserve temporairement les anciens scripts Apps Script le temps de la bascule.
+- [README.md](README.md) décrit l’installation et le déploiement. [specs/migration-backend.md](audit/specs/migration-backend.md) et [specs/creation-backend.md](audit/specs/creation-backend.md) documentent l’architecture et l’exploitation du backend.
 
 ## Commandes Windows
 
@@ -23,10 +24,11 @@ Le build de publication écrit dans `src-gpui/target/release/corpo-manager.exe`.
 Pour vérifier une modification, utilise les commandes qui couvrent les fichiers concernés. Les commandes Cargo directes supposent que Rust et les outils MSVC sont accessibles dans le terminal.
 
 ```powershell
+npm --prefix server run typecheck
+npm --prefix server test
 cargo fmt --manifest-path src-gpui/Cargo.toml -- --check
 cargo test --locked --manifest-path src-gpui/Cargo.toml
 cargo test --manifest-path src-core/Cargo.toml
-node --test google-sheet/deployment.test.mjs
 ```
 
 Le test de navigation GPUI marqué `ignore` s’exécute sur le bureau Windows avec un répertoire `LOCALAPPDATA` temporaire. Le test WebView2 exige aussi `GPUI_DISABLE_DIRECT_COMPOSITION=true`. Les tests d’intégration au Wiki utilisent le réseau.

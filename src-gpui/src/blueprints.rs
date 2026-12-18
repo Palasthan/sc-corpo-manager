@@ -1103,7 +1103,7 @@ mod tests {
         use super::{Catalog, Connection, Tab};
         use crate::backend::tests::fixture;
 
-        let (api, server) = fixture(Vec::new());
+        let (api, server) = fixture::<serde_json::Value>(Vec::new());
         let finished = Arc::new(AtomicBool::new(false));
         let completed = finished.clone();
         gpui_kit::application()

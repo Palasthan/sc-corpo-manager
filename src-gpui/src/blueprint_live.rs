@@ -744,13 +744,8 @@ mod tests {
             "id":"pilot-1", "shard":"pub_euw1b_1_510",
             "location":"Orison · Crusader · Stanton", "presence_at":time
         });
-        let (api, server) = fixture_with_timeout(
-            vec![
-                json!({"ok":true,"items":[member]}),
-                json!({"ok":true,"item":saved}),
-            ],
-            Duration::from_secs(20),
-        );
+        let (api, server) =
+            fixture_with_timeout(vec![json!([member]), saved], Duration::from_secs(20));
         gpui_kit::application()
             .with_assets(gpui_kit::assets::Assets)
             .run(move |cx| {
@@ -801,10 +796,11 @@ mod tests {
                 .detach();
             });
         let requests = server.join().unwrap();
-        assert_eq!(requests[1]["action"], "member_presence");
-        assert_eq!(requests[1]["presence_at"], time);
-        assert_eq!(requests[1]["location"], "Orison · Crusader · Stanton");
-        assert_eq!(requests[1]["shard"], "pub_euw1b_1_510");
+        assert_eq!(requests[1].method, "PUT");
+        assert_eq!(requests[1].path, "/v1/presence");
+        assert_eq!(requests[1].body["presence_at"], time);
+        assert_eq!(requests[1].body["location"], "Orison · Crusader · Stanton");
+        assert_eq!(requests[1].body["shard"], "pub_euw1b_1_510");
     }
 
     #[test]
@@ -812,8 +808,11 @@ mod tests {
     fn acquisitions_while_minimized_retry_and_keep_their_cards_until_dismissed() {
         let local = std::env::var_os("LOCALAPPDATA").unwrap();
         assert!(std::path::Path::new(&local).starts_with(std::env::temp_dir()));
-        let ok =
-            |added, existing| json!({"ok":true,"player":"Ada","added":added,"existing":existing});
+        let ok = |added, existing| {
+            crate::backend::tests::MockResponse::ok(
+                json!({"player":"Ada","added":added,"existing":existing}),
+            )
+        };
         let directory = tempfile::tempdir().unwrap();
         let folder = directory.path().join("LIVE");
         fs::create_dir(&folder).unwrap();
@@ -833,8 +832,13 @@ mod tests {
         .unwrap();
         let (api, server) = fixture_with_timeout(
             vec![
-                json!({"ok":false,"error":"temporary"}),
-                json!({"ok":true,"player":"Ada","added":1,"existing":0,"wishlist_removed":1}),
+                crate::backend::tests::MockResponse::status(
+                    503,
+                    json!({"error":{"code":"temporary","message":"temporary"}}),
+                ),
+                crate::backend::tests::MockResponse::ok(
+                    json!({"player":"Ada","added":1,"existing":0,"wishlist_removed":1}),
+                ),
                 ok(0, 1),
                 ok(1, 0),
             ],
@@ -925,9 +929,10 @@ mod tests {
         let requests = server.join().unwrap();
         assert_eq!(requests.len(), 4);
         for request in requests {
-            assert_eq!(request["action"], "blueprints_import");
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/v1/blueprints/import");
             assert_eq!(
-                request["blueprints"],
+                request.body["blueprints"],
                 json!([{"name":"Surveyor","category":""}])
             );
         }

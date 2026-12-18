@@ -17,9 +17,10 @@ use crate::{
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ServerMetrics {
-    script_ms: u64,
-    sheet_read_ms: u64,
-    lock_wait_ms: u64,
+    #[serde(alias = "scriptMs")]
+    server_ms: u64,
+    #[serde(alias = "sheetReadMs")]
+    db_ms: u64,
     rows_read: usize,
 }
 
@@ -112,8 +113,17 @@ impl Diagnostics {
             }
         }
         let mut panel = card()
-            .child(div().flex().justify_between().items_center().child(heading("Performances du classeur")).child(reset))
-            .child(muted(format!("{count} appels Apps Script · {errors} échecs · {hits} lectures servies par le cache")));
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(heading("Performances du serveur"))
+                    .child(reset),
+            )
+            .child(muted(format!(
+                "{count} appels API · {errors} échecs · {hits} lectures servies par le cache"
+            )));
         if !requests.is_empty() {
             let mut rows: Vec<_> = requests
                 .into_iter()
@@ -125,9 +135,8 @@ impl Diagnostics {
                     let metrics = [
                         Some(requests.len() as u64),
                         median(requests.iter().map(|(ms, _)| *ms)),
-                        median(server.iter().map(|timing| timing.script_ms)),
-                        median(server.iter().map(|timing| timing.sheet_read_ms)),
-                        median(server.iter().map(|timing| timing.lock_wait_ms)),
+                        median(server.iter().map(|timing| timing.server_ms)),
+                        median(server.iter().map(|timing| timing.db_ms)),
                         server.last().map(|timing| timing.rows_read as u64),
                     ];
                     (label, metrics)
@@ -151,21 +160,19 @@ impl Diagnostics {
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(HEADING))
                         .children(
-                            [
-                                "Action", "Appels", "HTTP", "Script", "Lecture", "Verrou", "Lignes",
-                            ]
-                            .into_iter()
-                            .enumerate()
-                            .map(|(column, label)| {
-                                cell(table_sort::header(cx, Table::Diagnostics, column, label))
-                            }),
+                            ["Route", "Appels", "HTTP", "Serveur", "SQLite", "Lignes"]
+                                .into_iter()
+                                .enumerate()
+                                .map(|(column, label)| {
+                                    cell(table_sort::header(cx, Table::Diagnostics, column, label))
+                                }),
                         ),
                 )
                 .children(rows.into_iter().map(|(label, metrics)| {
                     row()
                         .child(cell(label))
                         .children(metrics.into_iter().enumerate().map(|(index, value)| {
-                            let label = if (1..=4).contains(&index) {
+                            let label = if (1..=3).contains(&index) {
                                 duration_label(value)
                             } else {
                                 value.map_or_else(|| "—".into(), |number| number.to_string())

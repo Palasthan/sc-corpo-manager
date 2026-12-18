@@ -57,3 +57,18 @@ htmlcov/
 *.vscode/
 *Thumbs.db
 *Desktop.ini
+
+#Node
+*node_modules/
+*package-lock.json
+
+# Cloudflare Wrangler / backend local & export files
+.dev.vars
+.dev.vars.*
+.wrangler/
+*.tsbuildinfo
+corpo-export.json
+corpo-export-*.json
+corpo-backup.json
+corpo-backup-*.json
+

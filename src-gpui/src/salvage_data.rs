@@ -193,60 +193,41 @@ impl SalvageChange {
 
     pub fn send(self, api: &Authenticated) -> Result<Option<SalvageSession>, ApiError> {
         match self {
-            Self::Create(session) => Ok(Some(
-                api.save_item::<SalvageSession>("salvage", &session.id, session.payload(), true)?
-                    .filter(|saved| saved.id == session.id)
-                    .unwrap_or(session),
-            )),
+            Self::Create(session) => {
+                let saved = api.create_salvage(&session.id, session.payload())?;
+                Ok(Some(if saved.id == session.id {
+                    saved
+                } else {
+                    session
+                }))
+            }
             Self::Edit(session) => {
                 let mut data = session.payload();
                 data.as_object_mut()
                     .expect("session object")
                     .remove("status");
-                update(
-                    api,
-                    json!({"action": "salvage_update", "id": session.id, "data": data}),
-                )
+                api.patch_salvage(&session.id, data)
             }
-            Self::Status(id, status) => update(
-                api,
-                json!({"action": "salvage_update", "id": id, "data": {"status": status}}),
-            ),
+            Self::Status(id, status) => api.patch_salvage(&id, json!({ "status": status })),
             Self::Close {
                 id,
                 revision,
                 seller_id,
             } => {
-                let saved = update(
-                    api,
-                    json!({"action": "salvage_close", "id": id, "revision": revision, "sellerId": seller_id}),
-                )?;
-                if !saved.as_ref().is_some_and(|session| {
-                    session.id == id && session.status == SalvageStatus::Closed
-                }) {
+                let saved = api.close_salvage(&id, &revision, &seller_id)?;
+                if saved.id != id || saved.status != SalvageStatus::Closed {
                     return Err(ApiError::Backend(
                         "La clôture n’a pas été confirmée.".into(),
                     ));
                 }
-                Ok(saved)
+                Ok(Some(saved))
             }
             Self::Delete(id) => {
-                api.delete("salvage", &id)?;
+                api.delete_salvage(&id)?;
                 Ok(None)
             }
         }
     }
-}
-
-fn update(api: &Authenticated, request: Value) -> Result<Option<SalvageSession>, ApiError> {
-    let response = api.call(request).map_err(|error| match error {
-        ApiError::UnknownAction => {
-            ApiError::Backend("Publie Code.gs à jour pour modifier une session de salvage.".into())
-        }
-        other => other,
-    })?;
-    serde_json::from_value(response.item)
-        .map_err(|_| ApiError::Backend("Réponse de salvage incomplète.".into()))
 }
 
 pub fn sale_prices() -> Result<(Option<f64>, Option<f64>), String> {
@@ -322,8 +303,7 @@ mod tests {
         let mut closed = row;
         closed["status"] = json!("Clôturé");
         closed["seller"] = json!("Aurore");
-        let (api, server) =
-            crate::backend::tests::fixture(vec![json!({"ok": true, "item": closed})]);
+        let (api, server) = crate::backend::tests::fixture(vec![closed]);
         let saved = SalvageChange::Close {
             id: open.id,
             revision: open.revision.unwrap(),
@@ -335,9 +315,9 @@ mod tests {
         .unwrap();
         assert!(saved.status == SalvageStatus::Closed);
         let calls = server.join().unwrap();
-        assert_eq!(calls[0]["action"], "salvage_close");
-        assert_eq!(calls[0]["id"], "sv_test");
-        assert_eq!(calls[0]["revision"], "reviewed");
-        assert_eq!(calls[0]["sellerId"], "pilot-1");
+        assert_eq!(calls[0].method, "POST");
+        assert_eq!(calls[0].path, "/v1/salvage/sv_test/close");
+        assert_eq!(calls[0].body["revision"], "reviewed");
+        assert_eq!(calls[0].body["sellerId"], "pilot-1");
     }
 }

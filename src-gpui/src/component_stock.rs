@@ -1089,10 +1089,7 @@ mod tests {
             .iter()
             .map(|lot| json!({"id": lot["id"], "ok": true, "item": lot}))
             .collect();
-        let (api, server) = fixture(vec![
-            json!({"ok": true, "member": profile}),
-            json!({"ok": true, "results": results}),
-        ]);
+        let (api, server) = fixture(vec![profile, json!({"results": results})]);
         let member = api.member().map_err(|error| error.message()).unwrap();
         let finished = Rc::new(std::cell::Cell::new(false));
         let completed = finished.clone();
@@ -1186,8 +1183,9 @@ mod tests {
             });
         assert!(finished.get());
         let calls = server.join().unwrap();
-        assert_eq!(calls[1]["action"], "component_stock_deposit_many");
-        let deposits = calls[1]["deposits"].as_array().unwrap();
+        assert_eq!(calls[1].method, "POST");
+        assert_eq!(calls[1].path, "/v1/component-stock/deposits");
+        let deposits = calls[1].body["deposits"].as_array().unwrap();
         assert_eq!(deposits.len(), 2);
         for (deposit, name) in deposits.iter().zip(["Cooler", "Jericho"]) {
             assert_eq!(deposit["data"]["name"], name);

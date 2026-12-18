@@ -47,15 +47,15 @@ fn renders_every_tab_with_an_authenticated_session() {
     let profile = json!({ "id": "pilot-1", "handle": "Ada", "display_name": "Ada" });
     let other = json!({ "id": "pilot-2", "handle": "Lin", "display_name": "Lin" });
     let (api, server) = fixture(vec![
-        json!({ "ok": true, "member": profile }),
-        json!({ "ok": true, "tables": {
+        profile.clone(),
+        json!({
             "members": [profile, other], "ships": [], "operations": [], "participants": []
-        } }),
+        }),
         // Hangar reads the corporation tables and the catalogue concurrently.
-        json!({ "ok": true, "tables": { "expenses": [], "refinery": [] }, "blueprints": [] }),
-        json!({ "ok": true, "tables": { "expenses": [], "refinery": [] }, "blueprints": [] }),
-        json!({ "ok": true, "items": [] }),
-        json!({ "ok": true, "items": [] }),
+        json!({ "expenses": [], "refinery": [] }),
+        json!([]),
+        json!([]),
+        json!([]),
     ]);
     let member = api.member().ok().unwrap();
     let finished = Arc::new(AtomicBool::new(false));
@@ -154,9 +154,9 @@ fn renders_every_tab_with_an_authenticated_session() {
         });
     assert!(finished.load(Ordering::Relaxed));
     let calls = server.join().unwrap();
-    assert_eq!(calls[0]["action"], "me");
-    assert_eq!(calls[4]["table"], "stock");
-    assert_eq!(calls[5]["table"], "salvage");
+    assert_eq!(calls[0].path, "/v1/me");
+    assert_eq!(calls[4].path, "/v1/stock");
+    assert_eq!(calls[5].path, "/v1/salvage");
 }
 
 #[test]
@@ -170,19 +170,26 @@ fn startup_invitations_defer_retry_and_follow_the_authenticated_session() {
 
     assert!(Preferences::load().unwrap().endpoint.is_empty());
     let member = json!({"id":"pilot", "handle":"Ada", "display_name":"Ada"});
-    let tables = json!({"ok":true, "tables":{
+    let tables = json!({
         "members":[member], "ships":[],
         "operations":[{"id":"op_test","status":"planned","start_time":"2099-01-01T10:00:00Z","title":"Sortie"}],
         "participants":[{"operation_id":"op_test","member_id":"pilot","status":"registered"}]
-    }});
+    });
     let (api, first) =
         crate::backend::tests::fixture_with_timeout(vec![tables.clone()], Duration::from_secs(30));
     let (next_api, second) = crate::backend::tests::fixture_with_timeout(
         vec![
-            tables,
-            json!({"ok":false,"error":"Connexion interrompue"}),
-            json!({"ok":true,"item":{"operation_id":"op_test","member_id":"pilot","status":"confirmed"}}),
-            json!({"ok":true,"items":[{"operation_id":"op_test","member_id":"pilot","status":"confirmed"}]}),
+            crate::backend::tests::MockResponse::ok(tables),
+            crate::backend::tests::MockResponse::status(
+                503,
+                json!({"error":{"code":"busy","message":"Connexion interrompue"}}),
+            ),
+            crate::backend::tests::MockResponse::ok(
+                json!({"conflict":false,"item":{"operation_id":"op_test","member_id":"pilot","status":"confirmed"}}),
+            ),
+            crate::backend::tests::MockResponse::ok(
+                json!([{"operation_id":"op_test","member_id":"pilot","status":"confirmed"}]),
+            ),
         ],
         Duration::from_secs(30),
     );

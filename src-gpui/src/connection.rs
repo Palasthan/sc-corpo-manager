@@ -52,7 +52,7 @@ impl Connection {
         let backend_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(preferences.endpoint.clone())
-                .placeholder("https://script.google.com/macros/s/…/exec")
+                .placeholder("https://corpo-manager-api.exemple.workers.dev")
         });
         let token_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -400,7 +400,7 @@ impl Connection {
                     })
                     .when(self.preferences.endpoint.is_empty(), |form| {
                         form.child(div().text_color(rgb(MUTED)).child(
-                            "Configure l’URL Apps Script dans les paramètres pour te connecter.",
+                            "Configure l’URL du serveur dans les paramètres pour te connecter.",
                         ))
                     })
                     .children(
@@ -412,7 +412,7 @@ impl Connection {
                     .child(
                         Button::new("configure-backend")
                             .ghost()
-                            .label("Configurer Apps Script")
+                            .label("Configurer le serveur")
                             .disabled(self.auth_busy)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.configure_backend(window, cx)
@@ -424,8 +424,8 @@ impl Connection {
     fn backend_settings(&self, cx: &mut Context<Self>) -> Div {
         card()
             .min_w_0()
-            .child(heading("Backend (Apps Script)"))
-            .child("URL du déploiement")
+            .child(heading("Serveur backend"))
+            .child("URL du serveur")
             .child(
                 Input::new(&self.backend_input)
                     .w_full()
@@ -586,7 +586,7 @@ impl Render for Connection {
                         ))
                         .child(muted("Fiches 3D · RSI Holoviewer"))
                         .child(muted(
-                            "Données partagées · Google Apps Script et Google Sheets",
+                            "Données partagées · Cloudflare Workers et SQLite",
                         )),
                 )
                 .into_any_element()

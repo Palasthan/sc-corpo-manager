@@ -206,7 +206,6 @@ fn format_grouped_integer(value: u128, negative: bool) -> String {
 }
 
 pub enum StockChange {
-    Deposit(StockLot),
     Edit(StockLot),
     Move { ids: Vec<String>, location: String },
     Delete(String),
@@ -224,20 +223,12 @@ pub fn send_stock_deposits(
     api: &Authenticated,
     lots: Vec<StockLot>,
 ) -> Result<DepositResults, ApiError> {
-    if lots.len() > 1 {
-        let deposits: Vec<_> = lots
-            .iter()
-            .map(|lot| json!({ "requestId": lot.id, "data": lot.deposit_data() }))
-            .collect();
-        match api.call(json!({ "action": "stock_deposit_many", "deposits": deposits })) {
-            Ok(response) => return decode_deposit_results(response.results, &lots),
-            Err(ApiError::UnknownAction) => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(send_individual_deposits(lots, |lot| {
-        StockChange::Deposit(lot).send(api)
-    }))
+    let deposits: Vec<_> = lots
+        .iter()
+        .map(|lot| json!({ "requestId": lot.id, "data": lot.deposit_data() }))
+        .collect();
+    let results = api.deposit_stock_many(Value::Array(deposits))?;
+    decode_deposit_results(results, &lots)
 }
 
 #[derive(Deserialize)]
@@ -274,53 +265,13 @@ fn decode_deposit_results(value: Value, lots: &[StockLot]) -> Result<DepositResu
         .collect()
 }
 
-fn send_individual_deposits(
-    lots: Vec<StockLot>,
-    mut send: impl FnMut(StockLot) -> Result<StockUpdate, ApiError>,
-) -> DepositResults {
-    let mut invalid_token = false;
-    lots.into_iter()
-        .map(|lot| {
-            let id = lot.id.clone();
-            let result = if invalid_token {
-                Err(ApiError::InvalidToken)
-            } else {
-                send(lot)
-            };
-            invalid_token = matches!(result, Err(ApiError::InvalidToken));
-            (id, result)
-        })
-        .collect()
-}
-
 impl StockChange {
     pub fn send(self, api: &Authenticated) -> Result<StockUpdate, ApiError> {
         match self {
-            Self::Deposit(lot) => {
-                let response = api.call(json!({
-                    "action": "stock_deposit", "requestId": lot.id, "data": lot.deposit_data(),
-                }))?;
-                let row: Option<StockLot> =
-                    serde_json::from_value(response.item).map_err(incomplete_stock)?;
-                deposit_update(row, response.removed_id)
-            }
-            Self::Edit(lot) => stock_change(
-                api,
-                json!({
-                    "action": "stock_edit", "id": lot.id, "expectedDeposit": lot.deposited_at,
-                    "data": lot.deposit_data(),
-                }),
-            ),
-            Self::Move { ids, location } => stock_change(
-                api,
-                json!({
-                    "action": "stock_move", "ids": ids, "location": location, "stockQuantityVersion": 1,
-                }),
-            ),
+            Self::Edit(lot) => api.edit_stock(&lot.id, &lot.deposited_at, lot.deposit_data()),
+            Self::Move { ids, location } => api.move_stock(&ids, &location),
             Self::Delete(id) => {
-                api.call(json!({
-                    "action": "del", "table": "stock", "id": id, "stockQuantityVersion": 1,
-                }))?;
+                api.delete_stock(&id)?;
                 Ok(StockUpdate {
                     rows: Vec::new(),
                     removed: vec![id],
@@ -344,16 +295,6 @@ fn deposit_update(row: Option<StockLot>, removed: Option<String>) -> Result<Stoc
     })
 }
 
-fn stock_change(api: &Authenticated, payload: Value) -> Result<StockUpdate, ApiError> {
-    let response = api.call(payload).map_err(|error| match error {
-        ApiError::UnknownAction => ApiError::Backend(
-            "Publie le Code.gs à jour pour modifier ou relocaliser les lots de stockage.".into(),
-        ),
-        other => other,
-    })?;
-    serde_json::from_value(response.item).map_err(incomplete_stock)
-}
-
 fn incomplete_stock(_: serde_json::Error) -> ApiError {
     ApiError::Backend("Réponse de stockage incomplète.".into())
 }
@@ -361,7 +302,7 @@ fn incomplete_stock(_: serde_json::Error) -> ApiError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::tests::fixture;
+    use crate::backend::tests::{MockResponse, fixture};
 
     fn lot(index: usize) -> StockLot {
         StockLot {
@@ -381,45 +322,8 @@ mod tests {
     }
 
     #[test]
-    fn stock_batch_keeps_each_request_and_stops_sending_after_token_rejection() {
-        let confirmed = |index| json!({"ok": true, "item": lot(index)});
-        let (api, server) = fixture(vec![
-            json!({"ok":false, "error":"Action inconnue"}),
-            confirmed(1),
-            json!({"ok": true}),
-            confirmed(3),
-            json!({"ok": false, "code": "invalid_token"}),
-            confirmed(2),
-        ]);
-        let results = send_stock_deposits(&api, (1..=5).map(lot).collect())
-            .ok()
-            .unwrap();
-        assert!(results[0].1.is_ok());
-        assert!(matches!(results[1].1, Err(ApiError::Backend(_))));
-        assert!(results[2].1.is_ok());
-        assert!(matches!(results[3].1, Err(ApiError::InvalidToken)));
-        assert!(matches!(results[4].1, Err(ApiError::InvalidToken)));
-        let retry = send_stock_deposits(&api, vec![lot(2)]).ok().unwrap();
-        assert!(retry[0].1.is_ok());
-
-        let calls = server.join().unwrap();
-        assert_eq!(calls[0]["action"], "stock_deposit_many");
-        assert_eq!(calls[0]["deposits"].as_array().unwrap().len(), 5);
-        for (request, index) in calls[1..].iter().zip([1, 2, 3, 4, 2]) {
-            assert_eq!(request["action"], "stock_deposit");
-            assert_eq!(request["requestId"], lot(index).id);
-            assert_eq!(request["data"]["location"], lot(index).location);
-            assert_eq!(
-                request["requestId"],
-                calls[0]["deposits"][index - 1]["requestId"]
-            );
-        }
-        assert_eq!(calls[2], calls[5]);
-    }
-
-    #[test]
     fn grouped_deposits_return_ordered_results_in_one_post() {
-        let (api, server) = fixture(vec![json!({"ok":true, "results":[
+        let (api, server) = fixture(vec![json!({"results":[
             {"requestId":lot(1).id, "ok":true, "item":lot(1)},
             {"requestId":lot(2).id, "ok":false, "error":"Dépôt invalide."},
             {"requestId":lot(3).id, "ok":true, "item":null, "removedId":"old-lot"}
@@ -433,26 +337,33 @@ mod tests {
         );
         assert_eq!(results[2].1.as_ref().ok().unwrap().removed, ["old-lot"]);
         let calls = server.join().unwrap();
-        assert_eq!(calls[0]["action"], "stock_deposit_many");
-        assert_eq!(calls[0]["deposits"][2]["requestId"], lot(3).id);
+        assert_eq!(calls[0].method, "POST");
+        assert_eq!(calls[0].path, "/v1/stock/deposits");
+        assert_eq!(calls[0].body["deposits"][2]["requestId"], lot(3).id);
     }
 
     #[test]
-    fn grouped_deposits_reject_uncorrelated_or_global_responses_without_fallback() {
+    fn grouped_deposits_reject_uncorrelated_or_global_responses() {
         let responses = [
-            json!({"ok":true, "results":[
+            MockResponse::ok(json!({"results":[
                 {"requestId":lot(1).id, "ok":true, "item":lot(1)},
                 {"requestId":lot(1).id, "ok":true, "item":lot(1)}
-            ]}),
-            json!({"ok":false, "error":"Le classeur est occupé."}),
-            json!({"ok":false, "code":"invalid_token"}),
+            ]})),
+            MockResponse::status(
+                503,
+                json!({"error":{"code":"busy","message":"Le serveur est occupé."}}),
+            ),
+            MockResponse::status(
+                401,
+                json!({"error":{"code":"invalid_token","message":"Jeton invalide."}}),
+            ),
         ];
         for (index, response) in responses.into_iter().enumerate() {
             let (api, server) = fixture(vec![response]);
             let result = send_stock_deposits(&api, vec![lot(1), lot(2)]);
             assert_eq!(matches!(result, Err(ApiError::InvalidToken)), index == 2);
             assert!(result.is_err());
-            assert_eq!(server.join().unwrap()[0]["action"], "stock_deposit_many");
+            assert_eq!(server.join().unwrap()[0].path, "/v1/stock/deposits");
         }
     }
 

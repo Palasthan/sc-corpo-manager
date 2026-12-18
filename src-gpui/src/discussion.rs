@@ -10,7 +10,6 @@ use gpui_kit::{
     *,
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
 
 use crate::{
     backend::{ApiError, Authenticated},
@@ -122,10 +121,10 @@ impl Discussion {
     }
 
     fn refresh(&mut self, older: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.request(json!({"action":"message_list","older":older}), window, cx);
+        self.request(DiscussionAction::List { older }, window, cx);
     }
 
-    fn request(&mut self, mut body: Value, window: &mut Window, cx: &mut Context<Self>) {
+    fn request(&mut self, action: DiscussionAction, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy || self.unavailable || self.confirming_delete {
             return;
         }
@@ -140,13 +139,14 @@ impl Discussion {
             return;
         }
         self.busy = true;
-        let action = body["action"].as_str().unwrap().to_owned();
-        let writing = action != "message_list";
+        let writing = !matches!(action, DiscussionAction::List { .. });
         self.writing = writing;
-        let older = body["older"] == true;
+        let older = matches!(action, DiscussionAction::List { older: true });
+        let is_send = matches!(action, DiscussionAction::Send { .. });
+        let is_edit = matches!(action, DiscussionAction::Edit { .. });
         let operation = self.operation.clone();
-        body["operation_id"] = json!(operation);
-        body["from"] = json!(self.page.messages.first().map(|m| &m.id));
+        let task_operation = operation.clone();
+        let from = self.page.messages.first().map(|m| m.id.clone());
         let api = self.api.clone();
         let client = api.clone();
         let planning = self.planning.clone();
@@ -155,9 +155,29 @@ impl Discussion {
         let task = cx.background_spawn(async move {
             #[cfg(windows)]
             let _guard = pending;
-            let response = client.call(body)?;
-            serde_json::from_value::<Page>(response.item)
-                .map_err(|_| ApiError::Backend("Réponse de discussion incomplète.".into()))
+            match action {
+                DiscussionAction::List { older } => {
+                    client.list_messages::<Page>(&task_operation, from.as_deref(), older)
+                }
+                DiscussionAction::Send { id, text } => {
+                    client.send_message::<Page>(&task_operation, &id, &text, from.as_deref(), false)
+                }
+                DiscussionAction::Edit { id, revision, text } => client.edit_message::<Page>(
+                    &task_operation,
+                    &id,
+                    revision,
+                    &text,
+                    from.as_deref(),
+                    false,
+                ),
+                DiscussionAction::Delete { id, revision } => client.delete_message::<Page>(
+                    &task_operation,
+                    &id,
+                    revision,
+                    from.as_deref(),
+                    false,
+                ),
+            }
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = task.await;
@@ -199,12 +219,12 @@ impl Discussion {
                             } else if at_bottom {
                                 this.scroll.scroll_to_bottom();
                             }
-                            if action == "message_send" {
+                            if is_send {
                                 this.pending_send = None;
                                 this.draft
                                     .update(cx, |field, cx| field.set_value("", window, cx));
                             }
-                            if action == "message_edit" {
+                            if is_edit {
                                 this.edit = None;
                             }
                             if writing || this.edit.is_none() {
@@ -214,8 +234,7 @@ impl Discussion {
                         Err(ApiError::UnknownAction) => {
                             this.unavailable = true;
                             this.error = Some(
-                                "Mets à jour le déploiement Apps Script pour ouvrir la discussion."
-                                    .into(),
+                                "Mets à jour le serveur backend pour ouvrir la discussion.".into(),
                             );
                         }
                         Err(error) => this.error = Some(error.message()),
@@ -241,8 +260,12 @@ impl Discussion {
             cx.notify();
             return;
         }
-        let body = if let Some((message, _)) = self.edit.as_ref().filter(|_| editing) {
-            json!({"action":"message_edit","id":message.id,"revision":message.revision,"text":text})
+        let action = if let Some((message, _)) = self.edit.as_ref().filter(|_| editing) {
+            DiscussionAction::Edit {
+                id: message.id.clone(),
+                revision: message.revision,
+                text,
+            }
         } else {
             let (id, previous) = self
                 .pending_send
@@ -251,9 +274,12 @@ impl Discussion {
                 *id = format!("msg_{}", uuid::Uuid::new_v4());
                 *previous = text.clone();
             }
-            json!({"action":"message_send","id":id,"text":text})
+            DiscussionAction::Send {
+                id: id.clone(),
+                text,
+            }
         };
-        self.request(body, window, cx);
+        self.request(action, window, cx);
     }
 
     fn delete(&mut self, message: &Message, window: &mut Window, cx: &mut Context<Self>) {
@@ -265,20 +291,42 @@ impl Discussion {
             Some(&message.text),
             confirmation::Action::Delete,
         );
-        let body = json!({"action":"message_delete","id":message.id,"revision":message.revision});
+        let action = DiscussionAction::Delete {
+            id: message.id.clone(),
+            revision: message.revision,
+        };
         cx.spawn_in(window, async move |view, cx| {
             let confirmed = answer.recv().await.is_ok();
             let _ = cx.update(|window, cx| {
                 let _ = view.update(cx, |this, cx| {
                     this.confirming_delete = false;
                     if confirmed {
-                        this.request(body, window, cx);
+                        this.request(action, window, cx);
                     }
                 });
             });
         })
         .detach();
     }
+}
+
+enum DiscussionAction {
+    List {
+        older: bool,
+    },
+    Send {
+        id: String,
+        text: String,
+    },
+    Edit {
+        id: String,
+        revision: u64,
+        text: String,
+    },
+    Delete {
+        id: String,
+        revision: u64,
+    },
 }
 
 impl Render for Discussion {
@@ -455,22 +503,31 @@ impl Render for Discussion {
 #[cfg(all(test, windows))]
 mod tests {
     use super::{Connection, Discussion, Duration, Planning};
-    use crate::{backend::tests::fixture_with_timeout, corporation::Corporation};
+    use crate::{
+        backend::tests::{MockResponse, fixture_with_timeout},
+        corporation::Corporation,
+    };
     use gpui_kit::{AppContext, WindowOptions};
     use serde_json::json;
 
     #[test]
     #[ignore = "requires the Windows desktop and a temporary LOCALAPPDATA directory"]
     fn discussion_keeps_failed_draft_and_reuses_send_id() {
-        let empty = json!({"ok":true,"item":{"count":0,"older":false,"messages":[]}});
+        let empty = json!({"count":0,"older":false,"messages":[]});
         let message = json!({"id":"example","author":"pilot","name":"Ada","text":"Rendez-vous à Orison",
             "created_at":"2030-01-02T18:00:00Z","revision":1});
         let (api, server) = fixture_with_timeout(
             vec![
-                empty,
-                json!({"ok":false,"code":"busy"}),
-                json!({"ok":true,"item":{"count":1,"older":false,"messages":[message]}}),
-                json!({"ok":false,"error":"Action inconnue"}),
+                MockResponse::ok(empty),
+                MockResponse::status(
+                    503,
+                    json!({"error":{"code":"busy","message":"Le serveur est occupé."}}),
+                ),
+                MockResponse::status(201, json!({"count":1,"older":false,"messages":[message]})),
+                MockResponse::status(
+                    404,
+                    json!({"error":{"code":"not_found","message":"Route introuvable."}}),
+                ),
             ],
             Duration::from_secs(15),
         );
@@ -561,9 +618,11 @@ mod tests {
                 .detach();
             });
         let calls = server.join().unwrap();
-        assert_eq!(calls[0]["action"], "message_list");
-        assert_eq!(calls[1]["action"], "message_send");
+        assert_eq!(calls[0].method, "GET");
+        assert_eq!(calls[0].path, "/v1/operations/op_a/messages");
+        assert_eq!(calls[1].method, "POST");
+        assert_eq!(calls[1].path, "/v1/operations/op_a/messages");
         assert_eq!(calls[1], calls[2]);
-        assert_eq!(calls[3]["from"], "example");
+        assert_eq!(calls[3].path, "/v1/operations/op_a/messages?from=example");
     }
 }

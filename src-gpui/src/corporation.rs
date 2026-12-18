@@ -1011,7 +1011,7 @@ impl ShipChange {
     ) -> Result<Option<Ship>, ApiError> {
         match self {
             Self::Create(ship) => {
-                let saved = api.save_ship(
+                let saved = api.create_ship(
                     &ship.id,
                     json!({
                         "name": ship.name, "model": ship.model, "manufacturer": ship.manufacturer,
@@ -1019,20 +1019,22 @@ impl ShipChange {
                         "category": ship.category, "capacity_scu": ship.capacity_scu,
                         "pledge": ship.pledge, "created_at": ship.created_at,
                     }),
-                    true,
                 )?;
-                Ok(Some(saved.unwrap_or(ship)))
+                Ok(Some(if saved.id == ship.id { saved } else { ship }))
             }
             Self::SetPledge { id, pledge } => {
                 if let Some(ship) = &mut previous {
                     ship.pledge = pledge;
                 }
-                Ok(api
-                    .save_ship(&id, json!({ "pledge": pledge }), false)?
-                    .or(previous))
+                let saved = api.patch_ship(&id, json!({ "pledge": pledge }))?;
+                Ok(Some(if saved.id == id {
+                    saved
+                } else {
+                    previous.unwrap_or(saved)
+                }))
             }
             Self::Delete(id) => {
-                api.delete("ships", &id)?;
+                api.delete_ship(&id)?;
                 Ok(None)
             }
         }
@@ -1188,17 +1190,22 @@ impl OperationChange {
                 description,
                 start,
             } => {
-                api.call(
-                    json!({ "action": "operation_create", "id": id, "invitees": invitees,
-                    "data": { "title": title, "location": location, "description": description,
-                        "start_time": start.to_string() } }),
+                api.create_operation(
+                    &id,
+                    &invitees,
+                    json!({
+                        "title": title, "location": location, "description": description,
+                        "start_time": start.to_string(),
+                    }),
                 )?;
             }
-            Self::Edit { id, fields } => api.upsert("operations", Some(&id), json!(fields))?,
-            Self::SetStatus { id, status } => {
-                api.upsert("operations", Some(&id), json!({ "status": status }))?
+            Self::Edit { id, fields } => {
+                api.patch_operation(&id, json!(fields))?;
             }
-            Self::Delete { id } => api.delete("operations", &id)?,
+            Self::SetStatus { id, status } => {
+                api.patch_operation(&id, json!({ "status": status }))?;
+            }
+            Self::Delete { id } => api.delete_operation(&id)?,
             Self::Participation {
                 id,
                 member,
@@ -1206,16 +1213,11 @@ impl OperationChange {
                 status,
             } => {
                 let member = member.unwrap_or_else(|| member_id.to_owned());
-                let response = api.call(
-                    json!({ "action": "participation_change", "operation_id": id,
-                    "member_id": member, "expected": expected, "status": status }),
-                )?;
-                let item = serde_json::from_value(response.item)
-                    .map_err(|_| ApiError::Backend("Réponse de participation invalide.".into()))?;
+                let response = api.change_participation(&id, &member, expected, status)?;
                 return Ok(Some(ParticipationUpdate {
                     operation: id,
                     member,
-                    item,
+                    item: response.item,
                     conflict: response.conflict,
                 }));
             }
@@ -1305,7 +1307,7 @@ mod tests {
         Operation, OperationChange, OperationStatus, ParticipationStatus, Rows, Ship, ShipChange,
         Table, View, owner_names, parse_time, participation_summary, read_tables,
     };
-    use crate::backend::tests::fixture;
+    use crate::backend::tests::{MockResponse, fixture};
     use crate::expenses::{ExpenseChange, ExpenseUpdate};
 
     #[test]
@@ -1331,21 +1333,18 @@ mod tests {
     #[test]
     fn dashboard_reads_in_one_batch_and_matches_the_next_operation() {
         let (api, server) = fixture(vec![json!({
-            "ok": true,
-            "tables": {
-                "members": [
-                    {"id":"two","handle":"Z","display_name":"Zoé","status":"away"},
-                    {"id":"one","handle":"E","display_name":"Élodie","status":"active"},
-                ],
-                "ships": [{"id":"sh-1","model":"Aurora","owner_id":"one","status":"flyable"}],
-                "operations": [
-                    {"id":"past","title":"Past","start_time":"2025-12-31T21:00:00Z","status":"done"},
-                    {"id":"later","title":"Later","start_time":"2026-01-01T23:30:00-02:00","status":"planned"},
-                    {"id":"cancelled","title":"Cancelled","start_time":"2026-01-01T09:00:00Z","status":"cancelled"},
-                    {"id":"next","title":"Next","start_time":"2026-01-02T00:30:00+02:00","status":"planned"},
-                ],
-                "participants": [{"operation_id":"next"}, {"operation_id":"past"}],
-            }
+            "members": [
+                {"id":"two","handle":"Z","display_name":"Zoé","status":"away"},
+                {"id":"one","handle":"E","display_name":"Élodie","status":"active"},
+            ],
+            "ships": [{"id":"sh-1","model":"Aurora","owner_id":"one","status":"flyable"}],
+            "operations": [
+                {"id":"past","title":"Past","start_time":"2025-12-31T21:00:00Z","status":"done"},
+                {"id":"later","title":"Later","start_time":"2026-01-01T23:30:00-02:00","status":"planned"},
+                {"id":"cancelled","title":"Cancelled","start_time":"2026-01-01T09:00:00Z","status":"cancelled"},
+                {"id":"next","title":"Next","start_time":"2026-01-02T00:30:00+02:00","status":"planned"},
+            ],
+            "participants": [{"operation_id":"next"}, {"operation_id":"past"}],
         })]);
         let rows = read_tables(&api, View::Dashboard.tables()).ok().unwrap();
         let [
@@ -1377,26 +1376,29 @@ mod tests {
             "0 confirmé · 0 peut-être · 1 invité"
         );
         let requests = server.join().unwrap();
-        assert_eq!(requests[0]["action"], "list_many");
+        assert_eq!(requests[0].method, "GET");
         assert_eq!(
-            requests[0]["tables"],
-            json!(["members", "ships", "operations", "participants"])
+            requests[0].path,
+            "/v1/bootstrap?resources=members,ships,operations,participants"
         );
     }
 
     #[test]
     fn missing_batch_action_falls_back_to_individual_reads() {
         let (api, server) = fixture(vec![
-            json!({"ok":false,"error":"Action inconnue"}),
-            json!({"ok":true,"items":[]}),
-            json!({"ok":true,"items":[]}),
+            MockResponse::status(
+                404,
+                json!({"error":{"code":"not_found","message":"Route introuvable."}}),
+            ),
+            MockResponse::ok(json!([])),
+            MockResponse::ok(json!([])),
         ]);
         assert!(read_tables(&api, &[Table::Members, Table::Ships]).is_ok());
         let requests = server.join().unwrap();
-        assert_eq!(requests[0]["action"], "list_many");
-        assert_eq!(requests[1]["action"], "list");
-        assert_eq!(requests[1]["table"], "members");
-        assert_eq!(requests[2]["table"], "ships");
+        assert_eq!(requests[0].path, "/v1/bootstrap?resources=members,ships");
+        assert_eq!(requests[1].method, "GET");
+        assert_eq!(requests[1].path, "/v1/members");
+        assert_eq!(requests[2].path, "/v1/ships");
     }
 
     #[test]
@@ -1409,11 +1411,11 @@ mod tests {
             "id": "receipt", "from_id": "guest:comet", "to_id": "pilot", "amount": 600, "created_at": "",
         });
         let (api, server) = fixture(vec![
-            json!({"ok":true,"tables":{"members":[],"expenses":[expense.clone()]}}),
-            json!({"ok":true,"tables":{"members":[],"expenses":{
+            MockResponse::ok(json!({"members":[],"expenses":[expense.clone()]})),
+            MockResponse::ok(json!({"members":[],"expenses":{
                 "entries":[expense],"receipts":[receipt.clone()],"revision":"current"
-            }}}),
-            json!({"ok":true,"item":receipt}),
+            }})),
+            MockResponse::status(201, receipt),
         ]);
         let read = |revision| {
             let rows = read_tables(&api, View::Tricount.tables()).ok().unwrap();
@@ -1437,28 +1439,31 @@ mod tests {
         };
         assert_eq!(saved.id, "receipt");
         let requests = server.join().unwrap();
-        assert_eq!(requests[0]["expenseLedger"], true);
-        assert_eq!(requests[2]["action"], "expense_receive");
-        assert_eq!(requests[2]["from_id"], "guest:comet");
-        assert_eq!(requests[2]["to_id"], "pilot");
-        assert_eq!(requests[2]["amount"], 600);
-        assert_eq!(requests[2]["revision"], "previous");
+        assert_eq!(requests[0].path, "/v1/bootstrap?resources=expenses,members");
+        assert_eq!(requests[2].method, "POST");
+        assert_eq!(requests[2].path, "/v1/expenses/receipts");
+        assert_eq!(requests[2].body["from_id"], "guest:comet");
+        assert_eq!(requests[2].body["to_id"], "pilot");
+        assert_eq!(requests[2].body["amount"], 600);
+        assert_eq!(requests[2].body["revision"], "previous");
     }
 
     #[test]
     fn fleet_creation_retry_keeps_the_id_and_the_confirmed_server_row() {
         let created = json!({
             "id": "sh-existing", "name": "Nomade", "model": "Nomad", "owner_id": "pilot-1",
-            "manufacturer": "Consolidated Outland", "location": "Hangar", "status": "flyable", "pledge": true,
+            "manufacturer": "Consolidated Outland", "pledge": true,
             "category": "Transporteur", "capacity_scu": 24.0,
         });
         let mut saved = created.clone();
         saved["name"] = json!("Nomade de la corporation");
+        let mut unpledged = saved.clone();
+        unpledged["pledge"] = json!(false);
         let (api, server) = fixture(vec![
-            json!({"ok":true,"item":created}),
-            json!({"ok":true,"item":saved}),
-            json!({"ok":true}),
-            json!({"ok":true}),
+            MockResponse::status(201, created.clone()),
+            MockResponse::ok(saved),
+            MockResponse::ok(unpledged),
+            MockResponse::empty(204),
         ]);
         let ship: Ship = serde_json::from_value(created).unwrap();
         assert!(matches!(
@@ -1486,20 +1491,29 @@ mod tests {
         assert!(ShipChange::Delete(updated.id).send(&api, None).is_ok());
         let requests = server.join().unwrap();
         assert_eq!(requests[0], requests[1]);
-        assert_eq!(requests[0]["createOnly"], true);
-        assert_eq!(requests[0]["id"], "sh-existing");
-        assert!(requests[0]["data"].get("id").is_none());
-        assert!(requests[0]["data"].get("location").is_none());
-        assert!(requests[0]["data"].get("status").is_none());
-        assert_eq!(requests[0]["data"]["category"], "Transporteur");
-        assert_eq!(requests[0]["data"]["capacity_scu"], 24.0);
-        assert_eq!(requests[2]["data"], json!({"pledge":false}));
-        assert_eq!(requests[3]["action"], "del");
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/v1/ships");
+        assert_eq!(requests[0].body["id"], "sh-existing");
+        assert_eq!(requests[0].body["category"], "Transporteur");
+        assert_eq!(requests[0].body["capacity_scu"], 24.0);
+        assert_eq!(requests[2].method, "PATCH");
+        assert_eq!(requests[2].path, "/v1/ships/sh-existing");
+        assert_eq!(requests[2].body, json!({"pledge":false}));
+        assert_eq!(requests[3].method, "DELETE");
+        assert_eq!(requests[3].path, "/v1/ships/sh-existing");
     }
 
     #[test]
-    fn operation_writes_keep_the_existing_payload_and_participant_key() {
-        let (api, server) = fixture(vec![json!({"ok":true}); 5]);
+    fn operation_writes_use_rest_routes_and_participation_cas() {
+        let (api, server) = fixture(vec![
+            MockResponse::status(201, json!({"id":"op_1"})),
+            MockResponse::ok(json!({"id":"op-1"})),
+            MockResponse::ok(
+                json!({"conflict":false,"item":{"operation_id":"op-1","member_id":"pilot-1","status":"bench"}}),
+            ),
+            MockResponse::ok(json!({"conflict":false,"item":null})),
+            MockResponse::empty(204),
+        ]);
         let start = parse_time("2026-08-01T20:30:00+02:00").unwrap();
         let changes = [
             OperationChange::Create {
@@ -1532,19 +1546,27 @@ mod tests {
             assert!(change.send(&api, "pilot-1").is_ok());
         }
         let requests = server.join().unwrap();
-        assert_eq!(requests[0]["action"], "operation_create");
-        assert_eq!(requests[0]["id"], "op_1");
-        assert_eq!(requests[0]["invitees"], json!(["crew-2"]));
-        assert_eq!(requests[0]["data"]["start_time"], "2026-08-01T18:30:00Z");
-        assert_eq!(requests[1]["data"], json!({ "status": "ongoing" }));
-        assert_eq!(requests[2]["action"], "participation_change");
-        assert_eq!(requests[2]["member_id"], "pilot-1");
-        assert_eq!(requests[2]["status"], "bench");
-        assert_eq!(requests[3]["expected"], "registered");
-        assert!(requests[3]["status"].is_null());
-        assert_eq!(requests[4]["table"], "operations");
-        assert_eq!(requests[4]["action"], "del");
-        assert_eq!(requests[4]["id"], "op-1");
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/v1/operations");
+        assert_eq!(requests[0].body["id"], "op_1");
+        assert_eq!(requests[0].body["invitees"], json!(["crew-2"]));
+        assert_eq!(
+            requests[0].body["data"]["start_time"],
+            "2026-08-01T18:30:00Z"
+        );
+        assert_eq!(requests[1].method, "PATCH");
+        assert_eq!(requests[1].path, "/v1/operations/op-1");
+        assert_eq!(requests[1].body, json!({ "status": "ongoing" }));
+        assert_eq!(requests[2].method, "PUT");
+        assert_eq!(requests[2].path, "/v1/operations/op-1/participants/pilot-1");
+        assert_eq!(requests[2].body["status"], "bench");
+        assert_eq!(requests[3].method, "DELETE");
+        assert_eq!(
+            requests[3].path,
+            "/v1/operations/op-1/participants/pilot-1?expected=registered"
+        );
+        assert_eq!(requests[4].method, "DELETE");
+        assert_eq!(requests[4].path, "/v1/operations/op-1");
     }
 
     #[test]
@@ -1563,7 +1585,10 @@ mod tests {
 
     #[test]
     fn delegated_participation_requires_the_creator_and_targets_the_selected_member() {
-        let (api, server) = fixture(vec![json!({ "ok": true }); 2]);
+        let (api, server) = fixture(vec![
+            json!({"conflict":false,"item":{"operation_id":"op-1","member_id":"crew-2","status":"registered"}}),
+            json!({"conflict":false,"item":null}),
+        ]);
         let register = OperationChange::Participation {
             id: "op-1".into(),
             member: Some("crew-2".into()),
@@ -1582,10 +1607,14 @@ mod tests {
         assert_eq!(remove.operation("creator-1"), Some(("op-1", true)));
         assert!(remove.send(&api, "creator-1").is_ok());
         let requests = server.join().unwrap();
-        assert_eq!(requests[0]["member_id"], "crew-2");
-        assert_eq!(requests[0]["status"], "registered");
-        assert_eq!(requests[1]["member_id"], "crew-2");
-        assert!(requests[1]["status"].is_null());
+        assert_eq!(requests[0].method, "PUT");
+        assert_eq!(requests[0].path, "/v1/operations/op-1/participants/crew-2");
+        assert_eq!(requests[0].body["status"], "registered");
+        assert_eq!(requests[1].method, "DELETE");
+        assert_eq!(
+            requests[1].path,
+            "/v1/operations/op-1/participants/crew-2?expected=registered"
+        );
     }
 
     #[test]

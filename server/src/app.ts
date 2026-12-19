@@ -81,7 +81,6 @@ export interface AppOptions {
 type AppVariables = {
   db: DbContext;
   member: PublicMember;
-  startedAt: number;
 };
 
 const BOOTSTRAP_RESOURCES = new Set([
@@ -131,6 +130,7 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
     if (err instanceof ApiError) {
       return c.json(err.toBody(), err.status);
     }
+    console.error("[corpo-api]", c.req.method, c.req.path, err);
     return c.json(
       { error: { code: "internal_error", message: "Impossible de traiter la requête." } },
       500
@@ -141,23 +141,9 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
     c.json({ error: { code: "not_found", message: "Route introuvable." } }, 404)
   );
 
-  // Per-request DbContext + optional X-Corpo-Metrics header
   app.use("*", async (c, next) => {
-    const startedAt = Date.now();
-    const db = new DbContext(runner);
-    c.set("db", db);
-    c.set("startedAt", startedAt);
+    c.set("db", new DbContext(runner));
     await next();
-    if (c.req.header("X-Corpo-Metrics") === "1") {
-      c.header(
-        "X-Corpo-Metrics",
-        JSON.stringify({
-          serverMs: Date.now() - startedAt,
-          dbMs: db.metrics.dbMs,
-          rowsRead: db.metrics.rowsRead,
-        })
-      );
-    }
   });
 
   // Public health probe

@@ -955,31 +955,30 @@ impl Render for ComponentStock {
                                         .flex_wrap()
                                         .gap_1()
                                         .child(
-                                            Button::new(format!(
-                                                "component-edit-{}",
-                                                edit.deposit.id
-                                            ))
+                                            crate::theme::edit_button(
+                                                format!("component-edit-{}", edit.deposit.id),
+                                                "Modifier le composant",
+                                            )
                                             .small()
-                                            .ghost()
-                                            .label("Modifier")
                                             .disabled(busy || self.editor.is_some())
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.open_editor(Some(edit.clone()), window, cx)
-                                            })),
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.open_editor(Some(edit.clone()), window, cx)
+                                                }),
+                                            ),
                                         )
                                         .child(
-                                            Button::new(format!(
-                                                "component-delete-{}",
-                                                delete.deposit.id
-                                            ))
+                                            crate::theme::delete_button(
+                                                format!("component-delete-{}", delete.deposit.id),
+                                                "Supprimer le composant",
+                                            )
                                             .small()
-                                            .danger()
-                                            .label("Suppr.")
-                                            .accessibility_label("Supprimer le composant")
                                             .disabled(busy || self.editor.is_some())
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.delete(&delete, window, cx)
-                                            })),
+                                            .on_click(
+                                                cx.listener(move |this, _, window, cx| {
+                                                    this.delete(&delete, window, cx)
+                                                }),
+                                            ),
                                         ),
                                 )
                             }))
@@ -1094,7 +1093,7 @@ mod tests {
         let finished = Rc::new(std::cell::Cell::new(false));
         let completed = finished.clone();
         gpui_kit::application()
-            .with_assets(gpui_kit::assets::Assets)
+            .with_assets(crate::navigation::AppAssets)
             .run(move |cx| {
                 gpui_kit::init(cx);
                 gpui_kit::open_window(

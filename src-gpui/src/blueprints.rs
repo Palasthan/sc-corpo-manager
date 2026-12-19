@@ -435,9 +435,23 @@ impl Catalog {
         cx.notify();
     }
 
+    #[cfg(all(test, windows))]
+    pub(super) fn import_selected(&self) -> bool {
+        self.tab == Tab::Import
+    }
+
+    pub(super) fn open_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_tab(Tab::Import, window, cx);
+    }
+
     fn select_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         let changed = self.tab != tab;
         self.tab = tab;
+        if tab == Tab::Import {
+            let _ = self
+                .account
+                .update(cx, |account, cx| account.dismiss_blueprint_import(cx));
+        }
         if tab == Tab::Wiki {
             self.wiki.load_all = true;
             self.load_wiki(window, cx);
@@ -660,6 +674,7 @@ impl Catalog {
                                         let index = filtered[index];
                                         let row = &catalog.rows[index];
                                         detail_row(
+                                            catalog.api.clone(),
                                             ("blueprint-corpo", index),
                                             row_columns([
                                                 row.categorie.clone(),
@@ -797,6 +812,7 @@ impl Catalog {
                                             };
                                             action_row(
                                                 detail_row(
+                                                    catalog.api.clone(),
                                                     ("blueprint-wiki", index),
                                                     wiki_columns([
                                                         name,
@@ -910,6 +926,7 @@ impl Render for Catalog {
 }
 
 pub(super) fn detail_row(
+    api: Arc<Authenticated>,
     key: impl Into<ElementId>,
     columns: Div,
     name: String,
@@ -924,7 +941,9 @@ pub(super) fn detail_row(
             .p_0()
             .accessibility_label(format!("Voir le blueprint · {name}"))
             .child(columns)
-            .on_click(move |_, window, cx| blueprint_detail::open(&name, id, &holders, window, cx)),
+            .on_click(move |_, window, cx| {
+                blueprint_detail::open(api.clone(), &name, id, &holders, window, cx)
+            }),
     )
 }
 

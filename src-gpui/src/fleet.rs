@@ -495,10 +495,7 @@ impl Fleet {
                         }
                     } else if editable {
                         let ship = ship.clone();
-                        Button::new("fleet-delete")
-                            .danger()
-                            .label("Suppr.")
-                            .accessibility_label("Supprimer le vaisseau")
+                        crate::theme::delete_button("fleet-delete", "Supprimer le vaisseau")
                             .disabled(busy)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();

@@ -35,7 +35,6 @@ pub struct Analysis {
     pub files_read: usize,
     pub unknown: usize,
     pub unread: Vec<String>,
-    pub profile_warning: Option<String>,
 }
 
 pub fn blueprint_folder() -> Result<String, String> {
@@ -45,8 +44,26 @@ pub fn blueprint_folder() -> Result<String, String> {
         .map_err(|error| format!("Impossible de lire le dossier mémorisé : {error}"))
 }
 
+pub fn validate_game_folder(folder: &str) -> Result<(), String> {
+    let folder = folder.trim();
+    if folder.is_empty() {
+        return Err("Choisis le dossier de Star Citizen.".into());
+    }
+    if inventory::find_live(Path::new(folder))
+        .is_ok_and(|live| inventory::current_log(&live).is_file())
+    {
+        Ok(())
+    } else {
+        Err(
+            "Game.log introuvable. Vérifie le dossier ou lance Star Citizen une première fois."
+                .into(),
+        )
+    }
+}
+
 pub fn save_blueprint_folder(folder: &str) -> Result<(), String> {
-    inventory::find_live(Path::new(folder))?;
+    let folder = folder.trim();
+    validate_game_folder(folder)?;
     let root = storage::app_data_dir().map_err(|error| error.to_string())?;
     storage::save_profile(
         &root.join("profile.json"),
@@ -74,30 +91,18 @@ pub fn scan_blueprints(
     if catalog.names.is_empty() {
         return Err("Référentiel indisponible. Vérifie la connexion au Wiki et réessaie.".into());
     }
-    let mut profile_warning = None;
     let scan = match live {
         Some(live) => {
             let associations =
                 inventory::load_recipe_associations(&root.join("blueprint-aliases.json"));
-            let scan = inventory::scan_with_lazy_labels(
+            inventory::scan_with_lazy_labels(
                 &live,
                 &catalog,
                 || inventory::load_catalog_labels(&label_cache, &catalog, false),
                 None,
                 &associations,
                 &report,
-            )?;
-            if let Some(folder) = folder {
-                profile_warning = storage::save_profile(
-                    &root.join("profile.json"),
-                    &storage::Profile {
-                        folder: folder.into(),
-                    },
-                )
-                .err()
-                .map(|error| format!("Impossible de mémoriser le dossier : {error}"));
-            }
-            scan
+            )?
         }
         None => inventory::Scan::default(),
     };
@@ -125,7 +130,6 @@ pub fn scan_blueprints(
         files_read: scan.files_read,
         unknown: scan.unknown,
         unread: scan.unread,
-        profile_warning,
     };
     *state
         .0
@@ -236,6 +240,28 @@ pub fn prepare_payload(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn game_setup_requires_a_current_log_and_accepts_installation_roots() {
+        let installation = tempfile::tempdir().unwrap();
+        let game = installation.path().join("StarCitizen");
+        let live = game.join("LIVE");
+        assert!(validate_game_folder("  ").is_err());
+        assert!(validate_game_folder(live.to_str().unwrap()).is_err());
+        std::fs::create_dir_all(live.join("logbackups")).unwrap();
+        std::fs::create_dir(game.join("logbackups")).unwrap();
+        std::fs::write(live.join("logbackups/old.log"), "").unwrap();
+        assert!(validate_game_folder(game.to_str().unwrap()).is_err());
+        for filename in ["Game.log", "game.log"] {
+            let log = live.join(filename);
+            std::fs::write(&log, "").unwrap();
+            for path in [installation.path(), game.as_path(), live.as_path()] {
+                validate_game_folder(path.to_str().unwrap()).unwrap();
+            }
+            std::fs::remove_file(log).unwrap();
+        }
+        assert!(validate_game_folder(live.to_str().unwrap()).is_err());
+    }
 
     #[test]
     fn imports_the_wiki_name_once_for_base_recipe_and_detected_grade_variants() {

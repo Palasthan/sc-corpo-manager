@@ -178,7 +178,8 @@ impl Wishlist {
         let view = view.clone();
         Button::new(SharedString::from(format!("blueprint-need-{id}")))
             .ghost()
-            .label("NEED")
+            .label("+ WISHLIST")
+            .px_2()
             .accessibility_label(if added {
                 format!("{} · Déjà dans ta wishlist", name)
             } else {
@@ -233,13 +234,11 @@ impl Wishlist {
             let id = wish.id.clone();
             let view = view.clone();
             cell.child(
-                Button::new(SharedString::from(format!(
-                    "blueprint-wishlist-delete-{id}"
-                )))
-                .danger()
-                .label("Supprimer")
+                crate::theme::delete_button(
+                    format!("blueprint-wishlist-delete-{id}"),
+                    format!("Supprimer {} de la wishlist", wish.name),
+                )
                 .h(px(28.0))
-                .accessibility_label(format!("Supprimer {} de la wishlist", wish.name))
                 .disabled(self.busy)
                 .on_click(move |_, _, cx| {
                     view.update(cx, |wishlist, cx| wishlist.delete(id.clone(), cx))
@@ -264,6 +263,7 @@ impl Wishlist {
         });
         action_row(
             detail_row(
+                self.api.clone(),
                 SharedString::from(format!("blueprint-wish-{}", wish.id)),
                 columns(
                     wish.name.clone(),

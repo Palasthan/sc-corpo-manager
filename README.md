@@ -138,16 +138,29 @@ Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
   version Apps Script qui prend en charge les composants avant de distribuer le client.
 - **Salvage** suit les sessions, l’équipage, les volumes, la vente, le partage et les estimations UEX.
 - **News** filtre les Comm-links par canal et ouvre la traduction française lorsqu’elle est disponible.
-- **Blueprints** présente le catalogue partagé et les recettes du Wiki. Dans **Importer depuis le jeu**,
-  sélectionne `StarCitizen` ou `LIVE`, associe les recettes à identifier, puis partage ta sélection.
+- Dans **Paramètres → Apparence**, les vidéos d’intro sont désactivées par défaut.
+  Décoche **Animation de fond** pour figer immédiatement les étoiles et réduire les calculs
+  d’affichage. Les deux réglages sont mémorisés.
+- **Paramètres → Star Citizen** permet de choisir le dossier `StarCitizen` ou `LIVE` contenant
+  `Game.log` et de régler la détection des blueprints. Si le chemin manque ou si le journal
+  est introuvable, l’application propose ce réglage après la connexion. **Plus tard** permet
+  de continuer et reporte le rappel au prochain lancement.
   Une fois le dossier configuré, le client connecté lit automatiquement `Game.log`, même si
   la détection des blueprints est désactivée. Il partage avec la corporation la shard,
   la position et l’heure du dernier changement, y compris au démarrage si le journal
   contient une présence plus récente. Les journaux restent sur le poste.
-  L’application réutilise le dossier et les associations
+- **Blueprints** présente le catalogue partagé et les recettes du Wiki. Quand tu enregistres
+  ton premier dossier de jeu, **Importer mes blueprints** ouvre l’onglet **Importer depuis le jeu**
+  pour analyser tous les journaux disponibles. **Plus tard** ferme cette proposition.
+  Si la détection est activée, le suivi en direct commence dès la configuration du dossier.
+  À partir du lancement suivant, le client recherche aussi les acquisitions dans `Game.log` et dans les cinq fichiers
+  `.log` les plus récemment modifiés de `logbackups`. Il enregistre les recettes reconnues
+  qui te manquent et affiche la notification habituelle pour chaque ajout confirmé.
+  Dans **Importer depuis le jeu**,
+  analyse les journaux du dossier enregistré dans les paramètres, associe les recettes à identifier,
+  puis partage ta sélection. L’application réutilise le dossier et les associations
   d’OrgaBlueprint stockés dans `%LOCALAPPDATA%\OrgaBlueprint`. Pour fusionner les anciens noms de
   recettes, utilise **Corpo Manager → Normaliser les noms depuis le Wiki** dans le classeur.
-- **Paramètres** rassemble la connexion, l’apparence et les mesures de performance du classeur.
 
 Les déclarations en attente dans Tricount, Fonderie, Stockage et Salvage peuvent être réessayées
 avec le même compte et le même déploiement après redémarrage.
@@ -185,14 +198,10 @@ cargo test --locked --manifest-path src-gpui/Cargo.toml
 cargo test --manifest-path src-core/Cargo.toml
 ```
 
-## Jetons et diagnostic
+## Jetons
 
 Le jeton est chiffré par DPAPI pour le compte Windows courant dans
 `%LOCALAPPDATA%\OrgaBlueprint\corpo-member-token.dat`. L’application réutilise le jeton
 uniquement pour l’URL de déploiement associée. La déconnexion ou un refus explicite du
 serveur efface ce jeton. Les propriétés Apps Script contiennent le registre d’empreintes
 SHA-256 et les pseudos RSI.
-
-Pour mesurer les temps de réponse, ouvre **Paramètres → Performances du classeur**, remets
-les compteurs à zéro et navigue entre les onglets. Le panneau indique les temps HTTP,
-les temps Apps Script, les lectures du classeur et les accès servis par le cache.

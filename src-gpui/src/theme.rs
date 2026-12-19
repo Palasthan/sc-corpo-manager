@@ -1,7 +1,11 @@
 use std::{borrow::Cow, io, path::PathBuf};
 
 use corpo_core::storage::{read_json, write_json};
-use gpui_kit::*;
+use gpui_kit::{
+    assets::IconName,
+    component::button::{Button, ButtonVariants},
+    *,
+};
 use serde::{Deserialize, Serialize};
 
 pub const BACKGROUND: u32 = 0x090f18;
@@ -72,6 +76,8 @@ pub struct Preferences {
     pub accent: Accent,
     pub endpoint: String,
     pub detect_blueprints: bool,
+    pub show_intro_videos: bool,
+    pub animate_background: bool,
 }
 
 impl Default for Preferences {
@@ -80,6 +86,8 @@ impl Default for Preferences {
             accent: Accent::default(),
             endpoint: String::new(),
             detect_blueprints: true,
+            show_intro_videos: false,
+            animate_background: true,
         }
     }
 }
@@ -102,6 +110,30 @@ impl Preferences {
 
     pub fn save(&self) -> io::Result<()> {
         write_json(&Self::path()?, self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Preferences;
+
+    #[test]
+    fn animation_preferences_default_for_new_and_existing_profiles_and_round_trip() {
+        let previous: Preferences = serde_json::from_str(r#"{"detect_blueprints":false}"#).unwrap();
+        for prefs in [Preferences::default(), previous.clone()] {
+            assert!(!prefs.show_intro_videos);
+            assert!(prefs.animate_background);
+        }
+        let changed = Preferences {
+            show_intro_videos: true,
+            animate_background: false,
+            ..previous
+        };
+        let restored: Preferences =
+            serde_json::from_slice(&serde_json::to_vec(&changed).unwrap()).unwrap();
+        assert!(restored.show_intro_videos);
+        assert!(!restored.animate_background);
+        assert!(!restored.detect_blueprints);
     }
 }
 
@@ -156,16 +188,25 @@ pub fn heading(label: impl Into<SharedString>) -> Div {
 
 pub const TABLE_HEAD: u32 = 0x1e2d40;
 
-pub fn tab(
-    id: &'static str,
-    label: &'static str,
-    active: bool,
-    accent: u32,
-) -> gpui_kit::component::button::Button {
-    use gpui_kit::{
-        component::button::{Button, ButtonVariants},
-        prelude::FluentBuilder,
-    };
+pub fn delete_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
+    let label = label.into();
+    Button::new(id)
+        .danger()
+        .icon(IconName::Delete)
+        .accessibility_label(label.clone())
+        .tooltip(label)
+}
+
+pub fn edit_button(id: impl Into<ElementId>, label: &'static str) -> Button {
+    Button::new(id)
+        .ghost()
+        .icon(IconName::SquarePen)
+        .accessibility_label(label)
+        .tooltip(label)
+}
+
+pub fn tab(id: &'static str, label: &'static str, active: bool, accent: u32) -> Button {
+    use gpui_kit::prelude::FluentBuilder;
     Button::new(id)
         .ghost()
         .accessibility_label(label)

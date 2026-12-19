@@ -13,7 +13,7 @@ use gpui_kit::{
 use crate::{Page, Shell, corporation::Corporation, theme};
 
 icon_assets!(
-    DockIcons,
+    AppIcons,
     [
         LayoutGrid,
         House,
@@ -27,6 +27,7 @@ icon_assets!(
         Recycle,
         Cpu,
         Settings,
+        SquarePen,
     ]
 );
 
@@ -34,7 +35,7 @@ pub(super) struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
-        match DockIcons.load(path)? {
+        match AppIcons.load(path)? {
             Some(icon) => Ok(Some(icon)),
             None => Assets.load(path),
         }
@@ -42,7 +43,7 @@ impl AssetSource for AppAssets {
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut paths = Assets.list(path)?;
-        paths.extend(DockIcons.list(path)?);
+        paths.extend(AppIcons.list(path)?);
         paths.sort();
         paths.dedup();
         Ok(paths)
@@ -230,6 +231,8 @@ mod tests {
         for (_, label, icon) in Page::DOCK {
             assert!(AppAssets.load(&icon.path()).unwrap().is_some(), "{label}");
         }
-        assert!(AppAssets.load(&IconName::Check.path()).unwrap().is_some());
+        for icon in [IconName::Check, IconName::Delete, IconName::SquarePen] {
+            assert!(AppAssets.load(&icon.path()).unwrap().is_some(), "{icon:?}");
+        }
     }
 }

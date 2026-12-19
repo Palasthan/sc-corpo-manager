@@ -104,21 +104,16 @@ impl Corporation {
             .filter(|table| force || !self.fresh(*table))
             .collect();
         if tables.is_empty() {
-            self.api.diagnostics().cache_hit();
             return;
         }
         self.reading = true;
         self.error = None;
         let api = self.api.clone();
-        let started = Instant::now();
         let request = cx.background_spawn(async move { read_tables(&api, &tables) });
         cx.spawn(async move |data, cx| {
             let result = request.await;
             let _ = data.update(cx, |this, cx| {
                 this.reading = false;
-                this.api
-                    .diagnostics()
-                    .load(target.label(), started.elapsed());
                 match result {
                     Ok(tables) => {
                         for table in tables {
@@ -876,22 +871,6 @@ impl Table {
 }
 
 impl View {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Dashboard => "Tableau de bord",
-            Self::Members => "Membres",
-            Self::Fleet => "Flotte",
-            Self::Planning => "Planning",
-            Self::Tricount => "Tricount",
-            Self::Refinery => "Fonderie",
-            Self::Hangar => "Mon hangar",
-            Self::Blueprints => "Blueprints",
-            Self::Stock => "Stockage",
-            Self::ComponentStock => "Stockage des composants",
-            Self::Salvage => "Salvage",
-        }
-    }
-
     fn tables(self) -> &'static [Table] {
         match self {
             Self::Members => &[Table::Members],

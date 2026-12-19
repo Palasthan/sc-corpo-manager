@@ -258,12 +258,8 @@ impl Salvage {
                 .flex()
                 .gap_1()
                 .child(
-                    Button::new(format!("salvage-edit-{id}"))
-                        .ghost()
+                    crate::theme::edit_button(format!("salvage-edit-{id}"), "Modifier la session")
                         .small()
-                        .label("Modifier")
-                        .accessibility_label("Modifier la session")
-                        .tooltip("Modifier la session")
                         .disabled(busy)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             cx.stop_propagation();
@@ -271,17 +267,16 @@ impl Salvage {
                         })),
                 )
                 .child(
-                    Button::new(format!("salvage-delete-{id}"))
-                        .danger()
-                        .small()
-                        .icon(IconName::Delete)
-                        .accessibility_label("Supprimer la session")
-                        .tooltip("Supprimer la session")
-                        .disabled(busy)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.delete(remove_id.clone(), window, cx);
-                        })),
+                    crate::theme::delete_button(
+                        format!("salvage-delete-{id}"),
+                        "Supprimer la session",
+                    )
+                    .small()
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.delete(remove_id.clone(), window, cx);
+                    })),
                 ),
         };
         row()

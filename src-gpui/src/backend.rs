@@ -1,19 +1,14 @@
-use std::{
-    collections::HashMap,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, time::Duration};
 
 use reqwest::{
     Method, StatusCode, Url,
-    blocking::{Client, Response},
+    blocking::Client,
     header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE},
     redirect::Policy,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use uuid::Uuid;
-
-use crate::diagnostics::{Diagnostics, ServerMetrics};
 
 #[derive(Clone)]
 pub struct Endpoint(Url);
@@ -151,7 +146,6 @@ pub struct Authenticated {
     client: Client,
     endpoint: Endpoint,
     token: String,
-    diagnostics: Diagnostics,
 }
 
 impl Authenticated {
@@ -161,16 +155,11 @@ impl Authenticated {
             client: http_client(https_only)?,
             endpoint,
             token,
-            diagnostics: Diagnostics::default(),
         })
     }
 
     pub fn token(&self) -> &str {
         &self.token
-    }
-
-    pub fn diagnostics(&self) -> &Diagnostics {
-        &self.diagnostics
     }
 
     pub fn member(&self) -> Result<Member, ApiError> {
@@ -650,61 +639,29 @@ impl Authenticated {
         path: &str,
         body: Option<Value>,
     ) -> Result<(StatusCode, Vec<u8>), ApiError> {
-        let label = format!(
-            "{} {}",
-            method.as_str(),
-            path.split('?').next().unwrap_or(path)
-        );
         let url = self.endpoint.url_for(path)?;
-        let started = Instant::now();
         let mut req = self
             .client
             .request(method, url)
             .timeout(Duration::from_secs(30))
             .header(AUTHORIZATION, format!("Bearer {}", self.token))
-            .header(ACCEPT, "application/json")
-            .header("X-Corpo-Metrics", "1");
+            .header(ACCEPT, "application/json");
         if let Some(payload) = body {
             req = req
                 .header(CONTENT_TYPE, "application/json")
                 .body(payload.to_string());
         }
-        let sent = req.send();
-        let (status, metrics, bytes) = match sent {
-            Ok(response) => {
-                let status = response.status();
-                let metrics = parse_metrics(&response);
-                let bytes = response.bytes().map(|b| b.to_vec()).map_err(|_| {
-                    self.diagnostics.request(
-                        label.clone(),
-                        started.elapsed(),
-                        false,
-                        metrics.clone(),
-                    );
-                    ApiError::Backend("Lecture de la réponse serveur interrompue.".into())
-                })?;
-                (status, metrics, bytes)
-            }
-            Err(_) => {
-                self.diagnostics
-                    .request(label, started.elapsed(), false, None);
-                return Err(ApiError::Backend(
-                    "Impossible de joindre le serveur Corpo Manager. Vérifie ta connexion.".into(),
-                ));
-            }
-        };
-        self.diagnostics
-            .request(label, started.elapsed(), status.is_success(), metrics);
-        Ok((status, bytes))
+        let response = req.send().map_err(|_| {
+            ApiError::Backend(
+                "Impossible de joindre le serveur Corpo Manager. Vérifie ta connexion.".into(),
+            )
+        })?;
+        let status = response.status();
+        let bytes = response
+            .bytes()
+            .map_err(|_| ApiError::Backend("Lecture de la réponse serveur interrompue.".into()))?;
+        Ok((status, bytes.to_vec()))
     }
-}
-
-fn parse_metrics(response: &Response) -> Option<ServerMetrics> {
-    response
-        .headers()
-        .get("X-Corpo-Metrics")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|text| serde_json::from_str::<ServerMetrics>(text).ok())
 }
 
 fn map_http_error(status: StatusCode, raw: &[u8]) -> ApiError {
@@ -957,7 +914,6 @@ pub(crate) mod tests {
                     let path = parts.next().unwrap().to_owned();
                     let mut length = 0usize;
                     let mut auth_ok = false;
-                    let mut metrics_ok = false;
                     loop {
                         line.clear();
                         if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
@@ -972,12 +928,8 @@ pub(crate) mod tests {
                         {
                             auth_ok = true;
                         }
-                        if lower.trim() == "x-corpo-metrics: 1" {
-                            metrics_ok = true;
-                        }
                     }
                     assert!(auth_ok, "Missing Bearer auth header on {method} {path}");
-                    assert!(metrics_ok, "Missing X-Corpo-Metrics header on {method} {path}");
                     let body = if length > 0 {
                         let mut bytes = vec![0; length];
                         reader.read_exact(&mut bytes).unwrap();
@@ -1023,7 +975,6 @@ pub(crate) mod tests {
             client: Client::builder().no_proxy().build().unwrap(),
             endpoint: Endpoint(Url::parse(&format!("http://{address}")).unwrap()),
             token: "fixture-member-token".into(),
-            diagnostics: Diagnostics::default(),
         };
         (api, server)
     }

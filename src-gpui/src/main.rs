@@ -14,7 +14,6 @@ mod confirmation;
 mod connection;
 mod corporation;
 mod dashboard;
-mod diagnostics;
 mod discussion;
 mod expense_queue;
 mod expenses;
@@ -218,7 +217,10 @@ impl Shell {
     }
 
     fn sync_starfield(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.starfield.sync_animation(window) {
+        if self
+            .starfield
+            .sync_animation(window, self.account.read(cx).animate_background())
+        {
             cx.notify();
         }
     }
@@ -318,6 +320,10 @@ impl Shell {
     }
 
     fn sync_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.account.read(cx).needs_game_setup() {
+            cx.notify();
+            return;
+        }
         let api = self.account.read(cx).api().cloned();
         if let Some(api) = api {
             let same_session = self
@@ -380,9 +386,9 @@ impl Shell {
             }
             let session = self.account.read(cx);
             let folder = session.game_folder();
-            let detect = session.detect_blueprints();
+            let detection = session.blueprint_detection();
             if let Some(live) = &self.live_blueprints {
-                live.update(cx, |live, cx| live.watch(folder, detect, cx));
+                live.update(cx, |live, cx| live.watch(folder, detection, cx));
             }
         } else {
             if self.page.has_sheet() && self.corporation.is_some() {
@@ -404,6 +410,13 @@ impl Shell {
             image_cache::clear(cx);
         }
         cx.notify();
+    }
+
+    fn open_blueprint_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate(Page::Blueprints, window, cx);
+        if let Some(catalog) = &self.catalog {
+            catalog.update(cx, |catalog, cx| catalog.open_import(window, cx));
+        }
     }
 
     fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
@@ -568,12 +581,19 @@ impl Render for Shell {
             .text_size(px(14.))
             .text_color(rgb(TEXT))
             .bg(rgb(BACKGROUND))
-            .child(self.starfield.render(window));
+            .child(
+                self.starfield
+                    .render(window, self.account.read(cx).animate_background()),
+            );
         #[cfg(windows)]
         if let Some(update_screen) = self.startup_update_screen(cx) {
             return root.child(update_screen).into_any_element();
         }
-        let member = self.account.read(cx).member().cloned();
+        let account = self.account.read(cx);
+        let member = account
+            .member()
+            .filter(|_| !account.needs_game_setup())
+            .cloned();
         root.when(member.is_none(), |root| {
             root.child(div().relative().size_full().child(self.account.clone()))
         })
@@ -598,6 +618,40 @@ impl Render for Shell {
 }
 
 impl Shell {
+    fn blueprint_import_offer(&self, cx: &Context<Self>) -> Div {
+        card()
+            .flex_row()
+            .items_center()
+            .flex_shrink_0()
+            .border_color(rgb(self.account.read(cx).accent().color()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(heading("Tes blueprints déjà acquis"))
+                    .child(dashboard::muted(
+                        "Analyse tous les journaux disponibles, puis choisis les blueprints à partager avec la corporation.",
+                    )),
+            )
+            .child(
+                Button::new("defer-blueprint-import")
+                    .ghost()
+                    .label("Plus tard")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.account.update(cx, |account, cx| account.dismiss_blueprint_import(cx));
+                    })),
+            )
+            .child(
+                Button::new("open-blueprint-import")
+                    .primary()
+                    .label("Importer mes blueprints")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_blueprint_import(window, cx))),
+            )
+    }
+
     fn workspace(
         &self,
         member: backend::Member,
@@ -738,6 +792,9 @@ impl Shell {
                             ),
                     ),
             )
+            .when(self.account.read(cx).offers_blueprint_import(), |panel| {
+                panel.child(self.blueprint_import_offer(cx))
+            })
             .child(content)
     }
 }
@@ -786,7 +843,9 @@ fn main() {
                     let mut shell = Shell::new(window, cx);
                     #[cfg(windows)]
                     {
-                        shell.intro = intro::Intro::start(window, cx);
+                        if shell.account.read(cx).show_intro_videos() {
+                            shell.intro = intro::Intro::start(window, cx);
+                        }
                         if updates::automatic_updates_enabled() {
                             cx.background_spawn(async { updates::clean_downloads() })
                                 .detach();

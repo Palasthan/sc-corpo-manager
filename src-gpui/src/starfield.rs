@@ -54,15 +54,15 @@ impl Starfield {
         }
     }
 
-    pub fn sync_animation(&self, window: &Window) -> bool {
+    pub fn sync_animation(&self, window: &Window, enabled: bool) -> bool {
         let mut clock = self.clock.get();
-        let changed = clock.set_running(can_animate(window), Instant::now());
+        let changed = clock.set_running(enabled && can_animate(window), Instant::now());
         self.clock.set(clock);
         changed
     }
 
-    pub fn render(&mut self, window: &mut Window) -> impl IntoElement + use<> {
-        self.sync_animation(window);
+    pub fn render(&mut self, window: &mut Window, enabled: bool) -> impl IntoElement + use<> {
+        self.sync_animation(window, enabled);
         let viewport = window.viewport_size();
         if viewport.width > px(0.0)
             && viewport.height > px(0.0)
@@ -91,7 +91,7 @@ impl Starfield {
                 for (index, star) in stars.iter().enumerate() {
                     star.paint(index, &random, bounds, elapsed, window);
                 }
-                if can_animate(window) {
+                if clock.get().resumed_at.is_some() {
                     window.request_animation_frame();
                 }
             },

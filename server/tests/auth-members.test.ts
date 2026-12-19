@@ -3,7 +3,7 @@ import { memberTokenHash } from "../src/auth";
 import { sha256Hex } from "../src/crypto";
 import { ADMIN_KEY, createTestHarness, TOKEN_ADA, TOKEN_LIN } from "./helpers";
 
-describe("Auth, members, presence & diagnostics", () => {
+describe("Auth, members & presence", () => {
   it("sync SHA-256 matches Web Crypto byte-for-byte", async () => {
     for (const sample of ["", "abc", TOKEN_ADA, "Accents éàü 🚀 Star Citizen"]) {
       const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(sample));
@@ -26,16 +26,9 @@ describe("Auth, members, presence & diagnostics", () => {
     expect((await h.request("GET", "/v1/me", { token: "short" })).status).toBe(401);
     expect((await h.request("GET", "/v1/me", { token: TOKEN_LIN })).status).toBe(401);
 
-    const me = await h.request("GET", "/v1/me", {
-      token: TOKEN_ADA,
-      headers: { "X-Corpo-Metrics": "1" },
-    });
+    const me = await h.request("GET", "/v1/me", { token: TOKEN_ADA });
     expect(me.status).toBe(200);
     expect(me.json.handle).toBe("Ada");
-    const metrics = JSON.parse(me.headers.get("X-Corpo-Metrics")!);
-    expect(typeof metrics.serverMs).toBe("number");
-    expect(typeof metrics.dbMs).toBe("number");
-    expect(metrics.rowsRead).toBeGreaterThan(0);
 
     // Revoke token via admin
     const del = await h.request(

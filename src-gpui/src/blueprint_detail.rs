@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use gpui_kit::{
     base::Disableable,
@@ -14,14 +14,26 @@ use gpui_kit::{
 use reqwest::Url;
 use uuid::Uuid;
 
+mod best;
+use best::Plan;
+
 use crate::{
+    backend::Authenticated,
     blueprint_quality::{Effect, Group, Modifier},
     blueprint_wiki::{self, Ingredient, Location, Recipe},
     dashboard::{data_error, muted},
+    stock_data::StockLot,
     theme::{card, heading},
 };
 
-pub(super) fn open(name: &str, id: Option<Uuid>, holders: &str, window: &mut Window, cx: &mut App) {
+pub(super) fn open(
+    api: Arc<Authenticated>,
+    name: &str,
+    id: Option<Uuid>,
+    holders: &str,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let title = name.to_owned();
     let name = name.to_owned();
     let detail = cx.new(|cx| {
@@ -65,6 +77,7 @@ pub(super) fn open(name: &str, id: Option<Uuid>, holders: &str, window: &mut Win
         })
         .detach();
         Detail {
+            api: Some(api),
             holders: holders.to_owned(),
             ..Detail::default()
         }
@@ -92,6 +105,10 @@ pub(super) fn open(name: &str, id: Option<Uuid>, holders: &str, window: &mut Win
 
 #[derive(Default)]
 struct Detail {
+    api: Option<Arc<Authenticated>>,
+    loading_stock: bool,
+    stock_error: Option<String>,
+    plan: Option<Plan>,
     result: Option<Result<Option<Recipe>, String>>,
     acquisition_open: bool,
     mission_details_loading: bool,
@@ -156,7 +173,17 @@ impl Detail {
                             .step(1.)
                             .default_value(initial)
                     });
-                    cx.observe(&slider, |_, _, cx| cx.notify()).detach();
+                    cx.observe(&slider, |detail, _, cx| {
+                        if detail
+                            .plan
+                            .as_ref()
+                            .is_some_and(|plan| plan.values != detail.qualities(cx))
+                        {
+                            detail.plan = None;
+                        }
+                        cx.notify()
+                    })
+                    .detach();
                     slider
                 })
                 .collect();
@@ -300,15 +327,76 @@ impl Detail {
         }))
     }
 
-    fn materials_card(&self, recipe: &Recipe, cx: &Context<Self>) -> Div {
-        let qualities: Vec<_> = self
-            .sliders
+    fn qualities(&self, cx: &App) -> Vec<u16> {
+        self.sliders
             .iter()
             .map(|slider| match slider.read(cx).value() {
                 SliderValue::Single(value) => value as u16,
                 SliderValue::Range(..) => 500,
             })
-            .collect();
+            .collect()
+    }
+
+    fn best(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(plan) = &self.plan {
+            let lines = plan.lines.clone();
+            window.open_dialog(cx, move |dialog, _, _| {
+                dialog
+                    .title(heading("Prélèvement conseillé"))
+                    .width(px(560.))
+                    .child(
+                        div()
+                            .id("best-scroll")
+                            .max_h(px(360.))
+                            .overflow_y_scroll()
+                            .children(lines.iter().map(|line| div().py_1().child(line.clone()))),
+                    )
+            });
+            return;
+        }
+        let Some(api) = self.api.clone() else { return };
+        self.loading_stock = true;
+        self.stock_error = None;
+        let original = self.qualities(cx);
+        let selected = self.selected.clone();
+        cx.notify();
+        let request = cx.background_spawn(async move {
+            let rows = api.list("stock").map_err(|error| error.message())?;
+            serde_json::from_value::<Vec<StockLot>>(rows)
+                .map_err(|_| "Stockage illisible.".to_owned())
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = request.await;
+            let _ = cx.update(|window, cx| {
+                let _ = view.update(cx, |detail, cx| {
+                    detail.loading_stock = false;
+                    cx.notify();
+                    if original != detail.qualities(cx) || selected != detail.selected {
+                        return;
+                    }
+                    match result {
+                        Err(error) => detail.stock_error = Some(error),
+                        Ok(lots) => detail.apply_stock(&lots, window, cx),
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn apply_stock(&mut self, lots: &[StockLot], window: &mut Window, cx: &mut Context<Self>) {
+        let plan = Plan::new(&self.materials, &self.selected, self.qualities(cx), lots);
+        for (slider, &value) in self.sliders.iter().zip(&plan.values) {
+            slider.update(cx, |state, cx| {
+                state.set_value(f32::from(value), window, cx)
+            });
+        }
+        self.plan = Some(plan);
+        cx.notify();
+    }
+
+    fn materials_card(&self, recipe: &Recipe, cx: &Context<Self>) -> Div {
+        let qualities = self.qualities(cx);
         let is_modified = qualities
             .iter()
             .enumerate()
@@ -329,29 +417,64 @@ impl Detail {
                     .items_center()
                     .justify_between()
                     .gap_2()
+                    .flex_wrap()
                     .child(heading("Matériaux nécessaires"))
                     .child(
-                        Button::new("reset-blueprint-quality")
-                            .ghost()
-                            .label("Réinitialiser les qualités")
-                            .disabled(!is_modified)
-                            .on_click(cx.listener(|detail, _, window, cx| {
-                                let Some(Ok(Some(recipe))) = &detail.result else {
-                                    return;
-                                };
-                                for (index, slider) in detail.sliders.iter().enumerate() {
-                                    slider.update(cx, |slider, cx| {
-                                        slider.set_value(
-                                            f32::from(baseline(recipe, index)),
-                                            window,
-                                            cx,
-                                        )
-                                    });
-                                }
-                                cx.notify();
-                            })),
+                        div()
+                            .flex()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                Button::new("reset-blueprint-quality")
+                                    .ghost()
+                                    .label("Réinitialiser les qualités")
+                                    .disabled(!is_modified && self.plan.is_none())
+                                    .on_click(cx.listener(|detail, _, window, cx| {
+                                        let Some(Ok(Some(recipe))) = &detail.result else {
+                                            return;
+                                        };
+                                        detail.plan = None;
+                                        for (index, slider) in detail.sliders.iter().enumerate() {
+                                            slider.update(cx, |slider, cx| {
+                                                slider.set_value(
+                                                    f32::from(baseline(recipe, index)),
+                                                    window,
+                                                    cx,
+                                                )
+                                            });
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("best-blueprint-quality")
+                                    .primary()
+                                    .label(if self.loading_stock {
+                                        "…"
+                                    } else if self.plan.is_some() {
+                                        "Détail"
+                                    } else {
+                                        "Best"
+                                    })
+                                    .disabled(
+                                        self.api.is_none()
+                                            || self.loading_stock
+                                            || !groups_complete,
+                                    )
+                                    .on_click(
+                                        cx.listener(|detail, _, window, cx| {
+                                            detail.best(window, cx)
+                                        }),
+                                    ),
+                            ),
                     ),
             )
+            .when_some(self.stock_error.clone(), |panel, error| {
+                panel.child(muted(error))
+            })
+            .when_some(self.plan.as_ref(), |panel, plan| {
+                panel.children(plan.issues.iter().map(|issue| muted(issue.clone())))
+            })
             .when(has_effects, |panel| {
                 let summary = div()
                     .flex()
@@ -543,6 +666,7 @@ impl Detail {
         else {
             return;
         };
+        self.plan = None;
         if group.required_count == 1 {
             for &option in &group.aspect_indexes {
                 self.selected[option] = option == index;
@@ -751,6 +875,7 @@ fn materials(recipe: &Recipe) -> Vec<Ingredient> {
             });
             let mut ingredient = found.map_or_else(
                 || Ingredient {
+                    source_id,
                     name: if name.is_empty() {
                         "Matériau".into()
                     } else {
@@ -888,6 +1013,7 @@ fn decimal(value: f64) -> String {
 #[cfg(all(test, windows))]
 mod tests {
     use super::{Detail, Effect, Recipe, SliderValue, effect_display};
+    use super::{StockLot, WindowExt};
     use crate::{blueprint_quality::QualityData, theme};
     use gpui_kit::{
         AppContext, Bounds, KeyUpEvent, Keystroke, PlatformInput, WindowBounds, WindowOptions,
@@ -980,6 +1106,28 @@ mod tests {
                                 assert_eq!(sliders[0].read(cx).value(), SliderValue::Single(value));
                                 assert_eq!(sliders[1].read(cx).value(), SliderValue::Single(500.));
                             }
+                            let lots: Vec<StockLot> = serde_json::from_value(json!([
+                                {"id":"1","owner":"A","commodity_uuid":"beryl","name":"Beryl","qty":0.1,"quality":900},
+                                {"id":"2","owner":"B","commodity_uuid":"beryl","name":"Beryl","qty":0.5,"quality":600}
+                            ])).unwrap();
+                            view.update(cx,|detail,cx|detail.apply_stock(&lots,window,cx));
+                            assert_eq!(view.read(cx).qualities(cx),[700,700]);
+                        }).unwrap();
+                    });
+                    executor.timer(Duration::from_millis(150)).await;
+                    cx.update(|cx|{
+                        cx.update_window(handle,|_,window,cx|{
+                            assert!(view.read(cx).plan.is_some());
+                            view.update(cx,|detail,cx|detail.best(window,cx));
+                            assert!(window.has_active_dialog(cx));
+                            window.close_dialog(cx);
+                            view.read(cx).sliders[0].clone().update(cx,|slider,cx|slider.set_value(400.,window,cx));
+                        }).unwrap();
+                    });
+                    executor.timer(Duration::from_millis(150)).await;
+                    cx.update(|cx|{
+                        cx.update_window(handle,|_,_,cx|{
+                            assert!(view.read(cx).plan.is_none());
                         })
                         .unwrap();
                         cx.quit();

@@ -1,12 +1,12 @@
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use corpo_core::{
     blueprint_import,
-    blueprint_monitor::{Catalog, Event, Monitor},
+    blueprint_monitor::{Catalog, Detection, Event, Monitor},
     presence::PresenceSnapshot,
 };
 use gpui_kit::{
@@ -37,6 +37,8 @@ use crate::{
 struct Pending {
     id: String,
     payload: Value,
+    #[serde(default)]
+    recovered_name: Option<String>,
 }
 
 impl PendingEntry for Pending {
@@ -48,7 +50,7 @@ impl PendingEntry for Pending {
 }
 
 struct Acquisition {
-    serial: u64,
+    serial: Option<u64>,
     id: String,
     name: String,
     unidentified: Option<Arc<Catalog>>,
@@ -114,11 +116,12 @@ pub struct LiveBlueprints {
     member_id: String,
     presence: PresenceQueue,
     presence_timer: Option<Task<()>>,
-    detect: bool,
+    detection: Detection,
     account: WeakEntity<Connection>,
     api: Arc<Authenticated>,
     folder: Option<String>,
     listener: Option<(Monitor, Task<()>)>,
+    history: Option<Task<()>>,
     cards: VecDeque<Acquisition>,
     search: Entity<InputState>,
     outbox: Option<PendingQueue<Pending>>,
@@ -173,11 +176,12 @@ impl LiveBlueprints {
             member_id,
             presence: PresenceQueue::default(),
             presence_timer: None,
-            detect: false,
+            detection: Detection::Off,
             api,
             account: account.downgrade(),
             folder: None,
             listener: None,
+            history: None,
             search,
             cards: VecDeque::new(),
             outbox,
@@ -190,20 +194,21 @@ impl LiveBlueprints {
         this
     }
 
-    pub fn watch(&mut self, folder: Option<String>, detect: bool, cx: &mut Context<Self>) {
-        if self.folder == folder && self.detect == detect {
+    pub fn watch(&mut self, folder: Option<String>, detection: Detection, cx: &mut Context<Self>) {
+        if self.folder == folder && self.detection == detection {
             return;
         }
-        self.detect = detect;
+        self.detection = detection;
         if self.folder != folder {
             self.presence_timer = None;
             self.presence.pending = None;
         }
         self.listener = None;
+        self.history = None;
         self.folder = folder.clone();
         let Some(folder) = folder else { return };
         let (tx, rx) = async_channel::unbounded();
-        let monitor = Monitor::start(folder, detect, move |event| {
+        let monitor = Monitor::start(folder, detection, move |event| {
             let _ = tx.try_send(event);
         });
         let task = cx.spawn(async move |view, cx| {
@@ -236,6 +241,7 @@ impl LiveBlueprints {
                     cx.notify();
                 });
             }
+            Event::History { keys, catalog } => self.recover(keys, catalog, cx),
             Event::Acquisition {
                 serial,
                 label,
@@ -250,14 +256,14 @@ impl LiveBlueprints {
                     "Choisis la recette à associer."
                 };
                 if revisited {
-                    if let Some(card) = self.cards.iter_mut().find(|c| c.serial == serial) {
+                    if let Some(card) = self.cards.iter_mut().find(|c| c.serial == Some(serial)) {
                         id = card.id.clone();
                         card.unidentified = Some(catalog.clone());
                         card.status = prompt.into();
                     }
                 } else {
                     self.cards.push_back(Acquisition {
-                        serial,
+                        serial: Some(serial),
                         id: id.clone(),
                         name: label,
                         unidentified: Some(catalog.clone()),
@@ -272,6 +278,92 @@ impl LiveBlueprints {
                 cx.notify();
             }
         }
+    }
+
+    fn recover(&mut self, keys: Vec<String>, catalog: Arc<Catalog>, cx: &mut Context<Self>) {
+        let Some(handle) = self
+            .account
+            .upgrade()
+            .and_then(|account| account.read(cx).member().map(|m| m.handle.clone()))
+        else {
+            return;
+        };
+        let api = self.api.clone();
+        self.history = Some(cx.spawn(async move |view, cx| {
+            let mut delay = Duration::from_secs(3);
+            let rows = loop {
+                let api = api.clone();
+                match cx.background_spawn(async move { api.blueprints() }).await {
+                    Ok(rows) => break rows,
+                    Err(ApiError::InvalidToken) => {
+                        let _ = view.update(cx, |this, cx| {
+                            let _ = this
+                                .account
+                                .update(cx, |account, cx| account.reject_token(&this.api, cx));
+                        });
+                        return;
+                    }
+                    Err(error) => {
+                        let retry = matches!(error, ApiError::Backend(_));
+                        let message = format!(
+                            "Vérification des blueprints en attente · {}",
+                            error.message()
+                        );
+                        if view
+                            .update(cx, |this, cx| this.on_event(Event::Status(message), cx))
+                            .is_err()
+                            || !retry
+                        {
+                            return;
+                        }
+                        cx.background_executor().timer(delay).await;
+                        delay = (delay * 2).min(Duration::from_secs(120));
+                    }
+                }
+            };
+            let _ = view.update(cx, |this, cx| {
+                if !this.current_session(cx) || this.detection != Detection::WithHistory {
+                    return;
+                }
+                if delay > Duration::from_secs(3) {
+                    this.on_event(Event::Status("Surveillance du journal active.".into()), cx);
+                }
+                let owned = rows
+                    .iter()
+                    .filter(|row| {
+                        row.holders
+                            .split(',')
+                            .any(|h| h.trim().eq_ignore_ascii_case(&handle))
+                    })
+                    .map(|row| row.name.as_str());
+                let pending = this
+                    .pending
+                    .iter()
+                    .filter_map(|entry| entry.payload["blueprints"][0]["name"].as_str());
+                let known: HashSet<_> = owned
+                    .chain(pending)
+                    .filter_map(|name| catalog.canonical_key(&blueprint_import::recipe_key(name)))
+                    .collect();
+                for key in keys {
+                    if known.contains(key.as_str()) {
+                        continue;
+                    }
+                    match blueprint_import::prepare_payload(&catalog, std::slice::from_ref(&key)) {
+                        Ok(payload) => {
+                            this.queue_import(
+                                Pending {
+                                    id: format!("bp_{}", Uuid::new_v4()),
+                                    payload,
+                                    recovered_name: Some(catalog.names[&key].clone()),
+                                },
+                                cx,
+                            );
+                        }
+                        Err(error) => this.on_event(Event::Status(error), cx),
+                    }
+                }
+            });
+        }));
     }
 
     fn dismiss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -367,12 +459,21 @@ impl LiveBlueprints {
         })
     }
 
+    fn queue_import(&mut self, pending: Pending, cx: &mut Context<Self>) -> bool {
+        let saved = self
+            .outbox
+            .as_ref()
+            .is_some_and(|q| q.save(&pending).is_ok());
+        self.pending.push_back(pending);
+        self.flush(cx);
+        saved
+    }
+
     fn resolve(&mut self, id: &str, key: &str, catalog: &Catalog, cx: &mut Context<Self>) {
-        let card = self.cards.iter_mut().find(|c| c.id == id);
         let payload = match blueprint_import::prepare_payload(catalog, &[key.to_owned()]) {
             Ok(payload) => payload,
             Err(message) => {
-                if let Some(card) = card {
+                if let Some(card) = self.cards.iter_mut().find(|c| c.id == id) {
                     card.status = message;
                 }
                 return;
@@ -383,13 +484,10 @@ impl LiveBlueprints {
         let pending = Pending {
             id: id.clone(),
             payload,
+            recovered_name: None,
         };
-        let saved = self
-            .outbox
-            .as_ref()
-            .is_some_and(|q| q.save(&pending).is_ok());
-        let visible = card.is_some();
-        if let Some(card) = card {
+        let saved = self.queue_import(pending, cx);
+        if let Some(card) = self.cards.iter_mut().find(|c| c.id == id) {
             card.name = name.clone();
             card.unidentified = None;
             card.status = if saved {
@@ -398,12 +496,11 @@ impl LiveBlueprints {
                 "Sauvegarde locale indisponible. Enregistrement en attente…"
             }
             .into();
+            self.load_recipe(id, name, cx);
         }
-        self.pending.push_back(pending);
-        self.flush(cx);
-        if !visible {
-            return;
-        }
+    }
+
+    fn load_recipe(&mut self, id: String, name: String, cx: &mut Context<Self>) {
         let request = cx.background_spawn(async move { blueprint_wiki::recipe(&name, None) });
         cx.spawn(async move |view, cx| {
             let recipe = request.await;
@@ -475,6 +572,22 @@ impl LiveBlueprints {
                         .into();
                         if result.wishlist_removed > 0 {
                             message.push_str(" Retiré de ta wishlist.");
+                        }
+                        // A live acquisition or another client may have imported it since the scan.
+                        if result.added > 0
+                            && let Some(name) = entry.recovered_name
+                            && this.current_session(cx)
+                        {
+                            this.cards.push_back(Acquisition {
+                                serial: None,
+                                id: entry.id.clone(),
+                                name: name.clone(),
+                                unidentified: None,
+                                status: message.clone(),
+                                recipe: None,
+                            });
+                            let _ = this.chime.try_send(());
+                            this.load_recipe(entry.id.clone(), name, cx);
                         }
                         // The backend deduplicates possession if cleanup fails or the app exits mid-request.
                         if let Some(outbox) = &this.outbox {
@@ -691,7 +804,7 @@ fn play_chime() {}
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::{Catalog, Connection, LiveBlueprints};
+    use super::{Catalog, Connection, Detection, LiveBlueprints};
     use crate::{
         backend::{Member, tests::fixture_with_timeout},
         theme::{self, Preferences},
@@ -762,7 +875,11 @@ mod tests {
                     });
                     data.update(cx, |d, cx| d.visit(Some(View::Members), cx));
                     live.update(cx, |v, cx| {
-                        v.watch(Some(folder.to_string_lossy().into_owned()), false, cx)
+                        v.watch(
+                            Some(folder.to_string_lossy().into_owned()),
+                            Detection::Off,
+                            cx,
+                        )
                     });
                     entities = Some((account, data));
                     live
@@ -801,6 +918,127 @@ mod tests {
         assert_eq!(requests[1].body["presence_at"], time);
         assert_eq!(requests[1].body["location"], "Orison · Crusader · Stanton");
         assert_eq!(requests[1].body["shard"], "pub_euw1b_1_510");
+    }
+
+    #[test]
+    #[ignore = "requires Windows desktop and LOCALAPPDATA in an isolated temporary directory"]
+    fn startup_notifies_only_for_confirmed_new_personal_blueprints() {
+        use crate::backend::tests::MockResponse;
+        let local = std::env::var_os("LOCALAPPDATA").unwrap();
+        assert!(std::path::Path::new(&local).starts_with(std::env::temp_dir()));
+        let directory = tempfile::tempdir().unwrap();
+        let folder = directory.path().join("LIVE");
+        fs::create_dir_all(folder.join("logbackups")).unwrap();
+        let notice = |name: &str| {
+            format!(
+                "<time> [Notice] <SHUDEvent_OnNotification> Added notification \"Received Blueprint: {name}: \" [42] to queue.\n"
+            )
+        };
+        fs::write(
+            folder.join("Game.log"),
+            notice("Owned") + &notice("Concurrent"),
+        )
+        .unwrap();
+        fs::write(
+            folder.join("logbackups/last.log"),
+            notice("Surveyor").repeat(2),
+        )
+        .unwrap();
+        storage::write_json(
+            &storage::app_data_dir()
+                .unwrap()
+                .join("blueprint-categories.json"),
+            &Catalog {
+                names: ["Owned", "Concurrent", "Surveyor"]
+                    .into_iter()
+                    .map(|name| (name.to_lowercase(), name.to_owned()))
+                    .collect(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (api, server) = fixture_with_timeout(
+            vec![
+                MockResponse::status(
+                    503,
+                    json!({"error":{"code":"temporary","message":"temporary"}}),
+                ),
+                MockResponse::ok(json!([
+                    {"name":"Owned [BP]","holders":"Lin, ADA"},
+                    {"name":"Surveyor","holders":"Ada2, Lin"}
+                ])),
+                MockResponse::ok(json!({"player":"Ada","added":0,"existing":1})),
+                MockResponse::ok(
+                    json!({"player":"Ada","added":1,"existing":0,"wishlist_removed":1}),
+                ),
+            ],
+            Duration::from_secs(30),
+        );
+        gpui_kit::application()
+            .with_assets(gpui_kit::assets::Assets)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                Theme::change(ThemeMode::Dark, None, cx);
+                theme::load_fonts(cx).unwrap();
+                let mut entities = None;
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    let member: Member = serde_json::from_value(
+                        json!({"id":"pilot-1","handle":"Ada","display_name":"Pilot"}),
+                    )
+                    .unwrap();
+                    let account = cx.new(|cx| Connection::new(window, cx));
+                    account.update(cx, |a, cx| a.install_test_session(api, member, cx));
+                    let api = account.read(cx).api().unwrap().clone();
+                    let data = cx.new(|_| {
+                        crate::corporation::Corporation::new(api.clone(), account.downgrade())
+                    });
+                    let live =
+                        cx.new(|cx| LiveBlueprints::new(data, account.clone(), api, window, cx));
+                    entities = Some((account, live.clone()));
+                    live
+                })
+                .unwrap();
+                let (account, live) = entities.unwrap();
+                live.update(cx, |v, cx| {
+                    v.watch(
+                        Some(folder.to_string_lossy().into_owned()),
+                        Detection::WithHistory,
+                        cx,
+                    )
+                });
+                let executor = cx.background_executor().clone();
+                cx.spawn(async move |cx| {
+                    for _ in 0..400 {
+                        executor.timer(Duration::from_millis(50)).await;
+                        if cx.update(|cx| {
+                            let v = live.read(cx);
+                            !v.cards.is_empty() && v.pending.is_empty()
+                        }) {
+                            break;
+                        }
+                    }
+                    cx.update(|cx| {
+                        let v = live.read(cx);
+                        assert_eq!(v.cards.len(), 1, "{:?}", account.read(cx).journal_status);
+                        assert_eq!(v.cards[0].name, "Surveyor");
+                        assert_eq!(
+                            v.cards[0].status,
+                            "Ajouté à tes blueprints. Retiré de ta wishlist."
+                        );
+                        assert!(v.outbox.as_ref().unwrap().load().unwrap().0.is_empty());
+                        cx.quit();
+                    });
+                })
+                .detach();
+            });
+        let requests = server.join().unwrap();
+        assert_eq!(requests.len(), 4);
+        for request in &requests[..2] {
+            assert_eq!(request.method, "GET");
+            assert_eq!(request.path, "/v1/blueprints");
+        }
+        assert_eq!(requests[2].body["blueprints"][0]["name"], "Concurrent");
+        assert_eq!(requests[3].body["blueprints"][0]["name"], "Surveyor");
     }
 
     #[test]
@@ -867,7 +1105,7 @@ mod tests {
                     })
                     .unwrap();
                 let (account, live) = entities.unwrap();
-                live.update(cx, |v,cx| v.watch(Some(folder.to_string_lossy().into_owned()),true,cx));
+                live.update(cx, |v,cx| v.watch(Some(folder.to_string_lossy().into_owned()),Detection::WithHistory,cx));
                 let executor = cx.background_executor().clone();
                 cx.spawn(async move |cx| {
                     for _ in 0..200 {
@@ -898,7 +1136,14 @@ mod tests {
                     cx.update(|cx| {
                         cx.update_window(handle, |_, window, cx| {
                             live.update(cx, |v, cx| {
-                                assert!(!window.is_window_active());
+                                // GPUI can retain focus while the native window is minimized.
+                                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                                use windows_sys::Win32::UI::WindowsAndMessaging::IsIconic;
+                                let RawWindowHandle::Win32(handle) = HasWindowHandle::window_handle(window).unwrap().as_raw() else {
+                                    unreachable!()
+                                };
+                                // SAFETY: the test window is alive for this update.
+                                assert_ne!(unsafe { IsIconic(handle.hwnd.get() as _) }, 0);
                                 assert_eq!(v.cards[0].status, "Ajouté à tes blueprints. Retiré de ta wishlist.");
                                 assert_eq!(v.cards[1].status, "Déjà recensé dans tes blueprints.");
                                 v.dismiss(window, cx);

@@ -710,7 +710,7 @@ fn qualify_component(name: &str, candidate: &str, catalog: &Catalog) -> String {
     candidate.to_owned()
 }
 
-struct LazyResolver<'a, F> {
+pub(crate) struct LazyResolver<'a, F> {
     root: &'a Path,
     catalog: &'a Catalog,
     resources: Option<&'a Path>,
@@ -722,7 +722,7 @@ struct LazyResolver<'a, F> {
 }
 
 impl<'a, F: FnOnce() -> Labels> LazyResolver<'a, F> {
-    fn new(
+    pub(crate) fn new(
         root: &'a Path,
         catalog: &'a Catalog,
         resources: Option<&'a Path>,
@@ -835,7 +835,7 @@ impl<'a, F: FnOnce() -> Labels> LazyResolver<'a, F> {
         Ok(Some(qualify_component(name, candidate, self.catalog)))
     }
 
-    fn resolve(
+    pub(crate) fn resolve(
         &mut self,
         name: &str,
         associations: &Associations,
@@ -875,23 +875,26 @@ pub(crate) fn current_log(root: &Path) -> PathBuf {
 }
 
 pub fn find_live(folder: &Path) -> Result<PathBuf, String> {
-    [
+    let candidates = [
         folder.to_owned(),
         folder.join("LIVE"),
         folder.join("StarCitizen").join("LIVE"),
-    ]
-    .into_iter()
-    .find(|path| {
-        current_log(path).is_file()
-            || path.join("logbackups").is_dir()
-            || (path.is_dir()
-                && path
-                    .file_name()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("LIVE")))
-    })
-    .ok_or_else(|| {
-        "Choisis StarCitizen ou son dossier LIVE, qui contient game.log ou logbackups.".into()
-    })
+    ];
+    if let Some(live) = candidates.iter().find(|path| current_log(path).is_file()) {
+        return Ok(live.clone());
+    }
+    candidates
+        .into_iter()
+        .find(|path| {
+            path.join("logbackups").is_dir()
+                || (path.is_dir()
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name.eq_ignore_ascii_case("LIVE")))
+        })
+        .ok_or_else(|| {
+            "Choisis StarCitizen ou son dossier LIVE, qui contient game.log ou logbackups.".into()
+        })
 }
 
 #[derive(Debug)]

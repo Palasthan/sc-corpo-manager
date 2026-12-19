@@ -264,25 +264,48 @@ fn fill_missions(
     }
 }
 
+const QUOTES: [char; 8] = ['"', '\'', '«', '»', '“', '”', '‘', '’'];
+
+fn catalog_recipe(
+    query: &str,
+    target: &str,
+    request: &mut impl FnMut(Url) -> Result<Value, String>,
+) -> Result<Option<Url>, String> {
+    let mut url = api_url("/api/blueprints");
+    url.query_pairs_mut()
+        .append_pair("filter[query]", query)
+        .append_pair("page[size]", "100");
+    let response = request(url)?;
+    let entries = response["data"]
+        .as_array()
+        .ok_or("Catalogue de blueprints indisponible sur le Wiki.")?;
+    Ok(entries.iter().find_map(|row| {
+        if normalized(row["output_name"].as_str()?) != target {
+            return None;
+        }
+        let id = id(&row["uuid"])?;
+        Some(api_url(&format!("/api/blueprints/{id}")))
+    }))
+}
+
 fn find_recipe(
     name: &str,
     mut request: impl FnMut(Url) -> Result<Value, String>,
 ) -> Result<Option<Url>, String> {
     let name = name.trim();
-    let mut url = api_url("/api/blueprints");
-    url.query_pairs_mut()
-        .append_pair("filter[output_name]", name)
-        .append_pair("page[size]", "10");
     let target = normalized(name);
-    if let Ok(response) = request(url)
-        && let Some(id) = rows(&response["data"]).iter().find_map(|row| {
-            let result = row["output_name"].as_str()?;
-            (normalized(result) == target)
-                .then(|| id(&row["uuid"]))
-                .flatten()
-        })
-    {
-        return Ok(Some(api_url(&format!("/api/blueprints/{id}"))));
+    let exact = catalog_recipe(name, &target, &mut request);
+    if let Ok(Some(url)) = exact {
+        return Ok(Some(url));
+    }
+    // /api/search rejects quotes (422). A shorter catalog query also handles
+    // different quote styles and non-breaking spaces in the Wiki's output name.
+    if name.contains(QUOTES) {
+        let fragment = name.split(QUOTES).map(str::trim).find(|s| !s.is_empty());
+        return match fragment {
+            Some(query) => catalog_recipe(query, &target, &mut request),
+            None => exact,
+        };
     }
     let response = request(search_url(name))?;
     let groups = response["data"]
@@ -322,14 +345,20 @@ fn recipe_url(value: &Value) -> Option<Url> {
     .then_some(detail)
 }
 
+impl Ingredient {
+    pub(super) fn from_wiki(row: &Value) -> Self {
+        Self {
+            source_id: id(&row["resource_type_uuid"]).or_else(|| id(&row["item_uuid"])),
+            name: string(&row["name"]).unwrap_or_else(|| "Matériau".into()),
+            quantity: row["quantity"].as_f64(),
+            quantity_scu: row["quantity_scu"].as_f64(),
+            ..Self::default()
+        }
+    }
+}
+
 fn ingredient(client: &Client, row: &Value) -> Ingredient {
-    let mut detail = Ingredient {
-        source_id: id(&row["resource_type_uuid"]).or_else(|| id(&row["item_uuid"])),
-        name: string(&row["name"]).unwrap_or_else(|| "Matériau".into()),
-        quantity: row["quantity"].as_f64(),
-        quantity_scu: row["quantity_scu"].as_f64(),
-        ..Ingredient::default()
-    };
+    let mut detail = Ingredient::from_wiki(row);
     if row["kind"] == "item" {
         if let Some(item) = id(&row["item_uuid"]).and_then(|id| item(client, id)) {
             detail.image = image(&item, ImageSpec::ICON);
@@ -437,7 +466,7 @@ fn rows(value: &Value) -> &[Value] {
 }
 
 pub(super) fn normalized(name: &str) -> String {
-    name.replace(['"', '\'', '«', '»'], "")
+    name.replace(QUOTES, "")
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -479,6 +508,75 @@ mod tests {
         assert_eq!(mission.scope.as_deref(), Some("Hauling"));
         assert_eq!(mission.cooldown_seconds, Some(65));
         assert_eq!(mission.chance, Some(0.5));
+    }
+
+    #[test]
+    fn quoted_recipe_uses_the_blueprint_query_and_checks_the_variant() {
+        let name = r#"Arclight "Midnight" Pistol"#;
+        let wanted = "494617be-9487-4919-93ae-d17c059d4639";
+        let url = find_recipe(name, |url| {
+            assert_eq!(url.path(), "/api/blueprints");
+            let query: HashMap<_, _> = url.query_pairs().collect();
+            assert_eq!(query["filter[query]"], name);
+            Ok(json!({"data": [
+                {"output_name": "Arclight Pistol", "uuid": Uuid::nil()},
+                {"output_name": name, "uuid": wanted}
+            ]}))
+        })
+        .unwrap();
+        assert_eq!(url, Some(api_url(&format!("/api/blueprints/{wanted}"))));
+    }
+
+    #[test]
+    fn quoted_recipe_retries_typography_variants_without_using_global_search() {
+        let mut queries = Vec::new();
+        let name = r#"P8-SC "Midnight" SMG"#;
+        let url = find_recipe(name, |url| {
+            assert_eq!(url.path(), "/api/blueprints");
+            let query: HashMap<_, _> = url.query_pairs().collect();
+            queries.push(query["filter[query]"].to_string());
+            if queries.len() == 1 {
+                return Ok(json!({"data": []}));
+            }
+            Ok(json!({"data": [
+                {"output_name": "P8-SC “Warhawk” SMG", "uuid": Uuid::nil()},
+                {"output_name": "P8-SC\u{a0}“Midnight” SMG", "uuid": "ac82c642-ce82-49da-b18c-fce3c820ba34"}
+            ]}))
+        }).unwrap();
+        assert_eq!(queries, [name, "P8-SC"]);
+        assert_eq!(
+            url,
+            Some(api_url(
+                "/api/blueprints/ac82c642-ce82-49da-b18c-fce3c820ba34"
+            ))
+        );
+        assert_eq!(
+            find_recipe(name, |url| {
+                assert_eq!(url.path(), "/api/blueprints");
+                Ok(json!({"data": [{"output_name": "P8-SC SMG", "uuid": Uuid::nil()}]}))
+            }),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    #[ignore = "requires access to the public Star Citizen Wiki"]
+    fn live_quoted_blueprints_resolve_to_the_correct_detail() {
+        let client = wiki_client().unwrap();
+        for name in [
+            r#"Arclight "Midnight" Pistol"#,
+            r#"P8-SC "Midnight" SMG"#,
+            "SW16BR1 “Buzzsaw” Repeater",
+        ] {
+            let url = find_recipe(name, |url| get(&client, url))
+                .unwrap()
+                .expect(name);
+            let detail: Value = get(&client, url).unwrap();
+            assert_eq!(
+                normalized(detail["data"]["output_name"].as_str().unwrap()),
+                normalized(name)
+            );
+        }
     }
 
     #[test]

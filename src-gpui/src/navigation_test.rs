@@ -44,6 +44,21 @@ fn request_accessibility_tree(window: &gpui_kit::Window) {
 #[ignore = "requires the Windows desktop and a temporary LOCALAPPDATA directory"]
 fn renders_every_tab_with_an_authenticated_session() {
     assert!(Preferences::load().unwrap().endpoint.is_empty());
+    let root = corpo_core::storage::app_data_dir().unwrap();
+    assert!(root.starts_with(std::env::temp_dir()));
+    let game = tempfile::tempdir().unwrap();
+    std::fs::write(
+        game.path().join("Game.log"),
+        "<time> [Notice] <SHUDEvent_OnNotification> Added notification \"Received Blueprint: Surveyor: \" [42] to queue.\n",
+    ).unwrap();
+    corpo_core::storage::write_json(
+        &root.join("blueprint-categories.json"),
+        &corpo_core::blueprint_monitor::Catalog {
+            names: [("surveyor".into(), "Surveyor".into())].into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
     let profile = json!({ "id": "pilot-1", "handle": "Ada", "display_name": "Ada" });
     let other = json!({ "id": "pilot-2", "handle": "Lin", "display_name": "Lin" });
     let (api, server) = fixture(vec![
@@ -51,9 +66,9 @@ fn renders_every_tab_with_an_authenticated_session() {
         json!({
             "members": [profile, other], "ships": [], "operations": [], "participants": []
         }),
-        // Hangar reads the corporation tables and the catalogue concurrently.
-        json!({ "expenses": [], "refinery": [] }),
+        // Visit Blueprints before Hangar so its catalogue read has its own response.
         json!([]),
+        json!({ "expenses": [], "refinery": [] }),
         json!([]),
         json!([]),
     ]);
@@ -89,6 +104,36 @@ fn renders_every_tab_with_an_authenticated_session() {
             .detach();
             let executor = cx.background_executor().clone();
             cx.spawn(async move |cx| {
+                executor.timer(Duration::from_millis(250)).await;
+                cx.update(|cx| {
+                    assert!(account.read(cx).needs_game_setup());
+                    assert!(shell.read(cx).corporation.is_none());
+                    account.update(cx, |account, cx| account.defer_game_folder(cx));
+                    assert!(!account.read(cx).needs_game_setup());
+                    assert!(!account.read(cx).offers_blueprint_import());
+                    cx.update_window(window, |_, window, cx| {
+                        account.update(cx, |a, cx| a.set_test_game_folder(game.path(), window, cx));
+                    })
+                    .unwrap();
+                });
+                for _ in 0..100 {
+                    executor.timer(Duration::from_millis(50)).await;
+                    if cx.update(|cx| account.read(cx).journal_status.is_some()) {
+                        break;
+                    }
+                }
+                cx.update(|cx| {
+                    assert!(account.read(cx).offers_blueprint_import());
+                    cx.update_window(window, |_, window, cx| {
+                        shell.update(cx, |shell, cx| {
+                            shell.open_blueprint_import(window, cx);
+                            assert!(shell.page == Page::Blueprints);
+                            assert!(shell.catalog.as_ref().unwrap().read(cx).import_selected());
+                            assert!(!account.read(cx).offers_blueprint_import());
+                        });
+                    })
+                    .unwrap();
+                });
                 let pages = Page::dock_entries().map(|(page, _, _)| page).chain([
                     Page::Dashboard,
                     Page::Fleet,
@@ -155,6 +200,7 @@ fn renders_every_tab_with_an_authenticated_session() {
     assert!(finished.load(Ordering::Relaxed));
     let calls = server.join().unwrap();
     assert_eq!(calls[0].path, "/v1/me");
+    assert_eq!(calls[2].path, "/v1/blueprints");
     assert_eq!(calls[4].path, "/v1/stock");
     assert_eq!(calls[5].path, "/v1/salvage");
 }
@@ -169,6 +215,20 @@ fn startup_invitations_defer_retry_and_follow_the_authenticated_session() {
     use gpui_kit::{Keystroke, component::WindowExt};
 
     assert!(Preferences::load().unwrap().endpoint.is_empty());
+    let game = tempfile::tempdir().unwrap();
+    assert!(
+        corpo_core::storage::app_data_dir()
+            .unwrap()
+            .starts_with(std::env::temp_dir())
+    );
+    std::fs::write(game.path().join("Game.log"), "").unwrap();
+    corpo_core::blueprint_import::save_blueprint_folder(game.path().to_str().unwrap()).unwrap();
+    Preferences {
+        detect_blueprints: false,
+        ..Preferences::default()
+    }
+    .save()
+    .unwrap();
     let member = json!({"id":"pilot", "handle":"Ada", "display_name":"Ada"});
     let tables = json!({
         "members":[member], "ships":[],

@@ -443,13 +443,16 @@ impl Refinery {
                     })),
             )
             .child(
-                Button::new(format!("refinery-delete-{id}"))
-                    .danger()
-                    .label("Supprimer")
-                    .disabled(busy)
-                    .on_click(cx.listener(move |this, _, window, cx| {
+                crate::theme::delete_button(
+                    format!("refinery-delete-{id}"),
+                    "Supprimer le dépôt de fonderie",
+                )
+                .disabled(busy)
+                .on_click(
+                    cx.listener(move |this, _, window, cx| {
                         this.delete(id.clone(), &ore, window, cx)
-                    })),
+                    }),
+                ),
             )
     }
 

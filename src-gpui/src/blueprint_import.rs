@@ -1,6 +1,5 @@
 use std::{
     collections::{BTreeSet, HashMap},
-    path::Path,
     sync::Arc,
 };
 
@@ -31,7 +30,6 @@ pub struct BlueprintImport {
     api: Arc<Authenticated>,
     account: WeakEntity<Connection>,
     state: ImportState,
-    folder: Entity<InputState>,
     search: Entity<InputState>,
     analysis: Option<Analysis>,
     selected: BTreeSet<String>,
@@ -51,29 +49,8 @@ impl BlueprintImport {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (folder, error) = match blueprint_import::blueprint_folder() {
-            Ok(folder) => (folder, None),
-            Err(error) => (String::new(), Some(error)),
-        };
-        let folder = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value(folder)
-                .placeholder("Dossier StarCitizen ou LIVE")
-        });
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Nom ou catégorie"));
-        cx.subscribe_in(&folder, window, |this, _, event, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
-                this.scan(true, window, cx);
-            }
-        })
-        .detach();
         cx.subscribe(&search, |_, _, event, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        })
-        .detach();
-        cx.subscribe(&folder, |_, _, event, cx| {
             if matches!(event, InputEvent::Change) {
                 cx.notify();
             }
@@ -83,7 +60,6 @@ impl BlueprintImport {
             api,
             account,
             state: ImportState::default(),
-            folder,
             search,
             analysis: None,
             selected: BTreeSet::new(),
@@ -91,70 +67,35 @@ impl BlueprintImport {
             busy: false,
             progress: None,
             status: None,
-            error,
+            error: None,
         }
     }
 
-    fn choose_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.busy {
-            return;
-        }
-        self.busy = true;
-        self.error = None;
-        let path = self.folder.read(cx).value().trim().to_owned();
-        let task = cx.background_spawn(async move {
-            let mut dialog = rfd::FileDialog::new().set_title("Choisir le dossier Star Citizen");
-            if Path::new(&path).is_dir() {
-                dialog = dialog.set_directory(path);
-            }
-            dialog.pick_folder()
-        });
-        cx.spawn_in(window, async move |view, cx| {
-            let selected = task.await;
-            let _ = cx.update(|window, cx| {
-                let _ = view.update(cx, |this, cx| {
-                    if let Some(path) = selected {
-                        let folder = path.to_string_lossy().into_owned();
-                        match blueprint_import::save_blueprint_folder(&folder) {
-                            Ok(()) => {
-                                let _ = this.account.update(cx, |account, cx| {
-                                    account.blueprint_folder = folder;
-                                    cx.notify();
-                                });
-                            }
-                            Err(error) => this.error = Some(error),
-                        }
-                        this.folder.update(cx, |input, cx| {
-                            input.set_value(path.to_string_lossy().into_owned(), window, cx)
-                        });
-                    }
-                    this.busy = false;
-                    cx.notify();
-                });
-            });
-        })
-        .detach();
-        cx.notify();
+    fn game_folder(&self, cx: &App) -> Option<String> {
+        self.account.upgrade()?.read(cx).game_folder()
     }
 
     fn scan(&mut self, read_logs: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
-        let folder = self.folder.read(cx).value().trim().to_owned();
-        if read_logs && folder.is_empty() {
-            return;
-        }
+        let folder = if read_logs {
+            let Some(folder) = self.game_folder(cx) else {
+                return;
+            };
+            Some(folder)
+        } else {
+            None
+        };
         self.busy = true;
         self.error = None;
         self.status = None;
         self.progress = Some("Préparation de l’analyse…".into());
         let state = self.state.clone();
         let (progress, updates) = async_channel::unbounded();
-        let scanned_folder = folder.clone();
         let task = cx.background_spawn(async move {
             blueprint_import::scan_blueprints(
-                read_logs.then_some(folder.as_str()),
+                folder.as_deref(),
                 |text| {
                     let _ = progress.try_send(text);
                 },
@@ -177,12 +118,6 @@ impl BlueprintImport {
                     this.progress = None;
                     match result {
                         Ok(analysis) => {
-                            if read_logs && analysis.profile_warning.is_none() {
-                                let _ = this.account.update(cx, |account, cx| {
-                                    account.blueprint_folder = scanned_folder;
-                                    cx.notify();
-                                });
-                            }
                             this.status = Some(if read_logs {
                                 format!("Journaux lus · {} — Recettes reconnues · {} — Notifications non reconnues · {}",
                                     analysis.files_read, analysis.recipes.len(), analysis.unknown)
@@ -298,40 +233,20 @@ impl BlueprintImport {
     }
 
     fn scan_controls(&self, cx: &Context<Self>) -> Div {
-        let has_folder = !self.folder.read(cx).value().trim().is_empty();
+        let has_folder = self.game_folder(cx).is_some();
         card()
             .child(heading("Journaux Star Citizen"))
-            .child(muted("Ce dossier sert aussi à partager automatiquement ta shard, ta position et l’heure du dernier changement avec la corporation."))
+            .child(muted(if has_folder {
+                "L’analyse utilise le dossier défini dans Paramètres → Star Citizen."
+            } else {
+                "Configure le dossier du jeu dans Paramètres → Star Citizen pour analyser les journaux."
+            }))
             .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.folder)
-                                .w_full()
-                                .accessibility_id("blueprints.import.folder")
-                                .disabled(self.busy),
-                        ),
-                    )
-                    .child(
-                        Button::new("choose-folder")
-                            .label("Parcourir…")
-                            .disabled(self.busy)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.choose_folder(window, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("scan-logs")
-                            .primary()
-                            .label("Analyser les journaux")
-                            .disabled(self.busy || !has_folder)
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.scan(true, window, cx)),
-                            ),
-                    ),
+                Button::new("scan-logs")
+                    .primary()
+                    .label("Analyser les journaux")
+                    .disabled(self.busy || !has_folder)
+                    .on_click(cx.listener(|this, _, window, cx| this.scan(true, window, cx))),
             )
             .when(self.analysis.is_none(), |panel| {
                 panel.child(
@@ -501,13 +416,7 @@ impl Render for BlueprintImport {
             .overflow_y_scroll()
             .child(self.scan_controls(cx))
             .when_some(self.analysis.as_ref(), |page, analysis| {
-                page.children(
-                    analysis
-                        .profile_warning
-                        .iter()
-                        .map(|warning| muted(warning.clone())),
-                )
-                .when(!analysis.unread.is_empty(), |page| {
+                page.when(!analysis.unread.is_empty(), |page| {
                     page.child(muted(format!(
                         "Fichiers absents ou illisibles · {}",
                         analysis.unread.join(", ")

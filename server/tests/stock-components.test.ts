@@ -134,6 +134,47 @@ describe("Stock & component stock", () => {
     expect((await h.request("GET", "/v1/stock", { token: TOKEN_ADA })).json).toHaveLength(0);
   });
 
+  it("relocates more than 100 stock lots at once without exceeding Cloudflare SQLite parameter limits", async () => {
+    const h = createTestHarness();
+    h.seedTokens([{ token: TOKEN_ADA, handle: "Ada" }]);
+
+    // Create 120 distinct lots across 2 locations (60 commodities x 2 locations -> merges into 60 at Orison)
+    const deposits = [];
+    for (let i = 1; i <= 120; i++) {
+      const commodityIndex = ((i - 1) % 60) + 1;
+      const location = i <= 60 ? "Lorville" : "Area18";
+      deposits.push({
+        requestId: `st_00000000-0000-4000-8000-${String(i).padStart(12, "0")}`,
+        data: {
+          commodity_uuid: `ore-${commodityIndex}`,
+          name: `Minerai ${commodityIndex}`,
+          location,
+          qty: 1.5,
+          unit: "scu",
+        },
+      });
+    }
+    const dep = await h.request("POST", "/v1/stock/deposits", {
+      token: TOKEN_ADA,
+      body: { deposits },
+    });
+    expect(dep.status).toBe(200);
+    const ids = dep.json.results.map((r: any) => r.item.id);
+    expect(ids).toHaveLength(120);
+
+    const moved = await h.request("POST", "/v1/stock/move", {
+      token: TOKEN_ADA,
+      body: { ids, location: "Orison" },
+    });
+    expect(moved.status).toBe(200);
+    expect(moved.json.rows).toHaveLength(60);
+    expect(moved.json.removed).toHaveLength(60);
+    expect(moved.json.rows.every((r: any) => r.location === "Orison" && r.qty === 3)).toBe(true);
+
+    const remaining = (await h.request("GET", "/v1/stock", { token: TOKEN_ADA })).json;
+    expect(remaining).toHaveLength(60);
+  });
+
   it("component stock keeps distinct copies, enforces optimistic revisions, and tombstones deletions", async () => {
     const h = createTestHarness();
     h.seedTokens([

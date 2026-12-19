@@ -15,6 +15,10 @@ export function createSqliteRunner(): { db: DatabaseSync; runner: SqlRunner } {
 
   const runner: SqlRunner = {
     exec<T extends SqlRow = SqlRow>(query: string, ...bindings: SqlValue[]): SqlCursor<T> {
+      // Mirror Cloudflare Durable Objects SQLite's 100 bound-parameter limit.
+      if (bindings.length > 100) {
+        throw new Error(`Too many SQL variables (${bindings.length} > 100)`);
+      }
       const trimmed = query.trim();
       const stmt = db.prepare(trimmed);
       const isRead =
@@ -22,10 +26,10 @@ export function createSqliteRunner(): { db: DatabaseSync; runner: SqlRunner } {
       const params = bindings as Array<string | number | null | Uint8Array>;
       if (isRead) {
         const rows = stmt.all(...params) as unknown as T[];
-        return { toArray: () => rows, rowsRead: rows.length };
+        return { toArray: () => rows };
       }
       stmt.run(...params);
-      return { toArray: () => [], rowsRead: 0 };
+      return { toArray: () => [] };
     },
     transactionSync<T>(closure: () => T): T {
       if (txDepth > 0) {
@@ -57,8 +61,8 @@ export interface TestHarness {
   request: (
     method: string,
     path: string,
-    options?: { token?: string | null; body?: unknown; headers?: Record<string, string> }
-  ) => Promise<{ status: number; json: any; headers: Headers }>;
+    options?: { token?: string | null; body?: unknown }
+  ) => Promise<{ status: number; json: any }>;
   seedTokens: (entries: Array<{ token: string; handle: string }>) => void;
 }
 
@@ -82,10 +86,7 @@ export function createTestHarness(appOptions: Partial<AppOptions> = {}): TestHar
   };
 
   const request: TestHarness["request"] = async (method, path, opts = {}) => {
-    const headers: Record<string, string> = {
-      Accept: "application/json",
-      ...(opts.headers ?? {}),
-    };
+    const headers: Record<string, string> = { Accept: "application/json" };
     if (opts.token) {
       headers["Authorization"] = `Bearer ${opts.token}`;
     }
@@ -104,7 +105,7 @@ export function createTestHarness(appOptions: Partial<AppOptions> = {}): TestHar
         json = text;
       }
     }
-    return { status: res.status, json, headers: res.headers };
+    return { status: res.status, json };
   };
 
   return { db, runner, app, request, seedTokens };

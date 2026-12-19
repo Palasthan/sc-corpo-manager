@@ -206,7 +206,7 @@ function depositSingleInTx(
   const candidates = db.all<StockRow>(
     `SELECT * FROM stock_lots
      WHERE commodity_uuid = ? AND location_key = ? AND unit = ?
-       AND (owner_id = ? OR (owner_id IS NULL AND owner_key = ?))`,
+       AND (owner_id = ? OR ((owner_id IS NULL OR owner_id = '') AND owner_key = ?))`,
     fields.commodity_uuid,
     fields.location_key,
     fields.unit,
@@ -310,7 +310,7 @@ function mergeStockInTx(
   const changedIds = new Set(changed.map((r) => r.id));
   const ownerKey = normalizeKey(member.handle);
   const ownedRows = db.all<StockRow>(
-    "SELECT * FROM stock_lots WHERE owner_id = ? OR (owner_id IS NULL AND owner_key = ?)",
+    "SELECT * FROM stock_lots WHERE owner_id = ? OR ((owner_id IS NULL OR owner_id = '') AND owner_key = ?)",
     member.id,
     ownerKey
   );
@@ -459,11 +459,19 @@ export function moveStockLots(
   const targetLocationKey = normalizeKey(trimmedLocation);
 
   return db.transaction(() => {
-    const placeholders = uniqueIds.map(() => "?").join(", ");
-    const moved = db.all<StockRow>(
-      `SELECT * FROM stock_lots WHERE id IN (${placeholders})`,
-      ...uniqueIds
-    );
+    // Cloudflare Durable Objects SQLite caps bound parameters at 100 per query.
+    const moved: StockRow[] = [];
+    const CHUNK_SIZE = 50;
+    for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+      const chunk = uniqueIds.slice(i, i + CHUNK_SIZE);
+      const placeholders = chunk.map(() => "?").join(", ");
+      moved.push(
+        ...db.all<StockRow>(
+          `SELECT * FROM stock_lots WHERE id IN (${placeholders})`,
+          ...chunk
+        )
+      );
+    }
     if (moved.some((row) => !ownsStock(row, member))) {
       throw forbidden();
     }

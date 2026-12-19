@@ -22,7 +22,6 @@ pub(crate) enum Table {
     CorpoBlueprints,
     WikiBlueprints,
     BlueprintWishlist,
-    Diagnostics,
 }
 
 #[derive(Clone, Copy)]

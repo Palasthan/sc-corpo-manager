@@ -424,39 +424,39 @@ impl Render for Discussion {
                                                 .gap_1()
                                                 .when(mine, |actions| {
                                                     actions.child(
-                                                        Button::new(format!("edit-{}", message.id))
-                                                            .ghost()
-                                                            .label("Modifier")
-                                                            .disabled(locked || self.edit.is_some())
-                                                            .on_click(cx.listener(
-                                                                move |this, _, w, cx| {
-                                                                    let field = cx.new(|cx| {
-                                                                        TextareaState::new(w, cx)
-                                                                            .default_value(
-                                                                                edit.text.clone(),
-                                                                            )
-                                                                    });
-                                                                    field
-                                                                        .read(cx)
-                                                                        .focus_handle(cx)
-                                                                        .focus(w, cx);
-                                                                    this.edit =
-                                                                        Some((edit.clone(), field));
-                                                                    cx.notify();
-                                                                },
-                                                            )),
-                                                    )
-                                                })
-                                                .child(
-                                                    Button::new(format!("delete-{}", message.id))
-                                                        .ghost()
-                                                        .label("Supprimer")
+                                                        crate::theme::edit_button(
+                                                            format!("edit-{}", message.id),
+                                                            "Modifier le message",
+                                                        )
                                                         .disabled(locked || self.edit.is_some())
                                                         .on_click(cx.listener(
                                                             move |this, _, w, cx| {
-                                                                this.delete(&delete, w, cx)
+                                                                let field = cx.new(|cx| {
+                                                                    TextareaState::new(w, cx)
+                                                                        .default_value(
+                                                                            edit.text.clone(),
+                                                                        )
+                                                                });
+                                                                field
+                                                                    .read(cx)
+                                                                    .focus_handle(cx)
+                                                                    .focus(w, cx);
+                                                                this.edit =
+                                                                    Some((edit.clone(), field));
+                                                                cx.notify();
                                                             },
                                                         )),
+                                                    )
+                                                })
+                                                .child(
+                                                    crate::theme::delete_button(
+                                                        format!("delete-{}", message.id),
+                                                        "Supprimer le message",
+                                                    )
+                                                    .disabled(locked || self.edit.is_some())
+                                                    .on_click(cx.listener(move |this, _, w, cx| {
+                                                        this.delete(&delete, w, cx)
+                                                    })),
                                                 ),
                                         )
                                     }),
@@ -532,7 +532,7 @@ mod tests {
             Duration::from_secs(15),
         );
         gpui_kit::application()
-            .with_assets(gpui_kit::assets::Assets)
+            .with_assets(crate::navigation::AppAssets)
             .run(move |cx| {
                 gpui_kit::init(cx);
                 let mut entities = None;

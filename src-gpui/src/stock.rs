@@ -902,27 +902,23 @@ impl Stock {
             .gap_1()
             .when(lot.owned_by(&self.member), |cell| {
                 cell.child(
-                    Button::new(format!("stock-edit-{}", lot.id))
+                    crate::theme::edit_button(format!("stock-edit-{}", lot.id), "Modifier le lot")
                         .small()
-                        .ghost()
-                        .label("Modifier")
                         .disabled(busy || !self.batch.is_empty())
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.open_form(edit.clone(), window, cx)
                         })),
                 )
                 .child(
-                    Button::new(format!("stock-delete-{}", lot.id))
-                        .small()
-                        .danger()
-                        .label("Suppr.")
-                        .disabled(busy)
-                        .accessibility_label("Supprimer le lot")
-                        .on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                this.delete(&remove, window, cx)
-                            }),
-                        ),
+                    crate::theme::delete_button(
+                        format!("stock-delete-{}", lot.id),
+                        "Supprimer le lot",
+                    )
+                    .small()
+                    .disabled(busy)
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.delete(&remove, window, cx)),
+                    ),
                 )
             })
     }
@@ -1716,7 +1712,7 @@ mod tests {
         let finished = Rc::new(std::cell::Cell::new(false));
         let completed = finished.clone();
         gpui_kit::application()
-            .with_assets(gpui_kit::assets::Assets)
+            .with_assets(crate::navigation::AppAssets)
             .run(move |cx| {
                 gpui_kit::init(cx);
                 gpui_kit::open_window(WindowOptions { show: false, focus: false, ..Default::default() }, cx, |window, cx| {

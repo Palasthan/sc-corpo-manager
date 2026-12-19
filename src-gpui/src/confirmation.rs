@@ -31,11 +31,11 @@ pub(crate) fn confirm(
     window.open_dialog(cx, move |dialog, _, _| {
         let confirmed_by_button = confirmed.clone();
         let confirmed_by_keyboard = confirmed.clone();
-        let submit = Button::new("confirm-action").track_focus(&submit_focus);
         let submit = match action {
-            Action::Delete => submit.danger().label("Supprimer"),
-            Action::Move => submit.primary().label("Déplacer"),
-        };
+            Action::Delete => crate::theme::delete_button("confirm-action", "Supprimer"),
+            Action::Move => Button::new("confirm-action").primary().label("Déplacer"),
+        }
+        .track_focus(&submit_focus);
         dialog
             .bg(rgba(CARD | 0xff))
             .border_color(rgba(BORDER))

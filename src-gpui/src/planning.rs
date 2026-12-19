@@ -1020,22 +1020,24 @@ impl Render for EventDetails {
                     .when(creator, |buttons| {
                         buttons
                             .child(
-                                Button::new("planning-edit-event")
-                                    .ghost()
-                                    .label("Modifier l’événement")
-                                    .disabled(busy)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.begin_edit(window, cx)
-                                    })),
+                                crate::theme::edit_button(
+                                    "planning-edit-event",
+                                    "Modifier l’événement",
+                                )
+                                .disabled(busy)
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.begin_edit(window, cx)),
+                                ),
                             )
                             .child(
-                                Button::new("planning-delete-event")
-                                    .danger()
-                                    .label("Supprimer l’événement")
-                                    .disabled(busy)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.delete(&title, window, cx)
-                                    })),
+                                crate::theme::delete_button(
+                                    "planning-delete-event",
+                                    "Supprimer l’événement",
+                                )
+                                .disabled(busy)
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| this.delete(&title, window, cx),
+                                )),
                             )
                     }),
             )

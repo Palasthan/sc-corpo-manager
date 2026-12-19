@@ -3,7 +3,6 @@ export type SqlRow = Record<string, SqlValue>;
 
 export interface SqlCursor<T extends SqlRow = SqlRow> {
   toArray(): T[];
-  readonly rowsRead?: number;
 }
 
 export interface SqlRunner {
@@ -11,26 +10,15 @@ export interface SqlRunner {
   transactionSync<T>(closure: () => T): T;
 }
 
-export interface RequestMetrics {
-  dbMs: number;
-  rowsRead: number;
-}
-
 export class DbContext {
   readonly runner: SqlRunner;
-  readonly metrics: RequestMetrics = { dbMs: 0, rowsRead: 0 };
 
   constructor(runner: SqlRunner) {
     this.runner = runner;
   }
 
   all<T extends SqlRow>(query: string, ...bindings: SqlValue[]): T[] {
-    const start = Date.now();
-    const cursor = this.runner.exec<T>(query, ...bindings);
-    const rows = cursor.toArray();
-    this.metrics.dbMs += Date.now() - start;
-    this.metrics.rowsRead += cursor.rowsRead ?? rows.length;
-    return rows;
+    return this.runner.exec<T>(query, ...bindings).toArray();
   }
 
   one<T extends SqlRow>(query: string, ...bindings: SqlValue[]): T | null {
@@ -39,11 +27,7 @@ export class DbContext {
   }
 
   run(query: string, ...bindings: SqlValue[]): void {
-    const start = Date.now();
-    const cursor = this.runner.exec(query, ...bindings);
-    cursor.toArray();
-    this.metrics.dbMs += Date.now() - start;
-    this.metrics.rowsRead += cursor.rowsRead ?? 0;
+    this.runner.exec(query, ...bindings).toArray();
   }
 
   transaction<T>(closure: () => T): T {

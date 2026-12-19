@@ -1,7 +1,8 @@
 use std::{
-    fs::File,
+    collections::HashSet,
+    fs::{self, File},
     io::{self, Read, Seek, SeekFrom},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -19,9 +20,20 @@ use crate::{
 use notify::{EventKind, RecursiveMode, Watcher};
 use same_file::Handle;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Detection {
+    Off,
+    LiveOnly,
+    WithHistory,
+}
+
 pub enum Event {
     Presence(PresenceSnapshot),
     Status(String),
+    History {
+        keys: Vec<String>,
+        catalog: Arc<Catalog>,
+    },
     Acquisition {
         serial: u64,
         label: String,
@@ -43,7 +55,7 @@ impl Drop for Monitor {
 impl Monitor {
     pub fn start(
         folder: String,
-        detect_blueprints: bool,
+        detection: Detection,
         emit: impl Fn(Event) + Send + Sync + 'static,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
@@ -51,15 +63,7 @@ impl Monitor {
         std::thread::spawn(move || {
             let result = storage::app_data_dir()
                 .map_err(|e| e.to_string())
-                .and_then(|root| {
-                    run(
-                        Path::new(&folder),
-                        &root,
-                        detect_blueprints,
-                        &stopped,
-                        &emit,
-                    )
-                });
+                .and_then(|root| run(Path::new(&folder), &root, detection, &stopped, &emit));
             if let Err(message) = result {
                 emit(Event::Status(message));
             }
@@ -71,7 +75,7 @@ impl Monitor {
 fn run(
     folder: &Path,
     root: &Path,
-    detect_blueprints: bool,
+    detection: Detection,
     stopped: &AtomicBool,
     emit: &(impl Fn(Event) + Sync),
 ) -> Result<(), String> {
@@ -100,7 +104,8 @@ fn run(
     let (send, lines) = mpsc::channel();
     std::thread::scope(|scope| {
         let mut worker = None;
-        let mut receiver = detect_blueprints.then_some(lines);
+        let mut receiver = (detection != Detection::Off).then_some(lines);
+        let mut history = Vec::new();
         // Tail fixes the initial EOF before the first callback. Loading the Wiki
         // earlier would classify acquisitions during the download as old ones.
         let mut presence: Option<PresenceTracker> = None;
@@ -126,8 +131,12 @@ fn run(
                         emit(Event::Presence(snapshot))
                     }
                 }
-                if !initial && detect_blueprints && text.contains("<SHUDEvent_OnNotification>") {
-                    let _ = send.send(line.to_vec());
+                if detection != Detection::Off && text.contains("<SHUDEvent_OnNotification>") {
+                    if !initial {
+                        let _ = send.send(line.to_vec());
+                    } else if detection == Detection::WithHistory {
+                        history.push(line.to_vec());
+                    }
                 }
             });
             match result {
@@ -140,7 +149,29 @@ fn run(
                     }
                     initial = false;
                     if let Some(lines) = receiver.take() {
-                        worker = Some(scope.spawn(|| identify(&dir, root, lines, stopped, emit)));
+                        let initial_lines = std::mem::take(&mut history);
+                        let dir = dir.as_path();
+                        worker = Some(scope.spawn(move || {
+                            identify(dir, root, lines, stopped, emit, |catalog, matcher| {
+                                if detection != Detection::WithHistory {
+                                    return;
+                                }
+                                // Keep the live notification worker responsive during archive reads.
+                                scope.spawn(move || {
+                                    let keys = history_keys(
+                                        dir,
+                                        root,
+                                        initial_lines,
+                                        &catalog,
+                                        &matcher,
+                                        stopped,
+                                    );
+                                    if !keys.is_empty() && !stopped.load(Ordering::Acquire) {
+                                        emit(Event::History { keys, catalog });
+                                    }
+                                });
+                            })
+                        }));
                     }
                 }
                 Err(error) if last_error != Some(error.kind()) => {
@@ -271,12 +302,79 @@ impl Tail {
     }
 }
 
+fn recent_backups(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<_> = fs::read_dir(dir.join("logbackups"))
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            let path = entry.path();
+            if !path.extension()?.eq_ignore_ascii_case("log") {
+                return None;
+            }
+            let meta = entry.metadata().ok()?;
+            meta.is_file().then_some((meta.modified().ok()?, path))
+        })
+        .collect();
+    files.sort_unstable_by(|a, b| b.cmp(a));
+    files.into_iter().take(5).map(|(_, path)| path).collect()
+}
+
+fn history_keys(
+    dir: &Path,
+    root: &Path,
+    initial_lines: Vec<Vec<u8>>,
+    catalog: &Catalog,
+    matcher: &inventory::NotificationMatcher,
+    stopped: &AtomicBool,
+) -> Vec<String> {
+    let mut labels = Vec::new();
+    let mut collect = |line: &[u8]| {
+        if let Ok(Some(label)) = inventory::notification(line, matcher) {
+            labels.push(label);
+        }
+    };
+    for line in initial_lines {
+        collect(&line);
+    }
+    for path in recent_backups(dir) {
+        if stopped.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        // Use the same bounded line reader as Game.log, without replaying presence.
+        let _ = Tail::default().refresh(&path, true, |line| {
+            if let Some(line) = line {
+                collect(line);
+            }
+        });
+    }
+    let associations = inventory::load_recipe_associations(&root.join("blueprint-aliases.json"));
+    let mut resolver = inventory::LazyResolver::new(dir, catalog, None, || {
+        inventory::load_catalog_labels(&root.join("blueprint-labels.json"), catalog, true)
+    });
+    let mut seen = HashSet::new();
+    let mut keys = Vec::new();
+    for label in labels {
+        if stopped.load(Ordering::Acquire) {
+            break;
+        }
+        if let Ok(Some(name)) = resolver.resolve(&label, &associations)
+            && let Some(key) = catalog.canonical_key(&inventory::recipe_key(&name))
+            && seen.insert(key)
+        {
+            keys.push(key.to_owned());
+        }
+    }
+    keys
+}
+
 fn identify(
     dir: &Path,
     root: &Path,
     lines: mpsc::Receiver<Vec<u8>>,
     stopped: &AtomicBool,
     emit: &(impl Fn(Event) + Sync),
+    start_history: impl FnOnce(Arc<Catalog>, Arc<inventory::NotificationMatcher>),
 ) -> Result<(), String> {
     static SERIAL: AtomicU64 = AtomicU64::new(1);
     let cache = root.join("blueprint-categories.json");
@@ -289,11 +387,12 @@ fn identify(
     };
     let mut catalog = Arc::new(load_catalog());
     let mut waiting = Vec::new();
+    let mut history = Some(start_history);
     loop {
         if stopped.load(Ordering::Acquire) {
             return Ok(());
         }
-        let matcher = inventory::read_notification_matcher(dir, None)?;
+        let matcher = Arc::new(inventory::read_notification_matcher(dir, None)?);
         let offline = catalog.names.is_empty();
         let publish = |serial, label: String, revisited| {
             let key = inventory::exact_catalog_match(&label, &catalog)
@@ -317,6 +416,9 @@ fn identify(
             });
         };
         if !offline {
+            if let Some(start) = history.take() {
+                start(catalog.clone(), matcher.clone());
+            }
             for (serial, label) in waiting.drain(..) {
                 publish(serial, label, true);
             }
@@ -399,6 +501,122 @@ mod tests {
     }
 
     #[test]
+    fn startup_recovers_current_and_five_newest_logs_once_without_replaying_presence() {
+        let root = tempdir().unwrap();
+        let live = root.path().join("LIVE");
+        let backups = live.join("logbackups");
+        fs::create_dir_all(&backups).unwrap();
+        let notice = |name: &str| {
+            format!(
+                "<time> [Notice] <SHUDEvent_OnNotification> Added notification \"Received Blueprint: {name}: \" [42] to queue.\n"
+            )
+        };
+        fs::write(live.join("Game.log"), notice("Surveyor")).unwrap();
+        let mut catalog = Catalog::default();
+        catalog.names.insert("surveyor".into(), "Surveyor".into());
+        catalog
+            .categories
+            .insert("surveyor industrial c".into(), "Radar".into());
+        for index in 0..6 {
+            let name = format!("Recipe {index}");
+            catalog
+                .names
+                .insert(inventory::recipe_key(&name), name.clone());
+            let path = backups.join(format!("backup-{}.LOG", 6 - index));
+            let mut file = File::create(path).unwrap();
+            writeln!(
+                file,
+                "<2026-12-13T21:00:09.508Z> [Notice] <Join PU> shard[pub_euw1b_13165946_510]"
+            )
+            .unwrap();
+            write!(file, "{}{}", notice(&name), notice("Surveyor Industrial C")).unwrap();
+            file.set_modified(
+                SystemTime::UNIX_EPOCH + Duration::from_secs(1700000000 + index * 60),
+            )
+            .unwrap();
+        }
+        fs::write(backups.join("other.txt"), notice("Recipe 0")).unwrap();
+        fs::create_dir(backups.join("folder.log")).unwrap();
+        storage::write_json(&root.path().join("blueprint-categories.json"), &catalog).unwrap();
+        let stopped = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                run(&live, root.path(), Detection::WithHistory, &stopped, &|e| {
+                    let _ = tx.send(e);
+                })
+            });
+            let recv = || {
+                std::iter::from_fn(|| rx.recv_timeout(Duration::from_secs(5)).ok())
+                    .find(|event| !matches!(event, Event::Status(_)))
+            };
+            let startup = recv();
+            append(&live.join("Game.log"), notice("Recipe 0").as_bytes());
+            let next = recv();
+            stopped.store(true, Ordering::Release);
+            worker.join().unwrap().unwrap();
+            let Some(Event::History { keys, .. }) = startup else {
+                panic!("Missing startup scan")
+            };
+            assert_eq!(
+                keys,
+                [
+                    "surveyor", "recipe 5", "recipe 4", "recipe 3", "recipe 2", "recipe 1"
+                ]
+            );
+            assert!(
+                matches!(next, Some(Event::Acquisition { key: Some(key), .. }) if key == "recipe 0")
+            );
+        });
+    }
+
+    #[test]
+    fn live_only_ignores_existing_logs_and_reports_new_acquisitions() {
+        let root = tempdir().unwrap();
+        let live = root.path().join("LIVE");
+        fs::create_dir_all(live.join("logbackups")).unwrap();
+        let notice = |name: &str| {
+            format!(
+                "<time> [Notice] <SHUDEvent_OnNotification> Added notification \"Received Blueprint: {name}: \" [42] to queue.\n"
+            )
+        };
+        let log = live.join("Game.log");
+        fs::write(&log, notice("Old")).unwrap();
+        fs::write(live.join("logbackups/last.log"), notice("Archive")).unwrap();
+        let catalog = Catalog {
+            names: ["Old", "Archive", "New"]
+                .into_iter()
+                .map(|name| (name.to_lowercase(), name.to_owned()))
+                .collect(),
+            ..Default::default()
+        };
+        storage::write_json(&root.path().join("blueprint-categories.json"), &catalog).unwrap();
+        let stopped = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                run(&live, root.path(), Detection::LiveOnly, &stopped, &|e| {
+                    let _ = tx.send(e);
+                })
+            });
+            let ready = rx.recv_timeout(Duration::from_secs(5));
+            append(&log, notice("New").as_bytes());
+            let first = std::iter::from_fn(|| rx.recv_timeout(Duration::from_secs(5)).ok())
+                .find(|e| !matches!(e, Event::Status(_)));
+            stopped.store(true, Ordering::Release);
+            worker.join().unwrap().unwrap();
+            assert!(matches!(ready, Ok(Event::Status(_))));
+            assert!(
+                matches!(first, Some(Event::Acquisition { key: Some(key), .. }) if key == "new")
+            );
+            assert!(
+                !rx.try_iter()
+                    .any(|e| matches!(e, Event::History { .. } | Event::Acquisition { .. }))
+            );
+        });
+    }
+
+    #[test]
     fn appends_during_initial_scan_are_live_and_only_delivered_once() {
         let dir = tempdir().unwrap();
         let log = dir.path().join("Game.log");
@@ -477,8 +695,12 @@ mod tests {
         let stop = AtomicBool::new(false);
         let (tx, rx) = mpsc::channel();
         std::thread::scope(|scope| {
-            scope
-                .spawn(|| run(&live, root.path(), false, &stop, &|e| tx.send(e).unwrap()).unwrap());
+            scope.spawn(|| {
+                run(&live, root.path(), Detection::Off, &stop, &|e| {
+                    tx.send(e).unwrap()
+                })
+                .unwrap()
+            });
             let first = rx.recv_timeout(Duration::from_secs(5));
             let second = rx.recv_timeout(Duration::from_secs(5));
             append(&log,b"<2026-12-13T22:00:09.508Z> [Notice] <Update Shard Id> New Shard Id: pub_use1b_13165946_260. Old\n");
@@ -522,7 +744,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         std::thread::scope(|s| {
             let worker = s.spawn(|| {
-                run(&live, root.path(), true, &stop, &|e| {
+                run(&live, root.path(), Detection::WithHistory, &stop, &|e| {
                     let _ = tx.send(e);
                 })
             });

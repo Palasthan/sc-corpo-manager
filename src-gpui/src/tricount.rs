@@ -970,10 +970,7 @@ fn expense_row(
                     }
                 },
                 None if expense.created_by.as_deref() == Some(viewer_id) => {
-                    Button::new("tricount-delete")
-                        .danger()
-                        .label("Suppr.")
-                        .accessibility_label("Supprimer l’entrée")
+                    crate::theme::delete_button("tricount-delete", "Supprimer l’entrée")
                         .disabled(busy)
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.delete(id.clone(), &label, window, cx)

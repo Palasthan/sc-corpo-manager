@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+mod game_folder;
+
 use corpo_core::member_token::{forget_matching_token, read_corpo_token, remember_corpo_token};
 use gpui_kit::{
     base::Disableable,
@@ -25,7 +27,7 @@ struct Session {
 
 pub struct Connection {
     preferences: Preferences,
-    pub(crate) blueprint_folder: String,
+    folder: game_folder::GameFolder,
     pub(crate) journal_status: Option<String>,
     preferences_error: Option<String>,
     backend_input: Entity<InputState>,
@@ -72,7 +74,7 @@ impl Connection {
         });
         Self {
             preferences,
-            blueprint_folder: corpo_core::blueprint_import::blueprint_folder().unwrap_or_default(),
+            folder: game_folder::GameFolder::new(window, cx),
             journal_status: None,
             preferences_error,
             backend_input,
@@ -88,12 +90,13 @@ impl Connection {
         }
     }
 
-    pub fn game_folder(&self) -> Option<String> {
-        (!self.blueprint_folder.is_empty()).then(|| self.blueprint_folder.clone())
+    #[cfg(windows)]
+    pub fn show_intro_videos(&self) -> bool {
+        self.preferences.show_intro_videos
     }
 
-    pub fn detect_blueprints(&self) -> bool {
-        self.preferences.detect_blueprints
+    pub fn animate_background(&self) -> bool {
+        self.preferences.animate_background
     }
 
     pub fn accent(&self) -> Accent {
@@ -502,6 +505,28 @@ impl Connection {
                     }))
             })))
             .child(div().text_color(rgb(MUTED)).child(self.accent().label()))
+            .child(
+                Checkbox::new("settings-intro-videos")
+                    .label("Afficher les vidéos d'intro au démarrage (AI slop)")
+                    .checked(self.preferences.show_intro_videos)
+                    .on_click(cx.listener(|this, checked, _, cx| {
+                        let mut preferences = this.preferences.clone();
+                        preferences.show_intro_videos = *checked;
+                        this.save_preferences(preferences);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Checkbox::new("settings-background-animation")
+                    .label("Animation de fond")
+                    .checked(self.preferences.animate_background)
+                    .on_click(cx.listener(|this, checked, _, cx| {
+                        let mut preferences = this.preferences.clone();
+                        preferences.animate_background = *checked;
+                        this.save_preferences(preferences);
+                        cx.notify();
+                    })),
+            )
     }
 }
 
@@ -527,7 +552,15 @@ impl Render for Connection {
                     ),
                 )
                 .into_any_element()
-        } else if let Some(api) = self.api().cloned() {
+        } else if self.needs_game_setup() {
+            div()
+                .flex()
+                .size_full()
+                .justify_center()
+                .items_center()
+                .child(self.star_citizen_settings(cx).w(px(560.)).p_6().shadow_lg())
+                .into_any_element()
+        } else if self.api().is_some() {
             div()
                 .id("settings-scroll")
                 .flex()
@@ -544,36 +577,7 @@ impl Render for Connection {
                         .child(self.backend_settings(cx).flex_1())
                         .child(self.appearance(cx)),
                 )
-                  .child(card().child(heading("Présence et blueprints"))
-                      .child(muted("Avec le dossier du jeu configuré, ta shard et ta position sont partagées même si la détection des blueprints est désactivée."))
-                    .child(Checkbox::new("settings-blueprint-monitor")
-                        .label("Détecter les blueprints acquis en jeu")
-                        .checked(self.preferences.detect_blueprints)
-                        .on_click(cx.listener(|this, checked, _, cx| {
-                            let mut prefs = this.preferences.clone();
-                            prefs.detect_blueprints = *checked;
-                            this.save_preferences(prefs);
-                            cx.notify();
-                        })))
-                      .when(self.preferences.detect_blueprints || !self.blueprint_folder.is_empty(), |panel| {
-                        panel.child(muted(if self.blueprint_folder.is_empty() {
-                            "Choisis le dossier Star Citizen dans Blueprints → Importer depuis le jeu."
-                        } else { self.journal_status.as_deref().unwrap_or("Démarrage de la surveillance…") }))
-                    }))
-                .child(
-                    api.diagnostics().render(
-                        Button::new("reset-metrics")
-                            .ghost()
-                            .label("Remettre à zéro")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(api) = this.api() {
-                                    api.diagnostics().reset();
-                                }
-                                cx.notify();
-                            })),
-                        cx,
-                    ),
-                )
+                .child(self.star_citizen_settings(cx))
                 .child(
                     card()
                         .child(heading("À propos"))
@@ -585,9 +589,7 @@ impl Render for Connection {
                             "Catalogue, vaisseaux, prix UEX et actualités · Star Citizen Wiki",
                         ))
                         .child(muted("Fiches 3D · RSI Holoviewer"))
-                        .child(muted(
-                            "Données partagées · Cloudflare Workers et SQLite",
-                        )),
+                        .child(muted("Données partagées · Cloudflare Workers et SQLite")),
                 )
                 .into_any_element()
         } else {

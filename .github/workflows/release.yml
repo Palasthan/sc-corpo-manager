@@ -138,7 +138,7 @@ jobs:
             if (!$blocked.WaitForExit(30000)) { $blocked.Kill(); throw 'Installer did not report active capture' }
             if ($blocked.ExitCode -eq 0) { throw 'Installer overwrote an active capture' }
           } finally { $capture.Dispose() }
-          $process = Start-Process -FilePath $setup.FullName -ArgumentList $arguments -WindowStyle Hidden -PassThru
+          $process = Start-Process -FilePath $setup.FullName -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
           if ($process.ExitCode -ne 0) { throw "Installer exit code $($process.ExitCode)" }
           $ocr = Join-Path $installed 'ocr'
           Get-Item (Join-Path $installed 'corpo-manager.exe'), (Join-Path $ocr '_internal/assets/phenix_3_notes.wav') -ErrorAction Stop

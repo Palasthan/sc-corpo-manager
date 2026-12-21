@@ -32,7 +32,9 @@ import {
 } from "./domain/expenses";
 import {
   listMembers,
+  parseMemberRole,
   resolveMemberByHandle,
+  setMemberRole,
   updateMemberPresence,
   updateMemberPresenceV2,
   updateOwnMemberProfile,
@@ -82,9 +84,10 @@ import {
   NOTIFICATION_TYPES,
   truncateText,
   validateAdminNotification,
+  validateModerationNotification,
   type NotificationSink,
 } from "./domain/notifications";
-import { ApiError, badRequest, notFound, unprocessable } from "./errors";
+import { ApiError, badRequest, forbidden, notFound, unprocessable } from "./errors";
 
 export interface AppOptions {
   adminApiKey?: string;
@@ -219,6 +222,15 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
     return c.json({ ok: true, id: event.id, delivered }, 200);
   });
 
+  app.patch("/v1/admin/members/:handle/role", async (c) => {
+    const body = await readJsonObject(c);
+    const role = parseMemberRole(body.role);
+    const handle = decodeURIComponent(c.req.param("handle"));
+    const updated = setMemberRole(c.get("db"), { handle }, role, { allowAdminChanges: true });
+    options.onDirectoryChange?.();
+    return c.json(updated, 200);
+  });
+
   // Member authentication middleware for all non-admin, non-health /v1/* routes
   app.use("/v1/*", async (c, next) => {
     if (c.req.path === "/v1/health" || c.req.path.startsWith("/v1/admin/")) {
@@ -306,6 +318,30 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
     const profile = updateOwnMemberProfile(c.get("db"), c.get("member"), body);
     options.onDirectoryChange?.();
     return c.json(profile);
+  });
+  app.patch("/v1/members/:id/role", async (c) => {
+    const actor = c.get("member");
+    if (actor.role !== "admin") {
+      throw forbidden("Action réservée aux administrateurs de la corporation.");
+    }
+    const body = await readJsonObject(c);
+    const role = parseMemberRole(body.role);
+    const targetId = decodeURIComponent(c.req.param("id"));
+    const updated = setMemberRole(c.get("db"), { id: targetId }, role, {
+      allowAdminChanges: false,
+    });
+    options.onDirectoryChange?.();
+    return c.json(updated, 200);
+  });
+  app.post("/v1/moderation/notify", async (c) => {
+    const actor = c.get("member");
+    if (actor.role !== "moderator" && actor.role !== "admin") {
+      throw forbidden("Action réservée aux modérateurs et administrateurs.");
+    }
+    const body = await readJsonObject(c);
+    const { targets, event } = validateModerationNotification(actor.display_name, body);
+    const delivered = emit(targets, event);
+    return c.json({ ok: true, id: event.id, delivered }, 200);
   });
   app.put("/v1/presence", async (c) => {
     const body = await readJsonObject(c);

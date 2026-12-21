@@ -1,15 +1,17 @@
 import { sha256Hex } from "../crypto";
 import type { DbContext } from "../db/helpers";
-import { unprocessable } from "../errors";
+import { forbidden, notFound, unprocessable } from "../errors";
 import { normalizeKey } from "./text";
 
 export type MemberStatus = "active" | "away" | "inactive";
+export type MemberRole = "member" | "moderator" | "admin";
 
 export interface PublicMember {
   id: string;
   handle: string;
   display_name: string;
   rank: string;
+  role: MemberRole;
   status: MemberStatus;
   joined_at: string;
   notes: string;
@@ -38,6 +40,7 @@ interface MemberRow {
   handle_key: string;
   display_name: string;
   rank: string;
+  role: string;
   status: string;
   joined_at: string;
   notes: string;
@@ -63,11 +66,25 @@ interface PresenceRow {
 }
 
 const VALID_STATUSES = new Set<MemberStatus>(["active", "away", "inactive"]);
+const VALID_ROLES = new Set<MemberRole>(["member", "moderator", "admin"]);
 
 function sanitizeStatus(status: unknown): MemberStatus {
   return typeof status === "string" && VALID_STATUSES.has(status as MemberStatus)
     ? (status as MemberStatus)
     : "active";
+}
+
+function sanitizeRole(role: unknown): MemberRole {
+  return typeof role === "string" && VALID_ROLES.has(role as MemberRole)
+    ? (role as MemberRole)
+    : "member";
+}
+
+export function parseMemberRole(value: unknown): MemberRole {
+  if (typeof value !== "string" || !VALID_ROLES.has(value as MemberRole)) {
+    throw unprocessable("Rôle invalide (member, moderator ou admin attendu).");
+  }
+  return value as MemberRole;
 }
 
 function toPublicMember(
@@ -81,6 +98,7 @@ function toPublicMember(
     handle,
     display_name: saved?.display_name || legacyDisplayName || handle,
     rank: saved?.rank || "",
+    role: sanitizeRole(saved?.role),
     status: sanitizeStatus(saved?.status),
     joined_at: saved?.joined_at || "",
     notes: saved?.notes || "",
@@ -205,8 +223,8 @@ export function updateOwnMemberProfile(
 
   db.transaction(() => {
     db.run(
-      `INSERT INTO members (id, handle, handle_key, display_name, rank, status, joined_at, notes, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO members (id, handle, handle_key, display_name, rank, role, status, joined_at, notes, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          handle = excluded.handle,
          handle_key = excluded.handle_key,
@@ -221,6 +239,86 @@ export function updateOwnMemberProfile(
       key,
       updated.display_name,
       updated.rank,
+      updated.role,
+      updated.status,
+      updated.joined_at,
+      updated.notes,
+      updated.created_at
+    );
+  });
+
+  return updated;
+}
+
+function findKnownMember(
+  db: DbContext,
+  target: { id?: string; handle?: string }
+): PublicMember | null {
+  if (target.id) {
+    const targetId = target.id.trim();
+    if (!targetId) return null;
+    const saved = db.one<MemberRow>("SELECT * FROM members WHERE id = ?", targetId);
+    if (saved) return toPublicMember(saved.id, saved.handle, saved);
+    const legacy = db.one<LegacyUserRow>("SELECT * FROM legacy_users WHERE id = ?", targetId);
+    if (legacy) return resolveMemberByHandle(db, legacy.username);
+    const all = listMembers(db, false);
+    return all.find((m) => m.id === targetId) ?? null;
+  }
+  if (target.handle) {
+    const key = normalizeKey(target.handle);
+    if (!key) return null;
+    const saved = db.one<MemberRow>("SELECT * FROM members WHERE handle_key = ?", key);
+    if (saved) return toPublicMember(saved.id, saved.handle, saved);
+    const legacy = db.one<LegacyUserRow>("SELECT * FROM legacy_users WHERE handle_key = ?", key);
+    if (legacy) return toPublicMember(legacy.id, legacy.username, null, legacy.display_name);
+    const token = db.one<{ handle: string }>(
+      "SELECT handle FROM member_tokens WHERE lower(trim(handle)) = ? AND revoked_at IS NULL LIMIT 1",
+      key
+    );
+    if (token) return resolveMemberByHandle(db, token.handle);
+    // Allow pre-assigning a role to an explicit handle via admin endpoint.
+    return resolveMemberByHandle(db, target.handle.trim());
+  }
+  return null;
+}
+
+export function setMemberRole(
+  db: DbContext,
+  target: { id?: string; handle?: string },
+  nextRole: MemberRole,
+  options?: { allowAdminChanges?: boolean }
+): PublicMember {
+  const existing = findKnownMember(db, target);
+  if (!existing) {
+    throw notFound("Membre introuvable.");
+  }
+  if (!options?.allowAdminChanges) {
+    if (existing.role === "admin") {
+      throw forbidden("Impossible de modifier le rôle d’un administrateur.");
+    }
+    if (nextRole === "admin") {
+      throw forbidden("Seule la clé d’administration serveur peut attribuer le rôle admin.");
+    }
+  }
+
+  const updated: PublicMember = {
+    ...existing,
+    role: nextRole,
+  };
+  const key = normalizeKey(updated.handle);
+
+  db.transaction(() => {
+    db.run(
+      `INSERT INTO members (id, handle, handle_key, display_name, rank, role, status, joined_at, notes, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         role = excluded.role`,
+      updated.id,
+      updated.handle,
+      key,
+      updated.display_name,
+      updated.rank,
+      updated.role,
       updated.status,
       updated.joined_at,
       updated.notes,

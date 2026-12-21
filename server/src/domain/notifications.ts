@@ -55,7 +55,7 @@ export const NOTIFICATION_TYPES: readonly NotificationTypeDef[] = [
   {
     id: "announcement",
     label: "Annonces de la corporation",
-    description: "Annonces générales envoyées par un administrateur.",
+    description: "Annonces générales envoyées par un modérateur ou un administrateur.",
     default_enabled: true,
   },
 ];
@@ -273,4 +273,22 @@ export function validateAdminNotification(body: Record<string, unknown>): {
       icon,
     }),
   };
+}
+
+export function validateModerationNotification(
+  actorDisplayName: string,
+  body: Record<string, unknown>
+): {
+  targets: NotificationTargets;
+  event: NotificationEvent;
+} {
+  const defaultBadge = truncateText(`Annonce · ${actorDisplayName}`, 48);
+  return validateAdminNotification({
+    ...body,
+    category: "announcement",
+    badge:
+      typeof body.badge === "string" && body.badge.trim()
+        ? body.badge
+        : defaultBadge,
+  });
 }

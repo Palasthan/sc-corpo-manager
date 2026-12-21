@@ -56,7 +56,7 @@ describe("Auth, members & presence", () => {
     expect(me1.status).toBe(200);
     expect(me1.json.id).toBe("legacy-ada-42");
     expect(me1.json.display_name).toBe("Commandant Ada");
-    expect(me1.json.role).toBeUndefined();
+    expect(me1.json.role).toBe("member");
 
     // Rotate token for Ada
     const newToken = "rotated-ada-token-0123456789abcdef0123456789abcdef";

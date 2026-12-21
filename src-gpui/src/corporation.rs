@@ -89,6 +89,17 @@ impl Corporation {
         Arc::ptr_eq(api, &self.api)
     }
 
+    pub fn apply_member_role(&mut self, updated: Member, cx: &mut Context<Self>) {
+        if let Some(snapshot) = &mut self.members {
+            if let Some(existing) = snapshot.rows.iter_mut().find(|m| m.id == updated.id) {
+                existing.role = updated.role;
+            } else {
+                snapshot.rows.push(updated);
+            }
+            cx.notify();
+        }
+    }
+
     pub fn visit(&mut self, target: Option<View>, cx: &mut Context<Self>) {
         if self.target != target {
             self.target = target;

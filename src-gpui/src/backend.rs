@@ -645,6 +645,45 @@ impl Authenticated {
         Ok(response.types)
     }
 
+    pub fn send_moderation_notification(
+        &self,
+        request: &ModerationNotifyRequest,
+    ) -> Result<ModerationNotifyResponse, ApiError> {
+        let mut body = serde_json::Map::new();
+        body.insert("title".into(), json!(request.title));
+        body.insert("body".into(), json!(request.body));
+        if let Some(color) = &request.color {
+            body.insert("color".into(), json!(color));
+        }
+        if let Some(icon) = &request.icon {
+            body.insert("icon".into(), json!(icon));
+        }
+        match &request.sound {
+            Some(sound_name) => {
+                body.insert("sound".into(), json!(sound_name));
+            }
+            None => {
+                body.insert("sound".into(), json!(false));
+            }
+        }
+        if let Some(member_ids) = &request.member_ids {
+            body.insert("member_ids".into(), json!(member_ids));
+        }
+        self.request_json(
+            Method::POST,
+            "/v1/moderation/notify",
+            Some(Value::Object(body)),
+        )
+    }
+
+    pub fn set_member_role(&self, member_id: &str, role: MemberRole) -> Result<Member, ApiError> {
+        self.request_json(
+            Method::PATCH,
+            &format!("/v1/members/{member_id}/role"),
+            Some(json!({ "role": role })),
+        )
+    }
+
     pub fn ws_ticket(&self) -> Result<String, ApiError> {
         let response: WsTicketResponse = self.request_json(Method::POST, "/v1/ws-ticket", None)?;
         if response.ticket.is_empty() {
@@ -903,6 +942,55 @@ pub struct SavedPresence {
     pub presence_at: String,
 }
 
+#[derive(Clone)]
+pub struct ModerationNotifyRequest {
+    pub title: String,
+    pub body: String,
+    pub color: Option<String>,
+    pub icon: Option<String>,
+    /// `None` mutes the notification; `Some(name)` selects a sound name (e.g. `"03-balise"`).
+    pub sound: Option<String>,
+    /// `None` broadcasts to the whole corporation; `Some(ids)` targets specific members.
+    pub member_ids: Option<Vec<String>>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct ModerationNotifyResponse {
+    #[allow(dead_code)]
+    pub ok: bool,
+    #[allow(dead_code)]
+    pub id: String,
+    #[serde(default)]
+    pub delivered: usize,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum MemberRole {
+    #[default]
+    Member,
+    Moderator,
+    Admin,
+}
+
+impl MemberRole {
+    pub fn can_moderate(self) -> bool {
+        matches!(self, Self::Moderator | Self::Admin)
+    }
+
+    pub fn is_admin(self) -> bool {
+        matches!(self, Self::Admin)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Admin => "Admin",
+            Self::Moderator => "Modérateur",
+            Self::Member => "Membre",
+        }
+    }
+}
+
 #[derive(Clone, Deserialize)]
 pub struct Member {
     #[serde(default)]
@@ -920,6 +1008,8 @@ pub struct Member {
     pub display_name: String,
     #[serde(default)]
     pub rank: String,
+    #[serde(default)]
+    pub role: MemberRole,
     #[serde(default)]
     pub status: MemberStatus,
 }

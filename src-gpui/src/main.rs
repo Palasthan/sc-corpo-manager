@@ -24,6 +24,7 @@ mod image_cache;
 mod intro;
 mod market;
 mod members;
+mod moderation;
 mod navigation;
 #[cfg(all(test, windows))]
 mod navigation_test;
@@ -90,6 +91,7 @@ enum Page {
     News,
     Salvage,
     Blueprints,
+    Moderation,
     Settings,
 }
 
@@ -99,7 +101,15 @@ impl Page {
     const REFINERY_ENABLED: bool = false;
 
     fn is_available(self) -> bool {
-        self != Self::Refinery || Self::REFINERY_ENABLED
+        self.is_available_for(false)
+    }
+
+    fn is_available_for(self, can_moderate: bool) -> bool {
+        match self {
+            Self::Refinery => Self::REFINERY_ENABLED,
+            Self::Moderation => can_moderate,
+            _ => true,
+        }
     }
 
     fn has_sheet(self) -> bool {
@@ -149,6 +159,7 @@ struct Shell {
     members_search: Entity<InputState>,
     members_timer: Option<Task<()>>,
     catalog: Option<Entity<Catalog>>,
+    moderation: Option<Entity<moderation::Moderation>>,
     live_blueprints: Option<Entity<blueprint_live::LiveBlueprints>>,
     notifications: Option<(notifications::NotificationClient, Task<()>)>,
     starfield: Starfield,
@@ -214,6 +225,7 @@ impl Shell {
             members_search,
             members_timer: None,
             catalog: None,
+            moderation: None,
             live_blueprints: None,
             notifications: None,
             starfield: Starfield::new(),
@@ -227,6 +239,25 @@ impl Shell {
         {
             cx.notify();
         }
+    }
+
+    fn current_member_role(&self, cx: &App) -> backend::MemberRole {
+        let Some(member) = self.account.read(cx).member() else {
+            return backend::MemberRole::Member;
+        };
+        if let Some(live) = self
+            .corporation
+            .as_ref()
+            .and_then(|c| c.read(cx).members.as_ref())
+            .and_then(|s| s.rows.iter().find(|m| m.id == member.id))
+        {
+            return live.role;
+        }
+        member.role
+    }
+
+    fn can_moderate(&self, cx: &App) -> bool {
+        self.current_member_role(cx).can_moderate()
     }
 
     #[cfg(windows)]
@@ -347,6 +378,7 @@ impl Shell {
                 self.refinery = None;
                 self.stock = None;
                 self.salvage = None;
+                self.moderation = None;
                 self.hangar_member = None;
                 self.members_search
                     .update(cx, |input, cx| input.set_value("", window, cx));
@@ -381,6 +413,10 @@ impl Shell {
                 self.planning = Some(cx.new(|cx| Planning::new(data.clone(), account.clone(), cx)));
                 self.fleet = Some(cx.new(|cx| Fleet::new(data.clone(), account, window, cx)));
                 cx.observe_in(&data, window, |shell, _, window, cx| {
+                    if shell.page == Page::Moderation && !shell.can_moderate(cx) {
+                        shell.page = Page::Dashboard;
+                        shell.moderation = None;
+                    }
                     shell.sync_invitations(window, cx);
                     cx.notify();
                 })
@@ -464,6 +500,7 @@ impl Shell {
             self.hangar_member = None;
             self.planning = None;
             self.catalog = None;
+            self.moderation = None;
             self.members_timer = None;
             self.live_blueprints = None;
             self.notifications = None;
@@ -481,7 +518,7 @@ impl Shell {
 
     fn navigate(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         // Bloque aussi les accès directs aux pages masquées, hors du dock.
-        if page == self.page || !page.is_available() {
+        if page == self.page || !page.is_available_for(self.can_moderate(cx)) {
             return;
         }
         if self.page.has_sheet() {
@@ -588,6 +625,15 @@ impl Shell {
                 self.salvage =
                     Some(cx.new(|cx| Salvage::new(data.clone(), &endpoint, &member_id, cx)));
             }
+            if page == Page::Moderation
+                && self.moderation.is_none()
+                && let Some(api) = self.account.read(cx).api().cloned()
+            {
+                let account = self.account.downgrade();
+                let data = data.clone();
+                self.moderation =
+                    Some(cx.new(|cx| moderation::Moderation::new(api, data, account, window, cx)));
+            }
         }
         if matches!(page, Page::Blueprints | Page::Hangar)
             && let Some(catalog) = &self.catalog
@@ -611,6 +657,7 @@ impl Shell {
                 Page::Stock => self.stock.as_ref().map(|stock| stock.read(cx).view()),
                 Page::Salvage => Some(View::Salvage),
                 Page::Planning => Some(View::Planning),
+                Page::Moderation => Some(View::Members),
                 _ => None,
             };
             data.update(cx, |data, cx| data.visit(view, cx));
@@ -767,6 +814,14 @@ impl Shell {
             Page::Blueprints => self.catalog.as_ref().map_or_else(
                 || card().child("Chargement de Blueprints…").into_any_element(),
                 |catalog| catalog.clone().into_any_element(),
+            ),
+            Page::Moderation => self.moderation.as_ref().map_or_else(
+                || {
+                    card()
+                        .child("Chargement de la modération…")
+                        .into_any_element()
+                },
+                |moderation| moderation.clone().into_any_element(),
             ),
             #[cfg(windows)]
             Page::Settings => div()

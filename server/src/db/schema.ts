@@ -264,10 +264,24 @@ export function applyMigrations(runner: SqlRunner): void {
        SELECT member_id, 'incapacitation', request_id, received_at FROM incapacitation_receipts`,
       "DROP TABLE incapacitation_receipts",
     ]],
+    [6, [
+      `ALTER TABLE members ADD COLUMN role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('member', 'moderator', 'admin'))`,
+    ]],
   ] as const) {
     if (applied.some((row) => row.version === version)) continue;
     runner.transactionSync(() => {
-      for (const stmt of statements) runner.exec(stmt).toArray();
+      for (const stmt of statements) {
+        if (
+          version === 6 &&
+          runner
+            .exec<{ name: string }>("PRAGMA table_info(members)")
+            .toArray()
+            .some((col) => col.name === "role")
+        ) {
+          continue;
+        }
+        runner.exec(stmt).toArray();
+      }
       runner.exec(
         "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
         version, new Date().toISOString()

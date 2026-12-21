@@ -3,7 +3,7 @@ use std::{
     io,
     pin::pin,
     sync::{
-        Arc, Mutex, RwLock,
+        Arc, Mutex, OnceLock, RwLock,
         atomic::{AtomicU32, Ordering},
         mpsc,
     },
@@ -89,6 +89,65 @@ impl ToastImage {
             height: dst_h,
             bgra: resized.into_raw(),
         })
+    }
+}
+
+pub fn available_lucide_icons() -> &'static [String] {
+    static ICONS: OnceLock<Vec<String>> = OnceLock::new();
+    ICONS.get_or_init(|| {
+        let mut names: Vec<String> = AllAssets
+            .list("icons/")
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|path| {
+                let stem = path.strip_prefix("icons/")?.strip_suffix(".svg")?;
+                if !stem.is_empty()
+                    && stem.len() <= 64
+                    && stem
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                {
+                    Some(stem.to_owned())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        names.sort();
+        names.dedup();
+        names
+    })
+}
+
+pub fn available_sound_names() -> Vec<&'static str> {
+    EMBEDDED_SOUNDS.iter().map(|(name, _)| *name).collect()
+}
+
+pub fn play_sound_preview(sound_name: Option<&str>) {
+    play_notification_sound(sound_name);
+}
+
+pub fn show_preview_notification(
+    event: &NotificationEvent,
+    settings: &NotificationSettings,
+    accent_rgb: u32,
+) {
+    let color = parse_hex_color(event.color.as_deref(), accent_rgb);
+    let image = event
+        .icon
+        .as_deref()
+        .and_then(|name| toast_icon(name, color));
+    overlay::show(
+        truncate_chars(&event.badge, 48),
+        truncate_chars(&event.title, 80),
+        truncate_chars(&event.body, 220),
+        color,
+        settings.position,
+        Duration::from_secs(u64::from(settings.clamped_duration_secs())),
+        image,
+    );
+    if event.sound && settings.sound_enabled {
+        play_notification_sound(event.sound_name.as_deref());
     }
 }
 

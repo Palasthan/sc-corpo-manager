@@ -3,8 +3,9 @@ use std::{
     io::{self, Read, Write},
     net::TcpStream,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU32, Ordering},
+        mpsc,
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -18,12 +19,14 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::{
-    backend::{ApiError, Authenticated, NotificationEvent, NotificationTypeDef},
+    backend::{
+        ApiError, Authenticated, Member, NotificationEvent, NotificationTypeDef, SavedPresence,
+    },
     image_cache::{self, ImageSpec},
     theme::NotificationSettings,
 };
 
-const MAX_FRAME_BYTES: usize = 64 * 1024;
+const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const PING_INTERVAL: Duration = Duration::from_secs(45);
 const READ_POLL: Duration = Duration::from_secs(1);
 const TOAST_THUMB_BOX: u32 = 56;
@@ -255,7 +258,19 @@ pub fn show_test_notification(settings: &NotificationSettings, accent_rgb: u32) 
 
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
-enum ServerPush {
+pub(crate) enum ServerPush {
+    PresenceSync {
+        members: Vec<Member>,
+    },
+    PresenceUpdate {
+        position: SavedPresence,
+    },
+    PresenceAck {
+        request_id: String,
+        position: Option<SavedPresence>,
+    },
+    #[serde(skip)]
+    Disconnected,
     Hello {
         #[serde(default)]
         types: Vec<NotificationTypeDef>,
@@ -263,6 +278,70 @@ enum ServerPush {
     Notification(NotificationEvent),
     #[serde(other)]
     Other,
+}
+
+// The log monitor coalesces updates and allows just one write in flight.
+// A missing acknowledgement releases the caller to retry over authenticated HTTP.
+struct PendingPosition {
+    id: String,
+    payload: Option<Vec<u8>>,
+    reply: mpsc::SyncSender<Option<SavedPresence>>,
+}
+
+#[derive(Default)]
+struct LinkState {
+    ready: bool,
+    pending: Option<PendingPosition>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct PresenceLink(Arc<Mutex<LinkState>>);
+
+impl PresenceLink {
+    pub fn send(&self, snapshot: &corpo_core::presence::PresenceSnapshot) -> Option<SavedPresence> {
+        let (reply, rx) = mpsc::sync_channel(1);
+        let id = Uuid::new_v4().to_string();
+        {
+            let mut state = self.0.lock().ok()?;
+            if !state.ready || state.pending.is_some() {
+                return None;
+            }
+            let mut message = crate::backend::presence_payload(snapshot);
+            message["type"] = "presence".into();
+            message["request_id"] = id.clone().into();
+            let payload = serde_json::to_vec(&message).ok()?;
+            state.pending = Some(PendingPosition {
+                id: id.clone(),
+                payload: Some(payload),
+                reply,
+            });
+        }
+        let result = rx.recv_timeout(Duration::from_secs(5)).ok().flatten();
+        if let Ok(mut state) = self.0.lock() {
+            state.pending.take_if(|p| p.id == id);
+        }
+        result
+    }
+
+    fn flush(&self, stream: &mut dyn WsTransport) -> io::Result<()> {
+        let payload = self
+            .0
+            .lock()
+            .unwrap()
+            .pending
+            .as_mut()
+            .and_then(|p| p.payload.take());
+        if let Some(bytes) = payload {
+            send_client_frame(stream, 1, &bytes)?;
+        }
+        Ok(())
+    }
+
+    fn disconnect(&self) {
+        let mut state = self.0.lock().unwrap();
+        state.ready = false;
+        state.pending = None;
+    }
 }
 
 pub struct NotificationClient {
@@ -277,7 +356,8 @@ impl NotificationClient {
         api: Arc<Authenticated>,
         initial_settings: NotificationSettings,
         accent_rgb: u32,
-        on_types: impl Fn(Vec<NotificationTypeDef>) + Send + Sync + 'static,
+        presence: PresenceLink,
+        on_push: impl Fn(ServerPush) + Send + Sync + 'static,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let settings = Arc::new(RwLock::new(initial_settings));
@@ -290,7 +370,7 @@ impl NotificationClient {
         let worker = thread::Builder::new()
             .name("corpo-notifications-ws".into())
             .spawn(move || {
-                run_ws_loop(api, stop_flag, settings_ref, accent_ref, &on_types);
+                run_ws_loop(api, stop_flag, settings_ref, accent_ref, presence, &on_push);
             })
             .ok();
 
@@ -321,7 +401,8 @@ fn run_ws_loop(
     stop: Arc<AtomicBool>,
     settings: Arc<RwLock<NotificationSettings>>,
     accent: Arc<AtomicU32>,
-    on_types: &(dyn Fn(Vec<NotificationTypeDef>) + Send + Sync),
+    presence: PresenceLink,
+    on_push: &(dyn Fn(ServerPush) + Send + Sync),
 ) {
     let mut seen_ids: VecDeque<String> = VecDeque::with_capacity(64);
     let mut backoff = Duration::from_secs(2);
@@ -340,12 +421,7 @@ fn run_ws_loop(
             break;
         };
 
-        let connected = run_ws_session(&url, &stop, |message| match message {
-            ServerPush::Hello { types } => {
-                if !types.is_empty() {
-                    on_types(types);
-                }
-            }
+        let connected = run_ws_session(&url, &stop, &presence, |message| match message {
             ServerPush::Notification(event) => {
                 if seen_ids.iter().any(|id| id == &event.id) {
                     return;
@@ -359,7 +435,10 @@ fn run_ws_loop(
                 deliver_notification(&event, &prefs, accent.load(Ordering::Relaxed));
             }
             ServerPush::Other => {}
+            other => on_push(other),
         });
+        presence.disconnect();
+        on_push(ServerPush::Disconnected);
 
         if connected {
             backoff = Duration::from_secs(2);
@@ -617,7 +696,12 @@ fn read_frame(stream: &mut dyn WsTransport, stop: &AtomicBool) -> io::Result<Opt
     }))
 }
 
-fn run_ws_session(url: &Url, stop: &AtomicBool, mut on_message: impl FnMut(ServerPush)) -> bool {
+fn run_ws_session(
+    url: &Url,
+    stop: &AtomicBool,
+    presence: &PresenceLink,
+    mut on_message: impl FnMut(ServerPush),
+) -> bool {
     let Ok(mut stream) = connect_transport(url) else {
         return false;
     };
@@ -626,7 +710,14 @@ fn run_ws_session(url: &Url, stop: &AtomicBool, mut on_message: impl FnMut(Serve
     }
 
     let mut last_ping = Instant::now();
+    let mut awaiting_pong = false;
     while !stop.load(Ordering::Relaxed) {
+        if presence.flush(&mut *stream).is_err() {
+            break;
+        }
+        if awaiting_pong && last_ping.elapsed() > Duration::from_secs(15) {
+            break;
+        }
         if last_ping.elapsed() >= PING_INTERVAL {
             // Text "ping" matches Cloudflare DO setWebSocketAutoResponse("ping", "pong")
             // so the Durable Object stays hibernated (0 GB-s, 0 requests).
@@ -634,14 +725,31 @@ fn run_ws_session(url: &Url, stop: &AtomicBool, mut on_message: impl FnMut(Serve
                 break;
             }
             last_ping = Instant::now();
+            awaiting_pong = true;
         }
         match read_frame(&mut *stream, stop) {
             Ok(Some(WsFrame::Text(text))) => {
                 if text == "pong" {
+                    awaiting_pong = false;
                     continue;
                 }
                 if let Ok(push) = serde_json::from_str::<ServerPush>(&text) {
-                    on_message(push);
+                    match push {
+                        ServerPush::PresenceAck {
+                            request_id,
+                            position,
+                        } => {
+                            let mut state = presence.0.lock().unwrap();
+                            if let Some(p) = state.pending.take_if(|p| p.id == request_id) {
+                                let _ = p.reply.try_send(position);
+                            }
+                        }
+                        ServerPush::PresenceSync { .. } => {
+                            presence.0.lock().unwrap().ready = true;
+                            on_message(push);
+                        }
+                        _ => on_message(push),
+                    }
                 }
             }
             Ok(Some(WsFrame::Ping(data))) => {
@@ -1490,7 +1598,7 @@ mod tests {
     }
 
     #[test]
-    fn websocket_client_receives_hello_and_notification_frames_from_local_server() {
+    fn websocket_shares_notifications_and_acknowledged_presence_on_one_connection() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = thread::spawn(move || {
@@ -1531,6 +1639,28 @@ mod tests {
                 &mut stream,
                 r##"{"type":"notification","id":"n_1","category":"planning_invite","badge":"Planning","title":"Raid","body":"Go","color":"#3ddc97","sound":true,"sound_name":"05-pulsar"}"##,
             );
+            write_server_text(
+                &mut stream,
+                r#"{"type":"presence_sync","members":[{"id":"m","display_name":"Ada","handle":"Ada","telemetry":true}]}"#,
+            );
+            stream
+                .set_read_timeout(Some(Duration::from_secs(4)))
+                .unwrap();
+            let mut receive = || {
+                let Some(WsFrame::Text(msg)) =
+                    read_frame(&mut stream, &AtomicBool::new(false)).unwrap()
+                else {
+                    panic!("missing message")
+                };
+                serde_json::from_str::<serde_json::Value>(&msg).unwrap()
+            };
+            let position = receive();
+            assert_eq!(position["type"], "presence");
+            assert_eq!(position["telemetry"], true);
+            assert_eq!(position["location_name"], "Orison");
+            let ack = serde_json::json!({"type":"presence_ack","request_id":position["request_id"],
+                "position":{"id":"m","shard":"a","telemetry":true,"location_name":"Orison","presence_at":"2026-01-02T00:00:00Z"}});
+            write_server_text(&mut stream, &ack.to_string());
             // Send close frame
             stream.write_all(&[0x88, 0x00]).unwrap();
         });
@@ -1539,14 +1669,35 @@ mod tests {
         let url = Url::parse(&format!("ws://{addr}/v1/ws?ticket=abc")).unwrap();
         let mut received_types = Vec::new();
         let mut received_notifs = Vec::new();
-        let connected = run_ws_session(&url, &stop, |msg| match msg {
+        let presence = PresenceLink::default();
+        let mut writer = None;
+        let connected = run_ws_session(&url, &stop, &presence, |msg| match msg {
+            ServerPush::PresenceSync { members } => {
+                assert!(members[0].telemetry);
+                let link = presence.clone();
+                writer = Some(thread::spawn(move || {
+                    link.send(&corpo_core::presence::PresenceSnapshot {
+                        telemetry: true,
+                        shard: "a".into(),
+                        position: corpo_core::presence::Position {
+                            location_name: "Orison".into(),
+                            ..Default::default()
+                        },
+                        updated_at: "2026-01-02T00:00:00Z".into(),
+                    })
+                }));
+            }
             ServerPush::Hello { types } => received_types = types,
             ServerPush::Notification(n) => received_notifs.push(n),
-            ServerPush::Other => {}
+            _ => {}
         });
         server.join().unwrap();
 
         assert!(connected);
+        let saved = writer.unwrap().join().unwrap().unwrap();
+        assert_eq!(saved.id, "m");
+        assert!(saved.telemetry);
+        assert_eq!(saved.position.location_name, "Orison");
         assert_eq!(received_types.len(), 1);
         assert_eq!(received_types[0].id, "planning_invite");
         assert_eq!(received_notifs.len(), 1);

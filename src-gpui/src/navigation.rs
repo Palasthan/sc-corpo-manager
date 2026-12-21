@@ -31,10 +31,16 @@ icon_assets!(
     ]
 );
 
+pub(super) const MONITOR_ACTIVITY: &str = "icons/monitor-activity.svg";
 pub(super) struct AppAssets;
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == MONITOR_ACTIVITY {
+            return Ok(Some(Cow::Borrowed(include_bytes!(
+                "../assets/monitor-activity.svg"
+            ))));
+        }
         match AppIcons.load(path)? {
             Some(icon) => Ok(Some(icon)),
             None => Assets.load(path),
@@ -44,6 +50,9 @@ impl AssetSource for AppAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut paths = Assets.list(path)?;
         paths.extend(AppIcons.list(path)?);
+        if MONITOR_ACTIVITY.starts_with(path) {
+            paths.push(MONITOR_ACTIVITY.into());
+        }
         paths.sort();
         paths.dedup();
         Ok(paths)
@@ -228,6 +237,7 @@ mod tests {
     use super::{AppAssets, AssetSource, IconName, Page};
     #[test]
     fn navigation_icons_are_bundled_alongside_component_icons() {
+        assert!(AppAssets.load(super::MONITOR_ACTIVITY).unwrap().is_some());
         for (_, label, icon) in Page::DOCK {
             assert!(AppAssets.load(&icon.path()).unwrap().is_some(), "{label}");
         }

@@ -1,4 +1,6 @@
 import { DurableObject } from "cloudflare:workers";
+import { PresenceSockets, type SocketIdentity } from "./domain/presence-sockets";
+import { DbContext } from "./db/helpers";
 import { createCorpoApp } from "./app";
 import type { SqlCursor, SqlRow, SqlRunner, SqlValue } from "./db/helpers";
 import { applyMigrations } from "./db/schema";
@@ -13,7 +15,8 @@ const WS_TICKET_TTL_MS = 30_000;
 
 export class CorpoDatabase extends DurableObject<Env> {
   private readonly app: ReturnType<typeof createCorpoApp>;
-  private readonly wsTickets = new Map<string, { memberId: string; expiresAt: number }>();
+  private readonly presence: PresenceSockets;
+  private readonly wsTickets = new Map<string, SocketIdentity & { expiresAt: number }>();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -27,10 +30,13 @@ export class CorpoDatabase extends DurableObject<Env> {
     });
     // Handle keepalive pings without waking the hibernated Durable Object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+    this.presence = new PresenceSockets(new DbContext(runner), () => ctx.getWebSockets("presence-v2"));
     this.app = createCorpoApp(runner, {
       adminApiKey: env.ADMIN_API_KEY,
       notify: (targets, event) => this.broadcastNotification(targets, event),
-      issueWsTicket: (memberId) => this.issueWsTicket(memberId),
+      issueWsTicket: (memberId, tokenHash) => this.issueWsTicket(memberId, tokenHash),
+      onPosition: position => this.presence.publish(position),
+      onDirectoryChange: () => this.presence.directoryChanged(),
     });
   }
 
@@ -42,8 +48,8 @@ export class CorpoDatabase extends DurableObject<Env> {
     return this.app.fetch(request);
   }
 
-  webSocketMessage(_ws: WebSocket, _message: string | ArrayBuffer): void {
-    // Client-to-server application messages are currently unused; "ping" is handled by auto-response.
+  webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
+    this.presence.message(ws, message);
   }
 
   webSocketClose(ws: WebSocket, code: number, reason: string): void {
@@ -62,7 +68,7 @@ export class CorpoDatabase extends DurableObject<Env> {
     }
   }
 
-  private issueWsTicket(memberId: string): string {
+  private issueWsTicket(memberId: string, tokenHash: string): string {
     const now = Date.now();
     for (const [key, entry] of this.wsTickets) {
       if (entry.expiresAt <= now) this.wsTickets.delete(key);
@@ -70,7 +76,7 @@ export class CorpoDatabase extends DurableObject<Env> {
     const bytes = new Uint8Array(24);
     crypto.getRandomValues(bytes);
     const ticket = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
-    this.wsTickets.set(ticket, { memberId, expiresAt: now + WS_TICKET_TTL_MS });
+    this.wsTickets.set(ticket, { memberId, tokenHash, expiresAt: now + WS_TICKET_TTL_MS });
     return ticket;
   }
 
@@ -99,12 +105,16 @@ export class CorpoDatabase extends DurableObject<Env> {
 
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
-    this.ctx.acceptWebSocket(server, [`member:${entry.memberId}`]);
+    const presence = url.searchParams.get("presence") === "v2";
+    const tags = [`member:${entry.memberId}`];
+    if (presence) tags.push("presence-v2");
+    this.ctx.acceptWebSocket(server, tags);
     try {
       server.send(JSON.stringify({ type: "hello", types: NOTIFICATION_TYPES }));
     } catch {
       // Ignore immediate disconnect.
     }
+    if (presence) this.presence.connect(server, { memberId: entry.memberId, tokenHash: entry.tokenHash });
     return new Response(null, { status: 101, webSocket: client });
   }
 

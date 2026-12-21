@@ -229,7 +229,7 @@ impl Connection {
             .child(status)
             .when_some(state.storage_error, |panel, error| panel.child(notice("telemetry-storage", error, true)))
             .child(Checkbox::new("settings-use-telemetry")
-                .label("Utiliser la télémétrie locale")
+                .label("Utiliser la télémétrie pour partager ma position")
                 .checked(self.preferences.use_telemetry)
                 .disabled(!state.status.active())
                 .on_click(cx.listener(|this, checked, _, cx| this.set_telemetry(*checked, cx))))
@@ -237,7 +237,7 @@ impl Connection {
                 panel.child(muted("Pour afficher la shard, active Game Telemetry Debug Info dans le jeu."))
             })
             .when(mismatched, |panel| panel.child(muted("Le pilote en jeu ne correspond pas au membre connecté.")))
-            .child(muted("La télémétrie actualise ta ligne dans Membres sur ce PC. Seul Game.log alimente les positions partagées."))
+            .child(muted("Si le pseudo RSI correspond, ta position et ta shard sont partagées avec la corporation via la télémétrie. Sinon, Game.log prend le relais. La passphrase reste sur ton PC."))
     }
 }
 

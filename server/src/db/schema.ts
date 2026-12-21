@@ -245,6 +245,7 @@ export function applyMigrations(runner: SqlRunner): void {
   for (const [version, statements] of [
     [1, MIGRATION_V1_STATEMENTS],
     [2, MIGRATION_V2_STATEMENTS],
+    [3, [`ALTER TABLE member_presence_v2 ADD COLUMN telemetry INTEGER NOT NULL DEFAULT 0 CHECK (telemetry IN (0, 1))`]],
   ] as const) {
     if (applied.some((row) => row.version === version)) continue;
     runner.transactionSync(() => {

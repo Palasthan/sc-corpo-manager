@@ -101,6 +101,8 @@ Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
   enregistré. Elle est verte avant 2 h, orange de 2 h à moins de 4 h, rouge à partir de 4 h
   et grise en l’absence de date. Elle peut donc passer à l’orange pendant une longue session
   au même endroit. Fermer le jeu conserve la dernière présence.
+  L’icône de moniteur dans la première colonne signale que le dernier lieu provient
+  de la télémétrie. Elle reste visible après déconnexion jusqu’au prochain lieu issu du journal.
 - Dans **Flotte**, déclare un vaisseau et gère le pledge de tes vaisseaux. La catégorie en français et la capacité
   cargo en SCU proviennent du Wiki. La fiche affiche les caractéristiques du Wiki et peut ouvrir
   le visualiseur 3D RSI sous Windows.
@@ -146,7 +148,8 @@ Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
   est introuvable, l’application propose ce réglage après la connexion. **Plus tard** permet
   de continuer et reporte le rappel au prochain lancement.
   Une fois le dossier configuré, le client connecté lit automatiquement `Game.log`, même si
-  la détection des blueprints est désactivée. Il partage avec la corporation la shard,
+  la détection des blueprints est désactivée. En l’absence de position télémétrique exploitable,
+  il partage avec la corporation la shard,
   les noms des lieux et l’heure du dernier changement, y compris au démarrage si le journal
   contient une présence plus récente. Les journaux restent sur le poste.
 - **Paramètres → Télémétrie Star Citizen** vérifie le flux gRPC local sur
@@ -156,8 +159,12 @@ Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
   La case est cochée par défaut et grisée tant que le flux n’est pas confirmé.
   Une fois la case décochée, seule une vérification manuelle ouvre brièvement le flux.
   Pour retrouver la shard dans le flux, active aussi **Game Telemetry Debug Info**.
-  Si le pseudo RSI correspond, ta ligne dans **Membres** reflète le jeu sur ton PC.
-  La télémétrie reste locale. Le partage de présence via `Game.log` est indépendant.
+  Si l’option est cochée, le pseudo RSI correspond au membre connecté et le flux fournit
+  un lieu, l’application privilégie ce lieu sur ton PC et le partage avec la corporation.
+  Elle transmet uniquement les trois niveaux de lieu, la shard si disponible, l’heure du
+  changement et la source. La passphrase et les trames brutes restent sur ton PC.
+  Si le flux devient indisponible ou si tu décoches la case, les prochaines positions
+  de `Game.log` prennent le relais.
 - **Blueprints** présente le catalogue partagé et les recettes du Wiki. Quand tu enregistres
   ton premier dossier de jeu, **Importer mes blueprints** ouvre l’onglet **Importer depuis le jeu**
   pour analyser tous les journaux disponibles. **Plus tard** ferme cette proposition.
@@ -189,11 +196,20 @@ Chaque table conserve une seule position par membre. Les anciens libellés reste
 
 - Les anciens clients continuent de lire et d’écrire dans `member_presence` avec
   `GET /v1/members` et `PUT /v1/presence`. Ils ne voient pas les mises à jour propres à la V2.
-- Le nouveau client envoie `shard`, `system_name`, `parent_name`, `location_name` et `presence_at` à
+- Le client demande `presence=v2` sur le WebSocket des notifications. À chaque connexion,
+  il reçoit la liste des membres avec leur dernière position. Le serveur diffuse ensuite les
+  changements aux clients compatibles. La migration 3 ajoute le booléen `telemetry`
+  à `member_presence_v2` avec la valeur initiale `false` pour les positions existantes.
+  Un changement de source est transmis même si le lieu reste identique.
+- Le client regroupe les changements pendant une seconde puis envoie
+  `shard`, `system_name`, `parent_name`, `location_name`, `presence_at` et `telemetry` sur ce canal.
+  Si le canal est indisponible ou sans accusé de réception après cinq secondes, il utilise
   `PUT /v1/presence/v2`. Le serveur détermine le membre à partir du jeton.
+  Tant que le WebSocket est synchronisé, l’onglet Membres actualise les durées localement.
+  À défaut, il relit les présences par HTTP toutes les 60 secondes.
   `GET /v1/members?presence=v2` et `GET /v1/bootstrap?resources=members&presence=v2`
   renvoient la présence la plus récente, avec priorité à la V2 à date égale.
-- Le poste de l’émetteur convertit les identifiants du journal en noms avec son
+- Pour les positions issues de `Game.log`, le poste de l’émetteur convertit les identifiants en noms avec son
   `global.ini` et les ressources embarquées. Le catalogue du Wiki complète la
   hiérarchie. Les trois colonnes contiennent par exemple `Stanton`, `Crusader`
   et `Orison`. Tous les lecteurs voient « Orison · Crusader · Stanton ».

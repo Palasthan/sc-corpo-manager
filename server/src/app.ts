@@ -1,5 +1,5 @@
 import { Hono, type Context } from "hono";
-import { authenticateMemberHandle, requireAdmin } from "./auth";
+import { authenticateMemberHandle, extractBearerToken, memberTokenHash, requireAdmin } from "./auth";
 import { DbContext, type SqlRunner } from "./db/helpers";
 import {
   exportDatabase,
@@ -36,6 +36,8 @@ import {
   updateMemberPresenceV2,
   updateOwnMemberProfile,
   type PublicMember,
+  type PositionUpdate,
+  type SavedPresence,
 } from "./domain/members";
 import {
   changeParticipation,
@@ -87,7 +89,9 @@ export interface AppOptions {
   adminApiKey?: string;
   fetchImpl?: typeof fetch;
   notify?: NotificationSink;
-  issueWsTicket?: (memberId: string) => string;
+  issueWsTicket?: (memberId: string, tokenHash: string) => string;
+  onPosition?: (position: PositionUpdate | SavedPresence) => void;
+  onDirectoryChange?: () => void;
 }
 
 type AppVariables = {
@@ -176,12 +180,14 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
   app.post("/v1/admin/tokens", async (c) => {
     const body = await readJsonObject(c);
     const record = upsertToken(c.get("db"), body);
+    options.onDirectoryChange?.();
     return c.json(record, 201);
   });
 
   app.delete("/v1/admin/tokens/:hash", (c) => {
     const hard = c.req.query("hard") === "true";
     revokeToken(c.get("db"), decodeURIComponent(c.req.param("hash")), hard);
+    options.onDirectoryChange?.();
     return c.body(null, 204);
   });
 
@@ -193,6 +199,7 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
     const body = await readJsonObject(c);
     const force = c.req.query("force") === "true";
     const report = importFromSheetSnapshot(c.get("db"), body, force);
+    options.onDirectoryChange?.();
     return c.json(report, 200);
   });
 
@@ -230,7 +237,8 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
     if (!options.issueWsTicket) {
       throw notFound("Notifications temps réel indisponibles.");
     }
-    const ticket = options.issueWsTicket(c.get("member").id);
+    const token = extractBearerToken(c.req.header("Authorization"))!;
+    const ticket = options.issueWsTicket(c.get("member").id, memberTokenHash(token));
     return c.json({ ticket });
   });
 
@@ -287,16 +295,20 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
   );
   app.patch("/v1/members/me", async (c) => {
     const body = await readJsonObject(c);
-    return c.json(updateOwnMemberProfile(c.get("db"), c.get("member"), body));
+    const profile = updateOwnMemberProfile(c.get("db"), c.get("member"), body);
+    options.onDirectoryChange?.();
+    return c.json(profile);
   });
   app.put("/v1/presence", async (c) => {
     const body = await readJsonObject(c);
-    return c.json(updateMemberPresence(c.get("db"), c.get("member"), body));
+    const saved = updateMemberPresence(c.get("db"), c.get("member"), body);
+    options.onPosition?.(saved);
+    return c.json(saved);
   });
 
   app.put("/v1/presence/v2", async (c) => {
     const body = await readJsonObject(c);
-    return c.json(updateMemberPresenceV2(c.get("db"), c.get("member"), body));
+    return c.json(updateMemberPresenceV2(c.get("db"), c.get("member"), body, options.onPosition));
   });
 
   // Ships

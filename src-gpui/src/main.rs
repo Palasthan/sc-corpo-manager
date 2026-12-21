@@ -386,20 +386,21 @@ impl Shell {
                 })
                 .detach();
                 data.update(cx, |data, cx| data.visit(Some(View::Dashboard), cx));
+                let presence = data.read(cx).presence_link.clone();
                 self.corporation = Some(data);
 
                 let (notif_settings, notif_accent) = {
                     let session = self.account.read(cx);
                     (session.notifications().clone(), session.accent().color())
                 };
-                let (types_tx, types_rx) = async_channel::unbounded();
-                let types_tx_http = types_tx.clone();
+                let (tx, rx) = async_channel::unbounded();
+                let types_tx_http = tx.clone();
                 let api_for_types = api.clone();
                 cx.background_spawn(async move {
                     if let Ok(types) = api_for_types.notification_types()
                         && !types.is_empty()
                     {
-                        let _ = types_tx_http.try_send(types);
+                        let _ = types_tx_http.try_send(notifications::ServerPush::Hello { types });
                     }
                 })
                 .detach();
@@ -407,17 +408,22 @@ impl Shell {
                     api.clone(),
                     notif_settings,
                     notif_accent,
-                    move |types| {
-                        let _ = types_tx.try_send(types);
+                    presence,
+                    move |push| {
+                        let _ = tx.try_send(push);
                     },
                 );
-                let types_task = cx.spawn(async move |shell, cx| {
-                    while let Ok(types) = types_rx.recv().await {
+                let push_task = cx.spawn(async move |shell, cx| {
+                    while let Ok(push) = rx.recv().await {
                         if shell
                             .update(cx, |this, cx| {
-                                this.account.update(cx, |account, cx| {
-                                    account.set_notification_types(types, cx);
-                                });
+                                if let notifications::ServerPush::Hello { types } = push {
+                                    this.account.update(cx, |account, cx| {
+                                        account.set_notification_types(types, cx)
+                                    });
+                                } else if let Some(data) = &this.corporation {
+                                    data.update(cx, |data, cx| data.presence_push(push, cx));
+                                }
                             })
                             .is_err()
                         {
@@ -425,9 +431,10 @@ impl Shell {
                         }
                     }
                 });
-                self.notifications = Some((client, types_task));
+                self.notifications = Some((client, push_task));
             }
             let session = self.account.read(cx);
+            let telemetry = session.local_telemetry().cloned();
             let folder = session.game_folder();
             let detection = session.blueprint_detection();
             let notif_settings = session.notifications().clone();
@@ -436,7 +443,10 @@ impl Shell {
                 client.update_preferences(notif_settings, notif_accent);
             }
             if let Some(live) = &self.live_blueprints {
-                live.update(cx, |live, cx| live.watch(folder, detection, cx));
+                live.update(cx, |live, cx| {
+                    live.watch(folder, detection, cx);
+                    live.sync_telemetry(telemetry.as_ref(), cx);
+                });
             }
         } else {
             if self.page.has_sheet() && self.corporation.is_some() {
@@ -491,7 +501,10 @@ impl Shell {
                             if this.page == Page::Members
                                 && let Some(data) = &this.corporation
                             {
-                                data.update(cx, |data, cx| data.load(true, cx));
+                                // Refresh age labels locally. Poll only on legacy servers or during outages.
+                                if !data.read(cx).presence_synced {
+                                    data.update(cx, |data, cx| data.load(true, cx));
+                                }
                                 cx.notify();
                             }
                         })

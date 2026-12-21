@@ -197,7 +197,7 @@ describe("Auth, members & presence", () => {
     const token = TOKEN_ADA;
     const t1 = "2025-01-01T10:00:00.000Z";
     const t2 = "2025-01-01T11:00:00.000Z";
-    h.db.exec("DROP TABLE member_presence_v2; DELETE FROM schema_migrations WHERE version=2");
+    h.db.exec("DROP TABLE member_presence_v2; DELETE FROM schema_migrations WHERE version>=2");
     const legacy = await h.request("PUT", "/v1/presence", {
       token, body: { shard: "old", location: "Orison", presence_at: t1 },
     });
@@ -213,6 +213,8 @@ describe("Auth, members & presence", () => {
     for (const invalid of [
       {},
       { ...body, location: "Checkmate" },
+      { ...body, telemetry: "true" },
+      { shard: "a", telemetry: true },
       { location_id: "RR_P2_L4", ...body },
       { parent_name: "bad\nname" },
       { location_name: "A".repeat(141) },
@@ -226,7 +228,7 @@ describe("Auth, members & presence", () => {
     expect(await put({ shard: "first", presence_at: t1 })).toMatchObject({ location_name: "" });
     expect(await v2()).toMatchObject({ location: "Orison", shard: "first" });
     expect(await put({ ...body, id: "other", shard: "new" })).toEqual({
-      ...body, id: legacy.json.id, shard: "new",
+      ...body, id: legacy.json.id, shard: "new", telemetry: false,
     });
     expect(await put({ shard: "merged", presence_at: t2 })).toMatchObject(body);
     expect(await put({ location_name: "ignored", presence_at: t1 })).toMatchObject(body);
@@ -241,6 +243,18 @@ describe("Auth, members & presence", () => {
     });
     expect(await v2()).toEqual(await members());
     expect((await v2()).location).toBe("Levski");
+  });
+
+  it("upgrades existing V2 positions without losing their location or marking them as telemetry", async () => {
+    const h = createTestHarness();
+    h.seedTokens([{ token: TOKEN_ADA, handle: "Ada" }]);
+    h.db.exec("ALTER TABLE member_presence_v2 DROP COLUMN telemetry; DELETE FROM schema_migrations WHERE version=3");
+    h.runner.exec("INSERT INTO member_presence_v2(member_id,handle_key,location_name,presence_at) VALUES (?,?,?,?)",
+      "test", "ada", "Orison", "2025-01-01T10:00:00.000Z");
+    applyMigrations(h.runner);
+    applyMigrations(h.runner);
+    const res = await h.request("GET", "/v1/members?presence=v2", { token: TOKEN_ADA });
+    expect(res.json[0]).toMatchObject({ location_name: "Orison", telemetry: false });
   });
 
   it("isolates v2-only positions by member and clears obsolete levels on a system-only update", async () => {

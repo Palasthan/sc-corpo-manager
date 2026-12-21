@@ -186,20 +186,12 @@ impl Authenticated {
 
     pub fn update_member_presence(
         &self,
-        shard: &str,
-        position: &corpo_core::presence::Position,
-        presence_at: &str,
+        snapshot: &corpo_core::presence::PresenceSnapshot,
     ) -> Result<SavedPresence, ApiError> {
         self.request_json(
             Method::PUT,
             "/v1/presence/v2",
-            Some(json!({
-                "shard": shard,
-                "system_name": position.system_name,
-                "parent_name": position.parent_name,
-                "location_name": position.location_name,
-                "presence_at": presence_at,
-            })),
+            Some(presence_payload(snapshot)),
         )
     }
 
@@ -625,7 +617,9 @@ impl Authenticated {
     }
 
     pub fn ws_url(&self, ticket: &str) -> Result<Url, ApiError> {
-        let mut url = self.endpoint.url_for(&format!("/v1/ws?ticket={ticket}"))?;
+        let mut url = self
+            .endpoint
+            .url_for(&format!("/v1/ws?ticket={ticket}&presence=v2"))?;
         let scheme = match url.scheme() {
             "https" => "wss",
             "http" => "ws",
@@ -836,9 +830,24 @@ pub struct BlueprintImportResult {
     pub wishlist_removed: usize,
 }
 
+pub(crate) fn presence_payload(snapshot: &corpo_core::presence::PresenceSnapshot) -> Value {
+    json!({
+        "shard": snapshot.shard,
+        "system_name": snapshot.position.system_name,
+        "parent_name": snapshot.position.parent_name,
+        "location_name": snapshot.position.location_name,
+        "presence_at": snapshot.updated_at,
+        "telemetry": snapshot.telemetry,
+    })
+}
+
 #[derive(Deserialize)]
 pub struct SavedPresence {
+    #[serde(default)]
+    pub telemetry: bool,
     pub id: String,
+    #[serde(default)]
+    pub location: String,
     pub shard: String,
     #[serde(flatten)]
     pub position: corpo_core::presence::Position,
@@ -847,6 +856,8 @@ pub struct SavedPresence {
 
 #[derive(Clone, Deserialize)]
 pub struct Member {
+    #[serde(default)]
+    pub telemetry: bool,
     #[serde(default)]
     pub shard: String,
     #[serde(default)]
@@ -1095,21 +1106,25 @@ pub(crate) mod tests {
                 json!({"error":{"code":"not_found","message":"Route introuvable."}}),
             ),
         ]);
+        let snapshot = corpo_core::presence::PresenceSnapshot {
+            telemetry: true,
+            position,
+            updated_at: time.into(),
+            ..Default::default()
+        };
         assert_eq!(
-            api.update_member_presence("", &position, time)
-                .ok()
-                .unwrap()
-                .shard,
+            api.update_member_presence(&snapshot).ok().unwrap().shard,
             "pub_a"
         );
         assert!(matches!(
-            api.update_member_presence("", &position, time),
+            api.update_member_presence(&snapshot),
             Err(ApiError::UnknownAction)
         ));
         let calls = server.join().unwrap();
         assert_eq!(calls[0].method, "PUT");
         assert_eq!(calls[0].path, "/v1/presence/v2");
         assert_eq!(calls[0].body["presence_at"], time);
+        assert_eq!(calls[0].body["telemetry"], true);
         assert_eq!(calls[0].body["location_name"], "Orison");
         assert_eq!(calls[0].body["parent_name"], "Crusader");
         assert!(calls[0].body.get("location_id").is_none());

@@ -45,6 +45,9 @@ pub struct Corporation {
     account: WeakEntity<Connection>,
     target: Option<View>,
     pub members: Option<Snapshot<Member>>,
+    pub presence_link: crate::notifications::PresenceLink,
+    pub presence_synced: bool,
+    directory_revision: u64,
     pub ships: Option<Snapshot<Ship>>,
     pub operations: Option<Snapshot<Operation>>,
     pub participants: Option<Snapshot<Participant>>,
@@ -65,6 +68,9 @@ impl Corporation {
             account,
             target: None,
             members: None,
+            presence_link: Default::default(),
+            presence_synced: false,
+            directory_revision: 0,
             ships: None,
             operations: None,
             participants: None,
@@ -109,6 +115,7 @@ impl Corporation {
         self.reading = true;
         self.error = None;
         let api = self.api.clone();
+        let revision = self.directory_revision;
         let request = cx.background_spawn(async move { read_tables(&api, &tables) });
         cx.spawn(async move |data, cx| {
             let result = request.await;
@@ -117,6 +124,11 @@ impl Corporation {
                 match result {
                     Ok(tables) => {
                         for table in tables {
+                            if matches!(table, Rows::Members(_))
+                                && revision != this.directory_revision
+                            {
+                                continue;
+                            }
                             this.store(table);
                         }
                     }
@@ -137,7 +149,31 @@ impl Corporation {
         cx.notify();
     }
 
-    pub fn apply_own_presence(&mut self, saved: SavedPresence, cx: &mut Context<Self>) {
+    pub fn presence_push(
+        &mut self,
+        push: crate::notifications::ServerPush,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::notifications::ServerPush;
+        match push {
+            ServerPush::PresenceSync { mut members } => {
+                let collator = french_collator();
+                members.sort_by(|a, b| collator.compare(&a.display_name, &b.display_name));
+                self.directory_revision += 1;
+                self.store(Rows::Members(members));
+                self.presence_synced = true;
+                if self.target == Some(View::Members) {
+                    self.error = None;
+                }
+            }
+            ServerPush::Disconnected => self.presence_synced = false,
+            ServerPush::PresenceUpdate { position } => return self.apply_presence(position, cx),
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    pub fn apply_presence(&mut self, saved: SavedPresence, cx: &mut Context<Self>) {
         if let Some(snapshot) = &mut self.members
             && let Some(row) = snapshot.rows.iter_mut().find(|m| m.id == saved.id)
             && parse_time(&row.presence_at) <= parse_time(&saved.presence_at)
@@ -148,7 +184,11 @@ impl Corporation {
             if !saved.position.is_empty() {
                 row.location = saved.position.label();
                 row.position = saved.position;
+            } else if !saved.location.is_empty() {
+                row.location = saved.location;
+                row.position = Default::default();
             }
+            row.telemetry = saved.telemetry;
             row.presence_at = saved.presence_at;
             cx.notify();
         }
@@ -716,7 +756,9 @@ impl Corporation {
 
     fn fresh(&self, table: Table) -> bool {
         match table {
-            Table::Members => self.members.as_ref().is_some_and(Snapshot::fresh),
+            Table::Members => {
+                self.presence_synced || self.members.as_ref().is_some_and(Snapshot::fresh)
+            }
             Table::Ships => self.ships.as_ref().is_some_and(Snapshot::fresh),
             Table::Operations => self.operations.as_ref().is_some_and(Snapshot::fresh),
             Table::Participants => self.participants.as_ref().is_some_and(Snapshot::fresh),
@@ -1254,6 +1296,7 @@ fn preserve_newer_presence(incoming: &mut [Member], current: &[Member]) {
             row.shard.clone_from(&saved.shard);
             row.location.clone_from(&saved.location);
             row.position.clone_from(&saved.position);
+            row.telemetry = saved.telemetry;
             row.presence_at.clone_from(&saved.presence_at);
         }
     }

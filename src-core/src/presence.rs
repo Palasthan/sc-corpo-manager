@@ -13,6 +13,7 @@ use std::{
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PresenceSnapshot {
+    pub telemetry: bool,
     pub shard: String,
     pub position: Position,
     pub updated_at: String,

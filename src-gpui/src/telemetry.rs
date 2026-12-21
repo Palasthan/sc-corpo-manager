@@ -1,4 +1,4 @@
-//! Read-only Star Citizen 5.0 TelemetryStream. Only decode the fields used locally.
+//! Read-only Star Citizen 5.0 TelemetryStream. Decode only the fields needed for presence.
 use std::time::Duration;
 
 use corpo_core::presence::Position;

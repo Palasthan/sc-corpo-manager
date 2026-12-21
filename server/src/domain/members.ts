@@ -20,6 +20,7 @@ export interface PublicMember {
   parent_name?: string;
   location_name?: string;
   presence_at?: string;
+  telemetry?: boolean;
 }
 
 export interface SavedPresence {
@@ -98,6 +99,7 @@ export function resolveMemberByHandle(db: DbContext, handle: string): PublicMemb
 }
 
 type PresenceV2 = {
+  telemetry: number;
   member_id: string;
   handle_key: string;
   shard: string;
@@ -167,6 +169,7 @@ export function listMembers(db: DbContext, useV2 = false): PublicMember[] {
         location_name: v2.location_name,
         ...(!v2.system_name && !v2.parent_name && !v2.location_name && p ? { location: p.location } : {}),
         presence_at: v2.presence_at,
+        telemetry: v2.telemetry === 1,
       };
     }
     if (!p) return profile;
@@ -325,11 +328,14 @@ function readPlaceName(value: unknown): string {
   return value.trim();
 }
 
+export type PositionUpdate = Omit<PresenceV2, "member_id" | "handle_key" | "telemetry"> & { id: string; telemetry: boolean };
+
 export function updateMemberPresenceV2(
   db: DbContext,
   member: PublicMember,
-  body: Record<string, unknown>
-) {
+  body: Record<string, unknown>,
+  onChange?: (position: PositionUpdate) => void
+): PositionUpdate {
   const shard = body.shard === undefined ? "" : body.shard;
   if (typeof shard !== "string" || shard.length > 80 || /[^A-Za-z0-9._-]/.test(shard)) {
     throw unprocessable("Shard invalide.");
@@ -338,20 +344,42 @@ export function updateMemberPresenceV2(
   const parent = readPlaceName(body.parent_name);
   const location = readPlaceName(body.location_name);
   const hasPosition = Boolean(system || parent || location);
+  if (body.telemetry !== undefined && typeof body.telemetry !== "boolean") {
+    throw unprocessable("Indicateur de télémétrie invalide.");
+  }
+  if (body.telemetry === true && !hasPosition) {
+    throw unprocessable("Position de télémétrie manquante.");
+  }
   if ((!hasPosition && !shard) || "location" in body || "location_id" in body ||
       "parent_id" in body || "system_id" in body) {
     throw unprocessable("Présence V2 invalide.");
   }
   const ms = presenceTime(body);
   const key = normalizeKey(member.handle);
-  return db.transaction(() => {
+  let changed = false;
+  const result = db.transaction(() => {
     const saved =
       db.one<PresenceV2>("SELECT * FROM member_presence_v2 WHERE member_id = ?", member.id) ??
       db.one<PresenceV2>("SELECT * FROM member_presence_v2 WHERE handle_key = ?", key);
-    if (saved && Date.parse(saved.presence_at) > ms) {
+    // A shard-only update keeps the origin of the previous location.
+    const telemetry = hasPosition ? body.telemetry === true : saved?.telemetry === 1;
+    const identical = saved && saved.member_id === member.id && (saved.telemetry === 1) === telemetry &&
+      (!shard || shard === saved.shard) &&
+      (!hasPosition || (system === saved.system_name && parent === saved.parent_name &&
+        location === saved.location_name));
+    // An older client can have moved the pilot since the last V2 snapshot.
+    // In that case returning to the same V2 location is a real change.
+    const legacy = identical && db.one<{ presence_at: string }>(
+      "SELECT presence_at FROM member_presence WHERE member_id = ? OR handle_key = ? ORDER BY presence_at DESC LIMIT 1",
+      member.id, key
+    );
+    const unchanged = identical && (!legacy || Date.parse(legacy.presence_at) <= Date.parse(saved.presence_at)
+      || Date.parse(legacy.presence_at) > ms);
+    if (saved && (Date.parse(saved.presence_at) > ms || unchanged)) {
       return {
         id: saved.member_id,
         shard: saved.shard,
+        telemetry: saved.telemetry === 1,
         system_name: saved.system_name,
         parent_name: saved.parent_name,
         location_name: saved.location_name,
@@ -362,6 +390,7 @@ export function updateMemberPresenceV2(
     const item = {
       id: member.id,
       shard: shard || saved?.shard || "",
+      telemetry,
       system_name: hasPosition ? system : (saved?.system_name ?? ""),
       parent_name: hasPosition ? parent : (saved?.parent_name ?? ""),
       location_name: hasPosition ? location : (saved?.location_name ?? ""),
@@ -371,17 +400,21 @@ export function updateMemberPresenceV2(
       db.run("DELETE FROM member_presence_v2 WHERE member_id = ?", saved.member_id);
     }
     db.run(
-      `INSERT INTO member_presence_v2 (member_id, handle_key, shard, system_name, parent_name, location_name, presence_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO member_presence_v2 (member_id, handle_key, shard, system_name, parent_name, location_name, presence_at, telemetry)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(member_id) DO UPDATE SET
          handle_key = excluded.handle_key,
          shard = excluded.shard,
          system_name = excluded.system_name,
          parent_name = excluded.parent_name,
          location_name = excluded.location_name,
+         telemetry = excluded.telemetry,
          presence_at = excluded.presence_at`,
-      item.id, key, item.shard, item.system_name, item.parent_name, item.location_name, item.presence_at
+      item.id, key, item.shard, item.system_name, item.parent_name, item.location_name, item.presence_at, Number(item.telemetry)
     );
+    changed = true;
     return item;
   });
+  if (changed) onChange?.(result);
+  return result;
 }

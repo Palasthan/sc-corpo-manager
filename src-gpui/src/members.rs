@@ -3,6 +3,7 @@ use gpui_kit::{
     component::{
         button::{Button, ButtonVariants},
         input::Input,
+        tooltip::Tooltip,
     },
     prelude::FluentBuilder,
     *,
@@ -66,14 +67,20 @@ impl Shell {
             .members
             .as_ref()
             .map(|snapshot| snapshot.rows.as_slice());
-        // The local overlay never mutates Corporation or the outgoing presence queue.
+        // Show the current reading immediately while the shared update is in flight.
         let account = self.account.read(cx);
         let shared = members.unwrap_or_default();
         let local = account.local_telemetry().and_then(|reading| {
+            if reading.position.is_empty() {
+                return None;
+            }
             let id = &account.member()?.id;
             let mut row = shared.iter().find(|m| &m.id == id)?.clone();
             row.location = reading.position.label();
-            row.shard.clone_from(&reading.shard);
+            row.telemetry = true;
+            if !reading.shard.is_empty() {
+                row.shard.clone_from(&reading.shard);
+            }
             row.presence_at = now.to_string();
             Some(row)
         });
@@ -175,6 +182,7 @@ impl Shell {
                             .bg(rgb(crate::theme::TABLE_HEAD))
                             .font_weight(FontWeight::BOLD)
                             .text_color(rgb(HEADING))
+                            .child(telemetry_cell())
                             .child(name_cell(table_sort::header(
                                 cx,
                                 Table::Members,
@@ -213,6 +221,7 @@ impl Shell {
                                 member_row(
                                     member,
                                     now,
+                                    member.telemetry.then(|| account.accent().color()),
                                     groups
                                         .get(member.shard.as_str())
                                         .copied()
@@ -226,11 +235,31 @@ impl Shell {
     }
 }
 
-fn member_row(member: &Member, now: Timestamp, shared: bool) -> Div {
+fn telemetry_cell() -> Div {
+    div().size(px(16.0)).flex_shrink_0()
+}
+
+fn member_row(member: &Member, now: Timestamp, telemetry: Option<u32>, shared: bool) -> Div {
     let dot = presence_color(&member.presence_at, now);
     let date = since(&member.presence_at, now);
     row()
         .hover(|row| row.bg(rgba(0xffffff09)))
+        .child(telemetry_cell().when_some(telemetry, |cell, accent| {
+            cell.child(
+                div()
+                    .id(SharedString::from(format!("telemetry-{}", member.id)))
+                    .aria_label("Position issue de la télémétrie")
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Position issue de la télémétrie").build(window, cx)
+                    })
+                    .child(
+                        svg()
+                            .path(crate::navigation::MONITOR_ACTIVITY)
+                            .size(px(16.0))
+                            .text_color(rgb(accent)),
+                    ),
+            )
+        }))
         .child(
             name_cell("")
                 .flex()
@@ -275,8 +304,9 @@ fn row() -> Div {
         .w_full()
         .h(px(42.0))
         .items_center()
-        .gap_3()
-        .px_4()
+        .gap_2()
+        .pl_2()
+        .pr_4()
         .border_b_1()
         .border_color(rgba(BORDER))
 }

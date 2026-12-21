@@ -29,6 +29,12 @@ export const NOTIFICATION_TYPES: readonly NotificationTypeDef[] = [
     default_enabled: true,
   },
   {
+    id: "blueprint_acquired",
+    label: "Acquisition d’un blueprint",
+    description: "Quand tu acquiers un nouveau blueprint détecté en jeu.",
+    default_enabled: true,
+  },
+  {
     id: "blueprint_wishlist_unlocked",
     label: "Blueprints en wishlist",
     description: "Quand un membre de la corporation débloque un blueprint de ta wishlist.",
@@ -63,6 +69,7 @@ export interface NotificationEvent {
   color: string | null;
   sound: boolean;
   sound_name: string | null;
+  image_url: string | null;
   created_at: string;
 }
 
@@ -107,6 +114,18 @@ export function formatOperationDateParis(iso: string | null): string {
   return `${get("day")}/${get("month")} à ${get("hour")}h${get("minute")}`;
 }
 
+export function normalizeImageUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 512) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "https:") return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 export function createNotification(input: {
   category: string;
   badge: string;
@@ -115,6 +134,7 @@ export function createNotification(input: {
   color?: string | null;
   sound?: boolean | string | null;
   sound_name?: string | null;
+  image_url?: string | null;
 }): NotificationEvent {
   let sound = true;
   let soundName: string | null = DEFAULT_NOTIFICATION_SOUND;
@@ -140,6 +160,7 @@ export function createNotification(input: {
     color: input.color && HEX_COLOR.test(input.color) ? input.color.toLowerCase() : null,
     sound,
     sound_name: soundName,
+    image_url: input.image_url ? normalizeImageUrl(input.image_url) : null,
     created_at: new Date().toISOString(),
   };
 }
@@ -189,6 +210,18 @@ export function validateAdminNotification(body: Record<string, unknown>): {
     soundName = normalized;
   }
 
+  let imageUrl: string | null = null;
+  if (body.image_url !== undefined && body.image_url !== null && body.image_url !== "") {
+    if (typeof body.image_url !== "string") {
+      throw unprocessable("URL d’image invalide.");
+    }
+    const normalized = normalizeImageUrl(body.image_url);
+    if (!normalized) {
+      throw unprocessable("URL d’image invalide (HTTPS requis).");
+    }
+    imageUrl = normalized;
+  }
+
   let targets: NotificationTargets = "all";
   if (body.member_ids !== undefined && body.member_ids !== null) {
     if (
@@ -211,6 +244,7 @@ export function validateAdminNotification(body: Record<string, unknown>): {
       color,
       sound,
       sound_name: soundName,
+      image_url: imageUrl,
     }),
   };
 }

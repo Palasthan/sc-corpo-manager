@@ -10,6 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use gpui_kit::RenderImage;
+use image::{ImageBuffer, Rgba, imageops::FilterType};
 use native_tls::TlsConnector;
 use reqwest::Url;
 use serde::Deserialize;
@@ -17,12 +19,82 @@ use uuid::Uuid;
 
 use crate::{
     backend::{ApiError, Authenticated, NotificationEvent, NotificationTypeDef},
+    image_cache::{self, ImageSpec},
     theme::NotificationSettings,
 };
 
 const MAX_FRAME_BYTES: usize = 64 * 1024;
 const PING_INTERVAL: Duration = Duration::from_secs(45);
 const READ_POLL: Duration = Duration::from_secs(1);
+const TOAST_THUMB_BOX: u32 = 56;
+const IMAGE_FETCH_TIMEOUT: Duration = Duration::from_millis(1500);
+
+#[derive(Clone)]
+pub struct ToastImage {
+    pub width: u32,
+    pub height: u32,
+    /// Straight-alpha BGRA8 pixels (`width * height * 4`).
+    pub bgra: Vec<u8>,
+}
+
+impl ToastImage {
+    pub fn from_render_image(image: &RenderImage, max_size: u32) -> Option<Self> {
+        let size = image.size(0);
+        let src_w = u32::try_from(size.width.0).ok()?;
+        let src_h = u32::try_from(size.height.0).ok()?;
+        if src_w == 0 || src_h == 0 || max_size == 0 {
+            return None;
+        }
+        let raw = image.as_bytes(0)?;
+        let expected = (src_w as usize)
+            .checked_mul(src_h as usize)?
+            .checked_mul(4)?;
+        if raw.len() < expected {
+            return None;
+        }
+        let (dst_w, dst_h) = if src_w <= max_size && src_h <= max_size {
+            (src_w, src_h)
+        } else {
+            let scale = (max_size as f32 / src_w as f32).min(max_size as f32 / src_h as f32);
+            (
+                ((src_w as f32 * scale).round() as u32).clamp(1, max_size),
+                ((src_h as f32 * scale).round() as u32).clamp(1, max_size),
+            )
+        };
+        if dst_w == src_w && dst_h == src_h {
+            return Some(Self {
+                width: src_w,
+                height: src_h,
+                bgra: raw[..expected].to_vec(),
+            });
+        }
+        // Per-channel triangle resize is channel-order invariant (works directly on BGRA bytes).
+        let buf =
+            ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(src_w, src_h, raw[..expected].to_vec())?;
+        let resized = image::imageops::resize(&buf, dst_w, dst_h, FilterType::Triangle);
+        Some(Self {
+            width: dst_w,
+            height: dst_h,
+            bgra: resized.into_raw(),
+        })
+    }
+}
+
+fn fetch_toast_image_with_timeout(url_str: &str) -> Option<ToastImage> {
+    let url = Url::parse(url_str).ok()?;
+    if url.scheme() != "https" {
+        return None;
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Option<ToastImage>>(1);
+    let _ = thread::Builder::new()
+        .name("corpo-notif-image".into())
+        .spawn(move || {
+            let loaded = image_cache::load(url, ImageSpec::ICON)
+                .and_then(|render| ToastImage::from_render_image(&render, TOAST_THUMB_BOX));
+            let _ = tx.send(loaded);
+        });
+    rx.recv_timeout(IMAGE_FETCH_TIMEOUT).ok().flatten()
+}
 
 pub fn default_notification_types() -> Vec<NotificationTypeDef> {
     vec![
@@ -44,6 +116,12 @@ pub fn default_notification_types() -> Vec<NotificationTypeDef> {
             id: "tricount_entry".into(),
             label: "Tricount (dépenses et gains)".into(),
             description: "Quand une dépense ou un gain est créé avec toi comme participant.".into(),
+            default_enabled: true,
+        },
+        NotificationTypeDef {
+            id: "blueprint_acquired".into(),
+            label: "Acquisition d’un blueprint".into(),
+            description: "Quand tu acquiers un nouveau blueprint détecté en jeu.".into(),
             default_enabled: true,
         },
         NotificationTypeDef {
@@ -98,6 +176,50 @@ pub fn should_deliver(event: &NotificationEvent, settings: &NotificationSettings
     (show_popup, play_sound)
 }
 
+pub fn deliver_notification(
+    event: &NotificationEvent,
+    settings: &NotificationSettings,
+    accent_rgb: u32,
+) {
+    let (show_popup, play_sound) = should_deliver(event, settings);
+    if !show_popup && !play_sound {
+        return;
+    }
+    let image = if show_popup {
+        event
+            .image_url
+            .as_deref()
+            .and_then(fetch_toast_image_with_timeout)
+    } else {
+        None
+    };
+    deliver_notification_with_image(event, image, settings, accent_rgb);
+}
+
+pub fn deliver_notification_with_image(
+    event: &NotificationEvent,
+    image: Option<ToastImage>,
+    settings: &NotificationSettings,
+    accent_rgb: u32,
+) {
+    let (show_popup, play_sound) = should_deliver(event, settings);
+    if show_popup {
+        let color = parse_hex_color(event.color.as_deref(), accent_rgb);
+        overlay::show(
+            truncate_chars(&event.badge, 48),
+            truncate_chars(&event.title, 80),
+            truncate_chars(&event.body, 220),
+            color,
+            settings.position,
+            Duration::from_secs(u64::from(settings.clamped_duration_secs())),
+            image,
+        );
+    }
+    if play_sound {
+        play_notification_sound(event.sound_name.as_deref());
+    }
+}
+
 pub fn show_test_notification(settings: &NotificationSettings, accent_rgb: u32) {
     let sample = NotificationEvent {
         id: format!("test_{}", Uuid::new_v4()),
@@ -112,6 +234,7 @@ pub fn show_test_notification(settings: &NotificationSettings, accent_rgb: u32) 
         color: None,
         sound: true,
         sound_name: None,
+        image_url: None,
     };
     if settings.popup_enabled {
         let color = parse_hex_color(sample.color.as_deref(), accent_rgb);
@@ -122,6 +245,7 @@ pub fn show_test_notification(settings: &NotificationSettings, accent_rgb: u32) 
             color,
             settings.position,
             Duration::from_secs(u64::from(settings.clamped_duration_secs())),
+            None,
         );
     }
     if settings.sound_enabled {
@@ -232,22 +356,7 @@ fn run_ws_loop(
                 seen_ids.push_back(event.id.clone());
 
                 let prefs = settings.read().map(|g| g.clone()).unwrap_or_default();
-                let (show_popup, play_sound) = should_deliver(&event, &prefs);
-                if show_popup {
-                    let color =
-                        parse_hex_color(event.color.as_deref(), accent.load(Ordering::Relaxed));
-                    overlay::show(
-                        truncate_chars(&event.badge, 48),
-                        truncate_chars(&event.title, 80),
-                        truncate_chars(&event.body, 220),
-                        color,
-                        prefs.position,
-                        Duration::from_secs(u64::from(prefs.clamped_duration_secs())),
-                    );
-                }
-                if play_sound {
-                    play_notification_sound(event.sound_name.as_deref());
-                }
+                deliver_notification(&event, &prefs, accent.load(Ordering::Relaxed));
             }
             ServerPush::Other => {}
         });
@@ -618,9 +727,11 @@ mod overlay {
         },
     };
 
+    use super::{TOAST_THUMB_BOX, ToastImage};
     use crate::theme::NotificationPosition;
 
     const TOAST_WIDTH: i32 = 340;
+    const TOAST_WIDTH_WITH_IMAGE: i32 = 376;
     const TOAST_GAP: i32 = 10;
     const SCREEN_MARGIN: i32 = 18;
     const MAX_TOASTS: usize = 3;
@@ -634,10 +745,12 @@ mod overlay {
         accent_rgb: u32,
         position: NotificationPosition,
         duration: Duration,
+        image: Option<ToastImage>,
     }
 
     struct ActiveToast {
         hwnd: HWND,
+        width: i32,
         height: i32,
         position: NotificationPosition,
         expires_at: Instant,
@@ -699,6 +812,7 @@ mod overlay {
         accent_rgb: u32,
         position: NotificationPosition,
         duration: Duration,
+        image: Option<ToastImage>,
     ) {
         spawn_or_send(ToastPayload {
             badge,
@@ -707,6 +821,7 @@ mod overlay {
             accent_rgb,
             position,
             duration,
+            image,
         });
     }
 
@@ -866,7 +981,7 @@ mod overlay {
             for toast in active.iter().filter(|t| t.position == pos) {
                 let x = match pos {
                     NotificationPosition::TopRight | NotificationPosition::BottomRight => {
-                        area.right - TOAST_WIDTH - SCREEN_MARGIN
+                        area.right - toast.width - SCREEN_MARGIN
                     }
                     NotificationPosition::TopLeft | NotificationPosition::BottomLeft => {
                         area.left + SCREEN_MARGIN
@@ -904,13 +1019,26 @@ mod overlay {
     }
 
     unsafe fn create_toast_window(payload: &ToastPayload) -> Option<ActiveToast> {
+        let has_image = payload.image.is_some();
+        let width = if has_image {
+            TOAST_WIDTH_WITH_IMAGE
+        } else {
+            TOAST_WIDTH
+        };
         let has_body = !payload.body.trim().is_empty();
+        let chars_per_line = if has_image { 32 } else { 38 };
         let body_lines = if !has_body {
             0
         } else {
-            ((payload.body.chars().count() as i32 + 37) / 38).clamp(1, 3)
+            ((payload.body.chars().count() as i32 + chars_per_line - 1) / chars_per_line)
+                .clamp(1, 3)
         };
-        let height = 56 + body_lines * 18 + if has_body { 10 } else { 4 };
+        let base_height = 56 + body_lines * 18 + if has_body { 10 } else { 4 };
+        let height = if has_image {
+            base_height.max(TOAST_THUMB_BOX as i32 + 24)
+        } else {
+            base_height
+        };
 
         let class = class_name();
         let hinstance = unsafe { GetModuleHandleW(null()) };
@@ -926,7 +1054,7 @@ mod overlay {
                 WS_POPUP,
                 0,
                 0,
-                TOAST_WIDTH,
+                width,
                 height,
                 null_mut(),
                 null_mut(),
@@ -939,12 +1067,13 @@ mod overlay {
         }
 
         unsafe {
-            paint_layered_toast(hwnd, TOAST_WIDTH, height, payload);
+            paint_layered_toast(hwnd, width, height, payload);
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
 
         Some(ActiveToast {
             hwnd,
+            width,
             height,
             position: payload.position,
             expires_at: Instant::now() + payload.duration,
@@ -1009,6 +1138,33 @@ mod overlay {
             DeleteObject(accent_brush);
             DeleteObject(accent_pen);
 
+            // Optional thumbnail box on the left
+            let thumb_box = TOAST_THUMB_BOX as i32;
+            let thumb_left = 14;
+            let thumb_top = (height - thumb_box) / 2;
+            let text_left = if payload.image.is_some() {
+                let thumb_bg = CreateSolidBrush(rgb_to_colorref(0x0d1520));
+                let thumb_pen = CreatePen(PS_SOLID, 1, rgb_to_colorref(0x283b52));
+                let old_brush = SelectObject(mem_dc, thumb_bg);
+                let old_pen = SelectObject(mem_dc, thumb_pen);
+                RoundRect(
+                    mem_dc,
+                    thumb_left,
+                    thumb_top,
+                    thumb_left + thumb_box,
+                    thumb_top + thumb_box,
+                    10,
+                    10,
+                );
+                SelectObject(mem_dc, old_brush);
+                SelectObject(mem_dc, old_pen);
+                DeleteObject(thumb_bg);
+                DeleteObject(thumb_pen);
+                thumb_left + thumb_box + 12
+            } else {
+                16
+            };
+
             SetBkMode(mem_dc, TRANSPARENT as i32);
             let font_face = wide("Segoe UI");
 
@@ -1033,7 +1189,7 @@ mod overlay {
             SetTextColor(mem_dc, rgb_to_colorref(payload.accent_rgb));
             let badge_text = wide(&payload.badge.to_uppercase());
             let mut badge_rect = RECT {
-                left: 16,
+                left: text_left,
                 top: 10,
                 right: width - 14,
                 bottom: 26,
@@ -1069,7 +1225,7 @@ mod overlay {
             SetTextColor(mem_dc, rgb_to_colorref(0xf5f9ff));
             let title_text = wide(&payload.title);
             let mut title_rect = RECT {
-                left: 16,
+                left: text_left,
                 top: 28,
                 right: width - 14,
                 bottom: 48,
@@ -1106,7 +1262,7 @@ mod overlay {
                 SetTextColor(mem_dc, rgb_to_colorref(0xd3deeb));
                 let body_text = wide(&payload.body);
                 let mut body_rect = RECT {
-                    left: 16,
+                    left: text_left,
                     top: 50,
                     right: width - 14,
                     bottom: height - 10,
@@ -1132,6 +1288,12 @@ mod overlay {
                     let b = (*px & 0xff) * ALPHA / 255;
                     *px = (ALPHA << 24) | (r << 16) | (g << 8) | b;
                 }
+            }
+
+            if let Some(image) = &payload.image {
+                let dst_x = thumb_left + (thumb_box - image.width as i32) / 2;
+                let dst_y = thumb_top + (thumb_box - image.height as i32) / 2;
+                super::blit_toast_image(pixels, width, height, image, dst_x, dst_y, ALPHA);
             }
 
             let size = SIZE {
@@ -1165,8 +1327,58 @@ mod overlay {
     }
 }
 
+fn blit_toast_image(
+    dst_pixels: &mut [u32],
+    dst_width: i32,
+    dst_height: i32,
+    image: &ToastImage,
+    dst_x: i32,
+    dst_y: i32,
+    card_alpha: u32,
+) {
+    let w = image.width as i32;
+    let h = image.height as i32;
+    for sy in 0..h {
+        let py = dst_y + sy;
+        if py < 0 || py >= dst_height {
+            continue;
+        }
+        for sx in 0..w {
+            let px = dst_x + sx;
+            if px < 0 || px >= dst_width {
+                continue;
+            }
+            let src_idx = ((sy * w + sx) * 4) as usize;
+            let sb = u32::from(image.bgra[src_idx]);
+            let sg = u32::from(image.bgra[src_idx + 1]);
+            let sr = u32::from(image.bgra[src_idx + 2]);
+            let sa = u32::from(image.bgra[src_idx + 3]);
+            if sa == 0 {
+                continue;
+            }
+            let dst_idx = (py * dst_width + px) as usize;
+            let bg = dst_pixels[dst_idx];
+            // Unpremultiply the card background pixel before blending the thumbnail over it.
+            let bg_a = (bg >> 24) & 0xff;
+            if bg_a == 0 {
+                continue;
+            }
+            let bg_r = (((bg >> 16) & 0xff) * 255 / bg_a).min(255);
+            let bg_g = (((bg >> 8) & 0xff) * 255 / bg_a).min(255);
+            let bg_b = ((bg & 0xff) * 255 / bg_a).min(255);
+
+            let inv = 255 - sa;
+            let out_r = ((sr * sa + bg_r * inv) / 255) * card_alpha / 255;
+            let out_g = ((sg * sa + bg_g * inv) / 255) * card_alpha / 255;
+            let out_b = ((sb * sa + bg_b * inv) / 255) * card_alpha / 255;
+            dst_pixels[dst_idx] = (card_alpha << 24) | (out_r << 16) | (out_g << 8) | out_b;
+        }
+    }
+}
+
 #[cfg(not(windows))]
 mod overlay {
+    use super::ToastImage;
     use crate::theme::NotificationPosition;
     use std::time::Duration;
 
@@ -1177,6 +1389,7 @@ mod overlay {
         _accent_rgb: u32,
         _position: NotificationPosition,
         _duration: Duration,
+        _image: Option<ToastImage>,
     ) {
     }
 }
@@ -1209,6 +1422,7 @@ mod tests {
             color: None,
             sound: true,
             sound_name: Some("05-pulsar".into()),
+            image_url: None,
         };
         assert_eq!(should_deliver(&event, &settings), (true, true));
 
@@ -1251,6 +1465,28 @@ mod tests {
             resolve_sound_wave(Some("blueprint-acquired")),
             DEFAULT_NOTIFICATION_SOUND_WAVE
         );
+    }
+
+    #[test]
+    fn toast_image_scales_preserving_aspect_ratio_and_composites_bgra() {
+        let mut raw = vec![0u8; 120 * 60 * 4];
+        for px in raw.chunks_exact_mut(4) {
+            // Opaque cyan in BGRA: B=230, G=216, R=81, A=255
+            px.copy_from_slice(&[230, 216, 81, 255]);
+        }
+        let buf = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(120, 60, raw).unwrap();
+        let render = RenderImage::new([image::Frame::new(buf)]);
+        let thumb = ToastImage::from_render_image(&render, 56).expect("thumbnail");
+        assert_eq!((thumb.width, thumb.height), (56, 28));
+
+        // Premultiplied dark card pixel (alpha 240)
+        let mut canvas = vec![(240u32 << 24) | (10 << 16) | (20 << 8) | 30; 64 * 64];
+        blit_toast_image(&mut canvas, 64, 64, &thumb, 4, 18, 240);
+        let center = canvas[(24 * 64 + 20) as usize];
+        assert_eq!((center >> 24) & 0xff, 240);
+        assert_eq!((center >> 16) & 0xff, 81 * 240 / 255);
+        assert_eq!((center >> 8) & 0xff, 216 * 240 / 255);
+        assert_eq!(center & 0xff, 230 * 240 / 255);
     }
 
     #[test]

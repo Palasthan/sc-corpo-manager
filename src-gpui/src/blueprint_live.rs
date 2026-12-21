@@ -1,6 +1,9 @@
 use std::{
     collections::{HashSet, VecDeque},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -128,7 +131,6 @@ pub struct LiveBlueprints {
     pending: VecDeque<Pending>,
     sending: bool,
     backoff: Duration,
-    chime: async_channel::Sender<()>,
 }
 
 impl EventEmitter<Imported> for LiveBlueprints {}
@@ -152,13 +154,6 @@ impl LiveBlueprints {
             }
         })
         .detach();
-        let (chime, sounds) = async_channel::unbounded();
-        // Keep the chime independent of slow Wiki and backend requests in the GPUI executor.
-        std::thread::spawn(move || {
-            while sounds.recv_blocking().is_ok() && !sounds.is_closed() {
-                play_chime();
-            }
-        });
         let outbox = outbox.ok();
         let (entries, bad) = match outbox.as_ref().map(PendingQueue::load) {
             Some(Ok(entries)) => entries,
@@ -188,7 +183,6 @@ impl LiveBlueprints {
             pending: entries.into(),
             sending: false,
             backoff: Duration::from_secs(3),
-            chime,
         };
         this.flush(cx);
         this
@@ -270,10 +264,19 @@ impl LiveBlueprints {
                         status: prompt.into(),
                         recipe: None,
                     });
-                    let _ = self.chime.try_send(());
                 }
                 if let Some(key) = key {
-                    self.resolve(&id, &key, &catalog, cx);
+                    let toast_body = (!revisited)
+                        .then(|| "Nouveau blueprint acquis et ajouté à tes blueprints.".to_owned());
+                    self.resolve(&id, &key, &catalog, toast_body, cx);
+                } else if !revisited && let Some(card) = self.cards.iter().find(|c| c.id == id) {
+                    let title = card.name.clone();
+                    self.notify_acquisition(
+                        &title,
+                        "Nouveau blueprint détecté — sélectionne la recette dans l’application.",
+                        None,
+                        cx,
+                    );
                 }
                 cx.notify();
             }
@@ -459,6 +462,32 @@ impl LiveBlueprints {
         })
     }
 
+    fn notify_acquisition(&self, title: &str, body: &str, image: Option<&RenderImage>, cx: &App) {
+        let Some(account) = self.account.upgrade() else {
+            return;
+        };
+        let session = account.read(cx);
+        let event = crate::backend::NotificationEvent {
+            id: format!("bp_notif_{}", Uuid::new_v4()),
+            category: "blueprint_acquired".into(),
+            badge: "Blueprints · Acquisition".into(),
+            title: title.to_owned(),
+            body: body.to_owned(),
+            color: None,
+            sound: true,
+            sound_name: Some("blueprint-acquired".into()),
+            image_url: None,
+        };
+        let thumb =
+            image.and_then(|img| crate::notifications::ToastImage::from_render_image(img, 56));
+        crate::notifications::deliver_notification_with_image(
+            &event,
+            thumb,
+            session.notifications(),
+            session.accent().color(),
+        );
+    }
+
     fn queue_import(&mut self, pending: Pending, cx: &mut Context<Self>) -> bool {
         let saved = self
             .outbox
@@ -469,12 +498,23 @@ impl LiveBlueprints {
         saved
     }
 
-    fn resolve(&mut self, id: &str, key: &str, catalog: &Catalog, cx: &mut Context<Self>) {
+    fn resolve(
+        &mut self,
+        id: &str,
+        key: &str,
+        catalog: &Catalog,
+        toast_body: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         let payload = match blueprint_import::prepare_payload(catalog, &[key.to_owned()]) {
             Ok(payload) => payload,
             Err(message) => {
                 if let Some(card) = self.cards.iter_mut().find(|c| c.id == id) {
                     card.status = message;
+                    let title = card.name.clone();
+                    if let Some(body) = toast_body {
+                        self.notify_acquisition(&title, &body, None, cx);
+                    }
                 }
                 return;
             }
@@ -496,15 +536,50 @@ impl LiveBlueprints {
                 "Sauvegarde locale indisponible. Enregistrement en attente…"
             }
             .into();
-            self.load_recipe(id, name, cx);
+            self.load_recipe(id, name, toast_body, cx);
+        } else if let Some(body) = toast_body {
+            self.notify_acquisition(&name, &body, None, cx);
         }
     }
 
-    fn load_recipe(&mut self, id: String, name: String, cx: &mut Context<Self>) {
+    fn load_recipe(
+        &mut self,
+        id: String,
+        name: String,
+        toast_body: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        const IMAGE_WAIT_TIMEOUT: Duration = Duration::from_millis(1500);
+        let delivered = Arc::new(AtomicBool::new(false));
+        if let Some(body) = toast_body.clone() {
+            let delivered_timeout = delivered.clone();
+            let title_timeout = name.clone();
+            let timer = cx.background_executor().timer(IMAGE_WAIT_TIMEOUT);
+            cx.spawn(async move |view, cx| {
+                timer.await;
+                if !delivered_timeout.swap(true, Ordering::AcqRel) {
+                    let _ = view.update(cx, |this, cx| {
+                        this.notify_acquisition(&title_timeout, &body, None, cx);
+                    });
+                }
+            })
+            .detach();
+        }
+        let title_for_toast = name.clone();
         let request = cx.background_spawn(async move { blueprint_wiki::recipe(&name, None) });
         cx.spawn(async move |view, cx| {
             let recipe = request.await;
             let _ = view.update(cx, |this, cx| {
+                if let Some(body) = toast_body
+                    && !delivered.swap(true, Ordering::AcqRel)
+                {
+                    let image = recipe
+                        .as_ref()
+                        .ok()
+                        .and_then(|opt| opt.as_ref())
+                        .and_then(|r| r.image.as_deref());
+                    this.notify_acquisition(&title_for_toast, &body, image, cx);
+                }
                 if let Some(card) = this.cards.iter_mut().find(|c| c.id == id) {
                     card.recipe = Some(recipe);
                     crate::image_cache::flush_gpu_drops(cx);
@@ -534,7 +609,7 @@ impl LiveBlueprints {
                     .map(|c| c.id.clone())
                     .collect();
                 for id in matching {
-                    self.resolve(&id, key, &catalog, cx);
+                    self.resolve(&id, key, &catalog, None, cx);
                 }
                 self.search
                     .update(cx, |input, cx| input.set_value("", window, cx));
@@ -586,8 +661,7 @@ impl LiveBlueprints {
                                 status: message.clone(),
                                 recipe: None,
                             });
-                            let _ = this.chime.try_send(());
-                            this.load_recipe(entry.id.clone(), name, cx);
+                            this.load_recipe(entry.id.clone(), name, Some(message.clone()), cx);
                         }
                         // The backend deduplicates possession if cleanup fails or the app exits mid-request.
                         if let Some(outbox) = &this.outbox {
@@ -784,23 +858,6 @@ impl Render for LiveBlueprints {
             .child(body.relative().max_h(height).child(content))
     }
 }
-
-#[cfg(windows)]
-fn play_chime() {
-    use windows_sys::Win32::Media::Audio::{PlaySoundA, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
-    static WAVE: &[u8] = include_bytes!("../assets/notifications/blueprint-acquired.wav");
-    // Synchronous on the audio worker so bursts play in order. The WAV lives for the process lifetime.
-    unsafe {
-        PlaySoundA(
-            WAVE.as_ptr(),
-            std::ptr::null_mut(),
-            SND_MEMORY | SND_NODEFAULT | SND_SYNC,
-        );
-    }
-}
-
-#[cfg(not(windows))]
-fn play_chime() {}
 
 #[cfg(all(test, windows))]
 mod tests {

@@ -793,6 +793,8 @@ pub struct NotificationEvent {
     pub sound: bool,
     #[serde(default)]
     pub sound_name: Option<String>,
+    #[serde(default)]
+    pub image_url: Option<String>,
 }
 
 #[derive(Deserialize)]

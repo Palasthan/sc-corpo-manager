@@ -17,6 +17,7 @@ describe("Real-time notifications & catalog", () => {
       "planning_invite",
       "planning_message",
       "tricount_entry",
+      "blueprint_acquired",
       "blueprint_wishlist_unlocked",
       "announcement",
     ]);
@@ -43,14 +44,19 @@ describe("Real-time notifications & catalog", () => {
     expect(h.notifications[0].event.sound).toBe(true);
     expect(h.notifications[0].event.sound_name).toBe("03-balise");
 
-    // Admin can pick a specific sound (with or without .wav) or mute it
+    // Admin can pick a specific sound (with or without .wav) and an optional HTTPS image_url, or mute it
     const customSound = await h.request("POST", "/v1/admin/notify", {
       token: ADMIN_KEY,
-      body: { title: "Alerte spéciale", sound: "06-Aurore.wav" },
+      body: {
+        title: "Alerte spéciale",
+        sound: "06-Aurore.wav",
+        image_url: "https://media.starcitizen.tools/thumb.png",
+      },
     });
     expect(customSound.status).toBe(200);
     expect(h.notifications[1].event.sound).toBe(true);
     expect(h.notifications[1].event.sound_name).toBe("06-aurore");
+    expect(h.notifications[1].event.image_url).toBe("https://media.starcitizen.tools/thumb.png");
 
     const silent = await h.request("POST", "/v1/admin/notify", {
       token: ADMIN_KEY,

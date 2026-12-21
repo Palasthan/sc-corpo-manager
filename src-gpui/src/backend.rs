@@ -109,7 +109,7 @@ fn may_redirect(source: &Url, target: &Url, status: StatusCode) -> bool {
 
 fn resource_path(table: &str) -> Result<&'static str, ApiError> {
     match table {
-        "members" => Ok("/v1/members"),
+        "members" => Ok("/v1/members?presence=v2"),
         "ships" => Ok("/v1/ships"),
         "operations" => Ok("/v1/operations"),
         "participants" => Ok("/v1/participants"),
@@ -177,22 +177,27 @@ impl Authenticated {
     }
 
     pub fn list_many(&self, tables: &[&str]) -> Result<HashMap<String, Value>, ApiError> {
-        let query = format!("/v1/bootstrap?resources={}", tables.join(","));
+        let mut query = format!("/v1/bootstrap?resources={}", tables.join(","));
+        if tables.contains(&"members") {
+            query.push_str("&presence=v2");
+        }
         self.request_json(Method::GET, &query, None)
     }
 
     pub fn update_member_presence(
         &self,
         shard: &str,
-        location: &str,
+        position: &corpo_core::presence::Position,
         presence_at: &str,
     ) -> Result<SavedPresence, ApiError> {
         self.request_json(
             Method::PUT,
-            "/v1/presence",
+            "/v1/presence/v2",
             Some(json!({
                 "shard": shard,
-                "location": location,
+                "system_name": position.system_name,
+                "parent_name": position.parent_name,
+                "location_name": position.location_name,
                 "presence_at": presence_at,
             })),
         )
@@ -833,7 +838,8 @@ pub struct BlueprintImportResult {
 pub struct SavedPresence {
     pub id: String,
     pub shard: String,
-    pub location: String,
+    #[serde(flatten)]
+    pub position: corpo_core::presence::Position,
     pub presence_at: String,
 }
 
@@ -843,6 +849,8 @@ pub struct Member {
     pub shard: String,
     #[serde(default)]
     pub location: String,
+    #[serde(flatten)]
+    pub position: corpo_core::presence::Position,
     #[serde(default)]
     pub presence_at: String,
     pub id: String,
@@ -1071,9 +1079,14 @@ pub(crate) mod tests {
             member.shard.is_empty() && member.location.is_empty() && member.presence_at.is_empty()
         );
         let time = "2026-01-01T12:00:00Z";
+        let position = corpo_core::presence::Position {
+            system_name: "Stanton".into(),
+            parent_name: "Crusader".into(),
+            location_name: "Orison".into(),
+        };
         let (api, server) = fixture(vec![
             MockResponse::ok(
-                json!({"id":"m","shard":"pub_a","location":"Orison","presence_at":time}),
+                json!({"id":"m","shard":"pub_a","location_name":"Orison","parent_name":"Crusader","system_name":"Stanton","presence_at":time}),
             ),
             MockResponse::status(
                 404,
@@ -1081,21 +1094,26 @@ pub(crate) mod tests {
             ),
         ]);
         assert_eq!(
-            api.update_member_presence("", "Orison", time)
+            api.update_member_presence("", &position, time)
                 .ok()
                 .unwrap()
                 .shard,
             "pub_a"
         );
         assert!(matches!(
-            api.update_member_presence("", "Orison", time),
+            api.update_member_presence("", &position, time),
             Err(ApiError::UnknownAction)
         ));
         let calls = server.join().unwrap();
         assert_eq!(calls[0].method, "PUT");
-        assert_eq!(calls[0].path, "/v1/presence");
+        assert_eq!(calls[0].path, "/v1/presence/v2");
         assert_eq!(calls[0].body["presence_at"], time);
-        assert_eq!(calls[0].body["location"], "Orison");
+        assert_eq!(calls[0].body["location_name"], "Orison");
+        assert_eq!(calls[0].body["parent_name"], "Crusader");
+        assert!(calls[0].body.get("location_id").is_none());
+        assert!(calls[0].body.get("system_id").is_none());
+        assert_eq!(calls[0].body["system_name"], "Stanton");
+        assert!(calls[0].body.get("location").is_none());
         assert_eq!(calls[0].body["shard"], "");
     }
 

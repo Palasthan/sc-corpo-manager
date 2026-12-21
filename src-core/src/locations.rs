@@ -16,6 +16,31 @@ pub(crate) fn normalized(s: &str) -> String {
         .collect()
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Position {
+    pub system_name: String,
+    pub parent_name: String,
+    pub location_name: String,
+}
+
+impl Position {
+    pub fn is_empty(&self) -> bool {
+        self.system_name.is_empty() && self.parent_name.is_empty() && self.location_name.is_empty()
+    }
+
+    pub fn label(&self) -> String {
+        let mut parts: Vec<&str> = Vec::new();
+        for part in [&self.location_name, &self.parent_name, &self.system_name] {
+            let part = part.trim();
+            if usable(part) && !parts.iter().any(|p| normalized(p) == normalized(part)) {
+                parts.push(part);
+            }
+        }
+        parts.join(" · ")
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct CachedLocation {
     name: String,
@@ -89,13 +114,13 @@ fn qualify(mut places: Vec<Place>) -> Option<Vec<CachedLocation>> {
         let name = place.name.trim().to_owned();
         let parent = place.parent.and_then(|p| p.name).unwrap_or_default();
         let system = place.system.unwrap_or_default();
-        let mut parts = vec![name.as_str()];
-        for part in [parent.trim(), system.trim()] {
-            if usable(part) && !parts.iter().any(|p| normalized(p) == normalized(part)) {
-                parts.push(part);
-            }
+        // Keep the existing on-disk label for older desktop clients.
+        let label = Position {
+            location_name: name.clone(),
+            parent_name: parent.clone(),
+            system_name: system.clone(),
         }
-        let label = parts.join(" · ");
+        .label();
         result.push(CachedLocation {
             name,
             parent,
@@ -107,7 +132,7 @@ fn qualify(mut places: Vec<Place>) -> Option<Vec<CachedLocation>> {
 }
 
 #[derive(Default)]
-pub(crate) struct Locations(HashMap<String, Vec<String>>);
+pub(crate) struct Locations(HashMap<String, Vec<CachedLocation>>);
 
 impl Locations {
     pub(crate) fn load(root: &Path) -> Self {
@@ -133,32 +158,33 @@ impl Locations {
         }
         let mut index = Self::default();
         for row in rows {
-            index
-                .0
-                .entry(normalized(&row.name))
-                .or_default()
-                .push(row.label);
+            index.0.entry(normalized(&row.name)).or_default().push(row);
         }
         index
     }
 
-    pub(crate) fn resolve(&self, name: &str, system: &str) -> String {
-        if let Some(labels) = self.0.get(&normalized(name)) {
-            if labels.len() == 1 || system.is_empty() {
-                return labels[0].clone();
+    pub(crate) fn resolve(&self, name: &str, system: &str) -> Position {
+        let row = self.0.get(&normalized(name)).and_then(|rows| {
+            rows.iter()
+                .find(|row| system.is_empty() || row.system.eq_ignore_ascii_case(system))
+                .or_else(|| rows.iter().find(|row| !usable(&row.system)))
+        });
+        let value = |s: &str| {
+            if usable(s) {
+                s.trim().to_owned()
+            } else {
+                String::new()
             }
-            if let Some(label) = labels.iter().find(|l| {
-                l.split(" · ")
-                    .last()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(system))
-            }) {
-                return label.clone();
-            }
-        }
-        if system.is_empty() || normalized(name).contains(&normalized(system)) {
-            name.into()
-        } else {
-            format!("{name} · {system}")
+        };
+        Position {
+            location_name: row
+                .map(|r| r.name.clone())
+                .unwrap_or_else(|| name.to_owned()),
+            parent_name: row.map(|r| value(&r.parent)).unwrap_or_default(),
+            system_name: row
+                .filter(|r| usable(&r.system))
+                .map(|r| value(&r.system))
+                .unwrap_or_else(|| value(system)),
         }
     }
 }
@@ -178,7 +204,10 @@ fn caches_complete_labels_and_keeps_stale_catalog_offline() {
     }]);
     Locations::cached(&path, || rows);
     let index = Locations::cached(&path, || panic!("fresh cache"));
-    assert_eq!(index.resolve("orison", ""), "Orison · Crusader · Stanton");
+    assert_eq!(
+        index.resolve("orison", "").label(),
+        "Orison · Crusader · Stanton"
+    );
     std::fs::File::options()
         .write(true)
         .open(&path)
@@ -191,5 +220,8 @@ fn caches_complete_labels_and_keeps_stale_catalog_offline() {
         None
     });
     assert!(tried);
-    assert_eq!(index.resolve("Orison", ""), "Orison · Crusader · Stanton");
+    assert_eq!(
+        index.resolve("Orison", "").label(),
+        "Orison · Crusader · Stanton"
+    );
 }

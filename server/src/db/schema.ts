@@ -225,23 +225,34 @@ const MIGRATION_V1_STATEMENTS: string[] = [
   `CREATE INDEX IF NOT EXISTS idx_wishlist_owner ON blueprint_wishlist (owner_id)`,
 ];
 
+const MIGRATION_V2_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS member_presence_v2 (
+    member_id TEXT PRIMARY KEY,
+    handle_key TEXT NOT NULL,
+    shard TEXT NOT NULL DEFAULT '',
+    system_name TEXT NOT NULL DEFAULT '',
+    parent_name TEXT NOT NULL DEFAULT '',
+    location_name TEXT NOT NULL DEFAULT '',
+    presence_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_member_presence_v2_handle ON member_presence_v2 (handle_key)`,
+];
+
 export function applyMigrations(runner: SqlRunner): void {
   runner.exec("PRAGMA foreign_keys = ON").toArray();
   runner.exec(MIGRATION_V1_STATEMENTS[0]).toArray();
-  const applied = runner
-    .exec<{ version: number }>("SELECT version FROM schema_migrations WHERE version = 1")
-    .toArray();
-  if (applied.length > 0) return;
-
-  runner.transactionSync(() => {
-    for (const stmt of MIGRATION_V1_STATEMENTS) {
-      runner.exec(stmt).toArray();
-    }
-    runner
-      .exec(
-        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?)",
-        new Date().toISOString()
-      )
-      .toArray();
-  });
+  const applied = runner.exec<{ version: number }>("SELECT version FROM schema_migrations").toArray();
+  for (const [version, statements] of [
+    [1, MIGRATION_V1_STATEMENTS],
+    [2, MIGRATION_V2_STATEMENTS],
+  ] as const) {
+    if (applied.some((row) => row.version === version)) continue;
+    runner.transactionSync(() => {
+      for (const stmt of statements) runner.exec(stmt).toArray();
+      runner.exec(
+        "INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+        version, new Date().toISOString()
+      ).toArray();
+    });
+  }
 }

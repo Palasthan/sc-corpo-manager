@@ -711,7 +711,8 @@ mod tests {
                 panic!()
             };
             assert_eq!(initial.updated_at, "2026-12-13T21:00:50.243Z");
-            assert_eq!(initial.location, "Orison");
+            assert_eq!(initial.position.location_name, "Orison");
+            assert_eq!(initial.position.system_name, "Stanton");
             assert_eq!(initial.shard, "pub_euw1b_13165946_510");
             assert!(matches!(third,Ok(Event::Presence(s)) if s.shard=="pub_use1b_13165946_260"));
         });

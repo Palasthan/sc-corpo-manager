@@ -1,3 +1,4 @@
+pub use crate::locations::Position;
 use crate::{
     inventory,
     locations::{Locations, normalized},
@@ -13,7 +14,7 @@ use std::{
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PresenceSnapshot {
     pub shard: String,
-    pub location: String,
+    pub position: Position,
     pub updated_at: String,
 }
 
@@ -55,6 +56,7 @@ struct Dictionary {
     keys: HashMap<String, String>,
     canonical: HashMap<String, String>,
     places: HashMap<String, String>,
+    local: HashMap<String, String>,
 }
 
 impl Dictionary {
@@ -86,7 +88,29 @@ impl Dictionary {
                 }
             }
         }
-        for path in inventory::resource_paths(&dir.join("data/Localization")) {
+        let mut paths = inventory::resource_paths(&dir.join("data/Localization"));
+        // Prefer the active translation pack when multiple global.ini files coexist.
+        if let Ok(cfg) = std::fs::read_to_string(dir.join("USER.cfg")) {
+            if let Some(language) = cfg
+                .lines()
+                .rev()
+                .filter_map(|line| line.split_once('='))
+                .find(|(k, _)| {
+                    k.trim()
+                        .trim_start_matches('\u{feff}')
+                        .eq_ignore_ascii_case("g_language")
+                })
+                .map(|(_, v)| v.trim().trim_matches('"'))
+            {
+                paths.sort_by_key(|p| {
+                    !p.parent()
+                        .and_then(Path::file_name)
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(language))
+                });
+            }
+        }
+        for path in paths {
             let _ = inventory::for_each_ini_file_entry(&path, |key, value| {
                 let key = key.split(',').next().unwrap_or_default().trim();
                 let Ok(value) = std::str::from_utf8(value) else {
@@ -104,6 +128,9 @@ impl Dictionary {
                 {
                     let key = key.to_ascii_lowercase();
                     dict.keys.insert(normalized(value), key.clone());
+                    dict.local
+                        .entry(key.clone())
+                        .or_insert_with(|| value.into());
                     dict.canonical.entry(key).or_insert_with(|| value.into());
                 } else if value.len() <= 120
                     && key.contains('_')
@@ -116,7 +143,7 @@ impl Dictionary {
                                     .is_some_and(|v| v.eq_ignore_ascii_case(p))
                             }))
                 {
-                    dict.places
+                    dict.local
                         .entry(key.to_ascii_lowercase())
                         .or_insert_with(|| value.into());
                 }
@@ -146,11 +173,18 @@ impl Dictionary {
         self.patterns.iter().find_map(|re| {
             let captures = re.captures(text.trim())?;
             let key = self.keys.get(&normalized(&captures[1]))?;
-            self.canonical.get(key).map(String::as_str)
+            Some(key.as_str())
         })
     }
 
-    fn place(&self, id: &str) -> (String, String) {
+    fn place(&self, id: &str, localized: bool) -> (String, String) {
+        let lookup = |key: &str| {
+            if localized {
+                self.local.get(key).or_else(|| self.places.get(key))
+            } else {
+                self.places.get(key).or_else(|| self.local.get(key))
+            }
+        };
         let id = id.strip_prefix("LOC_").unwrap_or(id);
         if let Some(ooc) = id.strip_prefix("OOC_")
             && let Some((system, tail)) = ooc.split_once('_')
@@ -174,8 +208,7 @@ impl Dictionary {
             let (origin, dest) = route.split_at(i);
             let key = format!("{origin}_{dest}_JPStation").to_ascii_lowercase();
             return (
-                self.places
-                    .get(&key)
+                lookup(&key)
                     .cloned()
                     .unwrap_or_else(|| format!("{dest} Gateway")),
                 origin.into(),
@@ -191,7 +224,7 @@ impl Dictionary {
                 _ => None,
             }
         {
-            return self.place(&format!("RR_{code}_{suffix}"));
+            return self.place(&format!("RR_{code}_{suffix}"), localized);
         }
         let id = id
             .strip_suffix("_LOC")
@@ -234,7 +267,7 @@ impl Dictionary {
         } else {
             String::new()
         };
-        let name = self.places.get(key).cloned().unwrap_or_else(|| {
+        let name = lookup(key).cloned().unwrap_or_else(|| {
             let parts = id.split('_').collect::<Vec<_>>();
             match parts.as_slice() {
                 ["Outpost", "OLP", _, name] => format!("{name} OLP"),
@@ -284,13 +317,20 @@ fn jurisdiction_name(name: &str) -> &str {
     }
 }
 
+fn valid_id(id: &str, max: usize) -> bool {
+    !id.is_empty()
+        && id.len() <= max
+        && id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+}
+
 pub(crate) struct PresenceTracker {
     dict: Dictionary,
     wiki: Locations,
     snapshot: PresenceSnapshot,
     pending: Option<String>,
     last_jurisdiction: String,
-    system: String,
     precise: bool,
 }
 
@@ -302,7 +342,6 @@ impl PresenceTracker {
             snapshot: Default::default(),
             pending: None,
             last_jurisdiction: String::new(),
-            system: String::new(),
             precise: false,
         }
     }
@@ -312,46 +351,55 @@ impl PresenceTracker {
         self.last_jurisdiction.clear();
     }
 
-    fn position(&mut self, id: &str) -> String {
-        let (name, system) = self.dict.place(id);
-        let label = self.wiki.resolve(&name, &system);
-        self.system = label.rsplit_once(" · ").map_or(system, |(_, s)| s.into());
+    fn position(&mut self, id: &str) -> Option<Position> {
+        if !valid_id(id, 140) {
+            return None;
+        }
+        // Wiki lookup uses the canonical name. Keep the sender's localized name separately.
+        let (name, system) = self.dict.place(id, false);
+        let mut position = self.wiki.resolve(&name, &system);
         let inferred = self.dict.canonical.values().find(|j| {
-            label
-                .split(" · ")
-                .take(2)
+            [&position.location_name, &position.parent_name]
+                .iter()
                 .any(|p| normalized(p) == normalized(jurisdiction_name(j)))
         });
         self.last_jurisdiction = inferred.cloned().unwrap_or_default();
         self.precise = true;
-        label
+        let (local, _) = self.dict.place(id, true);
+        if local != name {
+            position.location_name = local;
+        }
+        Some(position)
     }
 
-    fn entered(&mut self, line: &str) -> Option<String> {
-        let jurisdiction = self.dict.jurisdiction(line)?;
+    fn entered(&mut self, line: &str) -> Option<Position> {
+        let key = self.dict.jurisdiction(line)?;
+        let jurisdiction = self.dict.canonical.get(key)?.as_str();
         let same = self.last_jurisdiction == jurisdiction;
         let unknown = self.last_jurisdiction.is_empty();
         self.last_jurisdiction = jurisdiction.into();
-        if !self.snapshot.location.is_empty()
+        if !self.snapshot.position.is_empty()
             && (same
                 || (self.precise
                     && (unknown || matches!(jurisdiction, "UEE" | "Autonomous" | "Rough & Ready"))))
         {
             return None;
         }
-        let name = jurisdiction_name(jurisdiction);
-        let label = if name == "Hors juridiction" && self.system == "Pyro" {
-            "Pyro".into()
-        } else {
-            self.wiki.resolve(name, "")
-        };
-        if let Some((_, system)) = label.rsplit_once(" · ") {
-            self.system = system.into()
-        } else if label == "Nyx" {
-            self.system = label.clone()
-        }
         self.precise = false;
-        Some(label)
+        let name = jurisdiction_name(jurisdiction);
+        if name == "Nyx"
+            || (name == "Hors juridiction" && self.snapshot.position.system_name == "Pyro")
+        {
+            return Some(Position {
+                system_name: if name == "Nyx" { "Nyx" } else { "Pyro" }.into(),
+                ..Default::default()
+            });
+        }
+        let mut position = self.wiki.resolve(name, "");
+        if let Some(local) = self.dict.local.get(key).filter(|s| *s != jurisdiction) {
+            position.location_name.clone_from(local);
+        }
+        Some(position)
     }
 
     pub(crate) fn event(line: &str) -> Option<(&str, &str, &str)> {
@@ -430,7 +478,7 @@ impl PresenceTracker {
                     "SHUDEvent_OnNotification" => self.entered(details)?,
                     "Quantum Drive Arrived - Arrived at Final Destination" => {
                         let id = self.pending.take()?;
-                        self.position(&id)
+                        self.position(&id)?
                     }
                     _ => {
                         let field = if marker == "RequestLocationInventory" {
@@ -442,17 +490,24 @@ impl PresenceTracker {
                         if id.is_empty() {
                             return None;
                         }
-                        self.position(id)
+                        self.position(id)?
                     }
                 };
-                if location == self.snapshot.location
+                if location == self.snapshot.position
                     || location.is_empty()
-                    || location.encode_utf16().count() > 140
-                    || location.chars().any(char::is_control)
+                    || [
+                        &location.location_name,
+                        &location.parent_name,
+                        &location.system_name,
+                    ]
+                    .iter()
+                    .any(|name| {
+                        name.encode_utf16().count() > 140 || name.chars().any(char::is_control)
+                    })
                 {
                     return None;
                 }
-                self.snapshot.location = location;
+                self.snapshot.position = location;
             }
         }
         self.snapshot.updated_at = time.into();
@@ -478,13 +533,51 @@ mod tests {
             "Sunset Mesa · Monox · Pyro",
             "Daymar · Crusader · Stanton",
         ];
-        crate::storage::write_json(&root.path().join("locations-cache.json"),&labels.map(|label|serde_json::json!({"name":label.split(" · ").next(),"label":label,"parent":"","system":""}))).unwrap();
+        let rows = labels.map(|label| {
+            let parts: Vec<_> = label.split(" · ").collect();
+            serde_json::json!({"name":parts[0], "label":label,
+                "parent":if parts.len() == 3 { parts[1] } else { "" }, "system":parts.last()})
+        });
+        crate::storage::write_json(&root.path().join("locations-cache.json"), &rows).unwrap();
         PresenceTracker::new(root.path(), root.path())
     }
 
     fn send(t: &mut PresenceTracker, event: &str) -> Option<PresenceSnapshot> {
         let line = format!("<2026-12-13T21:00:09.508Z> [Notice] <{event}");
         t.apply(PresenceTracker::event(&line)?)
+    }
+
+    #[test]
+    fn sender_uses_active_language_without_wiki_parents() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        for (locale, name) in [("english", "Checkmate"), ("french", "Échec et mat")] {
+            let folder = dir.join("data/Localization").join(locale);
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("global.ini"), format!("RR_P2_L4={name}\n")).unwrap();
+        }
+        crate::storage::write_json(
+            &dir.join("locations-cache.json"),
+            &serde_json::json!([{"name":"Other","parent":"","system":"","label":"Other"}]),
+        )
+        .unwrap();
+        let mut sender = PresenceTracker::new(dir, dir);
+        let location = send(&mut sender, "RequestLocationInventory> Location[RR_P2_L4]").unwrap();
+        assert_eq!(location.position.location_name, "Checkmate");
+        assert_eq!(location.position.system_name, "Pyro");
+        assert!(location.position.parent_name.is_empty());
+        fs::write(dir.join("USER.cfg"), "g_language = \"french\"\n").unwrap();
+        let mut french = PresenceTracker::new(dir, dir);
+        let translated = send(&mut french, "RequestLocationInventory> Location[RR_P2_L4]").unwrap();
+        assert_eq!(translated.position.label(), "Échec et mat · Pyro");
+        assert!(
+            send(
+                &mut sender,
+                "RequestLocationInventory> Location[translated place]"
+            )
+            .is_none()
+        );
+        assert_eq!(sender.snapshot, location);
     }
 
     #[test]
@@ -519,7 +612,7 @@ mod tests {
                 &format!("SHUDEvent_OnNotification> Added notification \"{text}: \" [1] to queue."),
             )
             .unwrap_or_else(|| panic!("{text}"));
-            assert_eq!(s.location, "Crusader · Stanton");
+            assert_eq!(s.position.label(), "Kreuzfahrer · Stanton");
         }
     }
 
@@ -527,7 +620,7 @@ mod tests {
     fn inventory_and_aliases_use_wiki_and_offline_fallback() {
         let mut t = tracker();
         for (id, label) in [
-            ("Stanton2_Orison", "Orison · Crusader · Stanton"),
+            ("Stanton2_Orison", "Local · Crusader · Stanton"),
             ("RR_CRU_LEO", "Seraphim Station · Crusader · Stanton"),
             ("RR_JP_StantonPyro", "Pyro Gateway · Stanton"),
             ("LOC_rs_ext_nyx-pyro_jp1", "Pyro Gateway · Nyx"),
@@ -541,7 +634,7 @@ mod tests {
             ("LOC_RR_S3_L1", "ARC-L1 Wide Forest Station · Stanton"),
             ("Nyx_Levski", "Levski · Nyx"),
         ] {
-            assert_eq!(t.position(id), label, "{id}")
+            assert_eq!(t.position(id).unwrap().label(), label, "{id}");
         }
     }
 
@@ -575,10 +668,11 @@ mod tests {
         select(&mut t, "OOC_Stanton_2b_Daymar");
         assert_eq!(t.snapshot, s);
         assert_eq!(
-            send(&mut t, arrive).unwrap().location,
+            send(&mut t, arrive).unwrap().position.label(),
             "Daymar · Crusader · Stanton"
         );
         assert!(send(&mut t, arrive).is_none());
-        assert_eq!(send(&mut t,"SHUDEvent_OnNotification> Added notification \"Entered Hurston Dynamics Jurisdiction: \"").unwrap().location,"Hurston");
+        let h = send(&mut t,"SHUDEvent_OnNotification> Added notification \"Entered Hurston Dynamics Jurisdiction: \"").unwrap();
+        assert_eq!(h.position.label(), "Hurston");
     }
 }

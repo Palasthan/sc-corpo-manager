@@ -33,6 +33,7 @@ import {
   listMembers,
   resolveMemberByHandle,
   updateMemberPresence,
+  updateMemberPresenceV2,
   updateOwnMemberProfile,
   type PublicMember,
 } from "./domain/members";
@@ -245,7 +246,7 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
     for (const name of names) {
       switch (name) {
         case "members":
-          out.members = listMembers(db);
+          out.members = listMembers(db, c.req.query("presence") === "v2");
           break;
         case "ships":
           out.ships = listShips(db);
@@ -281,7 +282,9 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
 
   // Members & Presence
   app.get("/v1/me", (c) => c.json(c.get("member")));
-  app.get("/v1/members", (c) => c.json(listMembers(c.get("db"))));
+  app.get("/v1/members", (c) =>
+    c.json(listMembers(c.get("db"), c.req.query("presence") === "v2"))
+  );
   app.patch("/v1/members/me", async (c) => {
     const body = await readJsonObject(c);
     return c.json(updateOwnMemberProfile(c.get("db"), c.get("member"), body));
@@ -289,6 +292,11 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
   app.put("/v1/presence", async (c) => {
     const body = await readJsonObject(c);
     return c.json(updateMemberPresence(c.get("db"), c.get("member"), body));
+  });
+
+  app.put("/v1/presence/v2", async (c) => {
+    const body = await readJsonObject(c);
+    return c.json(updateMemberPresenceV2(c.get("db"), c.get("member"), body));
   });
 
   // Ships

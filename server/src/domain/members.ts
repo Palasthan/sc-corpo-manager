@@ -16,6 +16,9 @@ export interface PublicMember {
   created_at: string;
   shard?: string;
   location?: string;
+  system_name?: string;
+  parent_name?: string;
+  location_name?: string;
   presence_at?: string;
 }
 
@@ -94,7 +97,17 @@ export function resolveMemberByHandle(db: DbContext, handle: string): PublicMemb
   return toPublicMember(id, handle, saved, legacy?.display_name);
 }
 
-export function listMembers(db: DbContext): PublicMember[] {
+type PresenceV2 = {
+  member_id: string;
+  handle_key: string;
+  shard: string;
+  system_name: string;
+  parent_name: string;
+  location_name: string;
+  presence_at: string;
+};
+
+export function listMembers(db: DbContext, useV2 = false): PublicMember[] {
   const savedRows = db.all<MemberRow>("SELECT * FROM members WHERE handle != ''");
   const legacyRows = db.all<LegacyUserRow>("SELECT * FROM legacy_users");
   const tokenHandles = db.all<{ handle: string }>(
@@ -131,8 +144,31 @@ export function listMembers(db: DbContext): PublicMember[] {
     presenceByHandle.set(p.handle_key, p);
   }
 
+  const byId = new Map<string, PresenceV2>();
+  const byHandle = new Map<string, PresenceV2>();
+  if (useV2) {
+    for (const row of db.all<PresenceV2>("SELECT * FROM member_presence_v2")) {
+      byId.set(row.member_id, row);
+      byHandle.set(row.handle_key, row);
+    }
+  }
+
   return [...items.values()].map((profile) => {
-    const p = presenceById.get(profile.id) ?? presenceByHandle.get(normalizeKey(profile.handle));
+    const key = normalizeKey(profile.handle);
+    const p = presenceById.get(profile.id) ?? presenceByHandle.get(key);
+    const v2 = byId.get(profile.id) ?? byHandle.get(key);
+    const legacyTime = p ? Date.parse(p.presence_at) : NaN;
+    if (v2 && (!Number.isFinite(legacyTime) || Date.parse(v2.presence_at) >= legacyTime)) {
+      return {
+        ...profile,
+        shard: v2.shard || p?.shard || "",
+        system_name: v2.system_name,
+        parent_name: v2.parent_name,
+        location_name: v2.location_name,
+        ...(!v2.system_name && !v2.parent_name && !v2.location_name && p ? { location: p.location } : {}),
+        presence_at: v2.presence_at,
+      };
+    }
     if (!p) return profile;
     return {
       ...profile,
@@ -216,17 +252,7 @@ export function updateMemberPresence(
     throw unprocessable("Présence vide.");
   }
 
-  const nowMs = Date.now();
-  const parsedTime =
-    body.presence_at === undefined
-      ? nowMs
-      : typeof body.presence_at === "string"
-        ? Date.parse(body.presence_at)
-        : NaN;
-  if (!Number.isFinite(parsedTime)) {
-    throw unprocessable("Date invalide.");
-  }
-  const ms = Math.min(parsedTime, nowMs);
+  const ms = presenceTime(body);
   const handleKey = normalizeKey(member.handle);
 
   return db.transaction(() => {
@@ -273,6 +299,89 @@ export function updateMemberPresence(
       item.presence_at
     );
 
+    return item;
+  });
+}
+
+function presenceTime(body: Record<string, unknown>): number {
+  const nowMs = Date.now();
+  const parsedTime =
+    body.presence_at === undefined
+      ? nowMs
+      : typeof body.presence_at === "string"
+        ? Date.parse(body.presence_at)
+        : NaN;
+  if (!Number.isFinite(parsedTime)) {
+    throw unprocessable("Date invalide.");
+  }
+  return Math.min(parsedTime, nowMs);
+}
+
+function readPlaceName(value: unknown): string {
+  if (value === undefined) return "";
+  if (typeof value !== "string" || value.length > 140 || /[\x00-\x1f\x7f]/.test(value)) {
+    throw unprocessable("Nom de lieu invalide.");
+  }
+  return value.trim();
+}
+
+export function updateMemberPresenceV2(
+  db: DbContext,
+  member: PublicMember,
+  body: Record<string, unknown>
+) {
+  const shard = body.shard === undefined ? "" : body.shard;
+  if (typeof shard !== "string" || shard.length > 80 || /[^A-Za-z0-9._-]/.test(shard)) {
+    throw unprocessable("Shard invalide.");
+  }
+  const system = readPlaceName(body.system_name);
+  const parent = readPlaceName(body.parent_name);
+  const location = readPlaceName(body.location_name);
+  const hasPosition = Boolean(system || parent || location);
+  if ((!hasPosition && !shard) || "location" in body || "location_id" in body ||
+      "parent_id" in body || "system_id" in body) {
+    throw unprocessable("Présence V2 invalide.");
+  }
+  const ms = presenceTime(body);
+  const key = normalizeKey(member.handle);
+  return db.transaction(() => {
+    const saved =
+      db.one<PresenceV2>("SELECT * FROM member_presence_v2 WHERE member_id = ?", member.id) ??
+      db.one<PresenceV2>("SELECT * FROM member_presence_v2 WHERE handle_key = ?", key);
+    if (saved && Date.parse(saved.presence_at) > ms) {
+      return {
+        id: saved.member_id,
+        shard: saved.shard,
+        system_name: saved.system_name,
+        parent_name: saved.parent_name,
+        location_name: saved.location_name,
+        presence_at: saved.presence_at,
+      };
+    }
+    // A position is one snapshot. A system-only update clears the previous station.
+    const item = {
+      id: member.id,
+      shard: shard || saved?.shard || "",
+      system_name: hasPosition ? system : (saved?.system_name ?? ""),
+      parent_name: hasPosition ? parent : (saved?.parent_name ?? ""),
+      location_name: hasPosition ? location : (saved?.location_name ?? ""),
+      presence_at: new Date(ms).toISOString(),
+    };
+    if (saved && saved.member_id !== member.id) {
+      db.run("DELETE FROM member_presence_v2 WHERE member_id = ?", saved.member_id);
+    }
+    db.run(
+      `INSERT INTO member_presence_v2 (member_id, handle_key, shard, system_name, parent_name, location_name, presence_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(member_id) DO UPDATE SET
+         handle_key = excluded.handle_key,
+         shard = excluded.shard,
+         system_name = excluded.system_name,
+         parent_name = excluded.parent_name,
+         location_name = excluded.location_name,
+         presence_at = excluded.presence_at`,
+      item.id, key, item.shard, item.system_name, item.parent_name, item.location_name, item.presence_at
+    );
     return item;
   });
 }

@@ -61,7 +61,7 @@ struct Acquisition {
 #[derive(Default)]
 struct PresenceQueue {
     pending: Option<(PresenceSnapshot, Instant)>,
-    last_sent: Option<(String, String)>,
+    last_sent: Option<PresenceSnapshot>,
     last_post: Option<(String, Instant)>,
     sending: bool,
     disabled: bool,
@@ -85,7 +85,7 @@ impl PresenceQueue {
         if self
             .last_sent
             .as_ref()
-            .is_some_and(|(shard, location)| *shard == next.shard && *location == next.location)
+            .is_some_and(|last| last.shard == next.shard && last.position == next.position)
         {
             return true;
         }
@@ -93,7 +93,7 @@ impl PresenceQueue {
             let time = |s: &str| s.parse::<jiff::Timestamp>().ok();
             time(&m.presence_at) > time(&next.updated_at)
                 || ((next.shard.is_empty() || next.shard == m.shard)
-                    && (next.location.is_empty() || next.location == m.location))
+                    && (next.position.is_empty() || next.position == m.position))
         })
     }
 
@@ -415,7 +415,7 @@ impl LiveBlueprints {
             let _write = crate::updates::PendingWrite::new();
             let result = api.update_member_presence(
                 &snapshot.shard,
-                &snapshot.location,
+                &snapshot.position,
                 &snapshot.updated_at,
             );
             (snapshot, result)
@@ -429,7 +429,7 @@ impl LiveBlueprints {
                 this.presence.sending = false;
                 match result {
                     Ok(saved) => {
-                        this.presence.last_sent = Some((snapshot.shard, snapshot.location));
+                        this.presence.last_sent = Some(snapshot);
                         if saved.id == this.member_id {
                             this.corporation
                                 .update(cx, |data, cx| data.apply_own_presence(saved, cx));
@@ -855,7 +855,7 @@ mod tests {
         let member = json!({"id":"pilot-1","handle":"Ada","display_name":"Ada"});
         let saved = json!({
             "id":"pilot-1", "shard":"pub_euw1b_1_510",
-            "location":"Orison · Crusader · Stanton", "presence_at":time
+            "location_name":"Orison", "parent_name":"Crusader", "system_name":"Stanton", "presence_at":time
         });
         let (api, server) =
             fixture_with_timeout(vec![json!([member]), saved], Duration::from_secs(20));
@@ -914,9 +914,13 @@ mod tests {
             });
         let requests = server.join().unwrap();
         assert_eq!(requests[1].method, "PUT");
-        assert_eq!(requests[1].path, "/v1/presence");
+        assert_eq!(requests[1].path, "/v1/presence/v2");
         assert_eq!(requests[1].body["presence_at"], time);
-        assert_eq!(requests[1].body["location"], "Orison · Crusader · Stanton");
+        assert_eq!(requests[1].body["location_name"], "Orison");
+        assert_eq!(requests[1].body["parent_name"], "Crusader");
+        assert!(requests[1].body.get("location_id").is_none());
+        assert_eq!(requests[1].body["system_name"], "Stanton");
+        assert!(requests[1].body.get("location").is_none());
         assert_eq!(requests[1].body["shard"], "pub_euw1b_1_510");
     }
 
@@ -1193,7 +1197,10 @@ mod presence_tests {
         let at = |s| start + Duration::from_secs(s);
         let event = |shard: &str, place: &str| PresenceSnapshot {
             shard: shard.into(),
-            location: place.into(),
+            position: corpo_core::presence::Position {
+                location_name: place.into(),
+                ..Default::default()
+            },
             updated_at: "2026-01-01T00:00:00Z".into(),
         };
         let mut q = PresenceQueue::default();
@@ -1201,16 +1208,16 @@ mod presence_tests {
         q.push(event("a", "Orison"), at(2));
         let (next, due) = q.pending.take().unwrap();
         assert_eq!(due, at(7));
-        assert_eq!(next.location, "Orison");
+        assert_eq!(next.position.location_name, "Orison");
         let mut member: crate::backend::Member = serde_json::from_value(serde_json::json!({
-            "id":"1", "handle":"Ada", "display_name":"Ada", "shard":"a", "location":"Orison"
+            "id":"1", "handle":"Ada", "display_name":"Ada", "shard":"a", "location_name":"Orison"
         }))
         .unwrap();
         assert!(q.redundant(&next, Some(&member)));
-        member.location = "Daymar".into();
+        member.position.location_name = "Daymar".into();
         member.presence_at = "2026-01-02T00:00:00Z".into();
         assert!(q.redundant(&next, Some(&member)));
-        q.last_sent = Some(("a".into(), "Orison".into()));
+        q.last_sent = Some(next.clone());
         q.last_post = Some(("a".into(), due));
         assert!(q.redundant(&next, None));
         q.push(event("a", "Daymar"), at(12));

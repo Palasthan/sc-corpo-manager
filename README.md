@@ -147,7 +147,7 @@ Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
   de continuer et reporte le rappel au prochain lancement.
   Une fois le dossier configuré, le client connecté lit automatiquement `Game.log`, même si
   la détection des blueprints est désactivée. Il partage avec la corporation la shard,
-  la position et l’heure du dernier changement, y compris au démarrage si le journal
+  les noms des lieux et l’heure du dernier changement, y compris au démarrage si le journal
   contient une présence plus récente. Les journaux restent sur le poste.
 - **Blueprints** présente le catalogue partagé et les recettes du Wiki. Quand tu enregistres
   ton premier dossier de jeu, **Importer mes blueprints** ouvre l’onglet **Importer depuis le jeu**
@@ -172,10 +172,24 @@ colonnes `table`, `id` et `json`. Les tables couvrent les membres, la flotte, le
 les inscriptions, le Tricount, la fonderie, le stockage et le salvage. Le catalogue des
 possessions est dans l’onglet `Blueprints`.
 
-Pour activer la présence, publie la version de `Code.gs` qui gère `member_presence` sur
-le déploiement existant. La première écriture crée la feuille `membre`. Chaque pilote
-y conserve une seule ligne, sans historique. Les lectures de `members` associent cette
-ligne au profil sans modifier les données de `corpo`.
+### Présence des membres
+
+Déployer le Worker avant le nouveau client. Au démarrage, le Durable Object ajoute
+`member_presence_v2` sans modifier les profils `members` ni les présences `member_presence`.
+Chaque table conserve une seule position par membre. Les anciens libellés restent lisibles.
+
+- Les anciens clients continuent de lire et d’écrire dans `member_presence` avec
+  `GET /v1/members` et `PUT /v1/presence`. Ils ne voient pas les mises à jour propres à la V2.
+- Le nouveau client envoie `shard`, `system_name`, `parent_name`, `location_name` et `presence_at` à
+  `PUT /v1/presence/v2`. Le serveur détermine le membre à partir du jeton.
+  `GET /v1/members?presence=v2` et `GET /v1/bootstrap?resources=members&presence=v2`
+  renvoient la présence la plus récente, avec priorité à la V2 à date égale.
+- Le poste de l’émetteur convertit les identifiants du journal en noms avec son
+  `global.ini` et les ressources embarquées. Le catalogue du Wiki complète la
+  hiérarchie. Les trois colonnes contiennent par exemple `Stanton`, `Crusader`
+  et `Orison`. Tous les lecteurs voient « Orison · Crusader · Stanton ».
+  Un système seul efface les niveaux plus précis. Un changement de shard seul
+  conserve la position précédente.
 
 Les anciennes lignes `users` servent à retrouver les identifiants historiques par pseudo.
 Ces identifiants préservent les liens avec la flotte, les opérations et les dépenses.

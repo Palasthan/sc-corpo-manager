@@ -142,8 +142,13 @@ impl Corporation {
             && let Some(row) = snapshot.rows.iter_mut().find(|m| m.id == saved.id)
             && parse_time(&row.presence_at) <= parse_time(&saved.presence_at)
         {
-            row.shard = saved.shard;
-            row.location = saved.location;
+            if !saved.shard.is_empty() {
+                row.shard = saved.shard;
+            }
+            if !saved.position.is_empty() {
+                row.location = saved.position.label();
+                row.position = saved.position;
+            }
             row.presence_at = saved.presence_at;
             cx.notify();
         }
@@ -732,6 +737,11 @@ impl Corporation {
                 if let Some(previous) = &self.members {
                     preserve_newer_presence(&mut rows, &previous.rows);
                 }
+                for row in &mut rows {
+                    if !row.position.is_empty() {
+                        row.location = row.position.label();
+                    }
+                }
                 self.members = Some(Snapshot::new(rows));
             }
             Rows::Ships(rows) => self.ships = Some(Snapshot::new(rows)),
@@ -1243,6 +1253,7 @@ fn preserve_newer_presence(incoming: &mut [Member], current: &[Member]) {
         {
             row.shard.clone_from(&saved.shard);
             row.location.clone_from(&saved.location);
+            row.position.clone_from(&saved.position);
             row.presence_at.clone_from(&saved.presence_at);
         }
     }
@@ -1298,15 +1309,20 @@ mod tests {
             }))
             .unwrap()
         };
-        let current = [member("Ada", "Orison", "2026-01-01T10:00:00Z")];
+        let mut current = [member("Ada", "Orison", "2026-01-01T10:00:00Z")];
+        current[0].position.location_name = "Orison".into();
+        current[0].position.system_name = "Stanton".into();
         let mut rows = [member("Pilot", "Daymar", "2026-01-01T09:00:00Z")];
         super::preserve_newer_presence(&mut rows, &current);
         assert_eq!(rows[0].display_name, "Pilot");
         assert_eq!(rows[0].location, "Orison");
+        assert_eq!(rows[0].position.location_name, "Orison");
+        assert_eq!(rows[0].position.system_name, "Stanton");
         assert_eq!(rows[0].presence_at, current[0].presence_at);
         rows[0] = member("Pilot", "Levski", "2026-01-01T11:00:00Z");
         super::preserve_newer_presence(&mut rows, &current);
         assert_eq!(rows[0].location, "Levski");
+        assert!(rows[0].position.is_empty());
     }
 
     #[test]
@@ -1358,7 +1374,7 @@ mod tests {
         assert_eq!(requests[0].method, "GET");
         assert_eq!(
             requests[0].path,
-            "/v1/bootstrap?resources=members,ships,operations,participants"
+            "/v1/bootstrap?resources=members,ships,operations,participants&presence=v2"
         );
     }
 
@@ -1374,9 +1390,12 @@ mod tests {
         ]);
         assert!(read_tables(&api, &[Table::Members, Table::Ships]).is_ok());
         let requests = server.join().unwrap();
-        assert_eq!(requests[0].path, "/v1/bootstrap?resources=members,ships");
+        assert_eq!(
+            requests[0].path,
+            "/v1/bootstrap?resources=members,ships&presence=v2"
+        );
         assert_eq!(requests[1].method, "GET");
-        assert_eq!(requests[1].path, "/v1/members");
+        assert_eq!(requests[1].path, "/v1/members?presence=v2");
         assert_eq!(requests[2].path, "/v1/ships");
     }
 
@@ -1418,7 +1437,10 @@ mod tests {
         };
         assert_eq!(saved.id, "receipt");
         let requests = server.join().unwrap();
-        assert_eq!(requests[0].path, "/v1/bootstrap?resources=expenses,members");
+        assert_eq!(
+            requests[0].path,
+            "/v1/bootstrap?resources=expenses,members&presence=v2"
+        );
         assert_eq!(requests[2].method, "POST");
         assert_eq!(requests[2].path, "/v1/expenses/receipts");
         assert_eq!(requests[2].body["from_id"], "guest:comet");

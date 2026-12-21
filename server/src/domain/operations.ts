@@ -132,7 +132,7 @@ export function createOperation(
   db: DbContext,
   member: PublicMember,
   body: Record<string, unknown>
-): { created: boolean; operation: Operation } {
+): { created: boolean; operation: Operation; invitedIds: string[] } {
   const { id, data, invitees } = body;
   if (typeof id !== "string" || !/^op_[a-zA-Z0-9-]{1,60}$/.test(id)) {
     throw unprocessable("Identifiant invalide.");
@@ -144,7 +144,7 @@ export function createOperation(
       if (existing.created_by !== member.id) {
         throw forbidden();
       }
-      return { created: false, operation: rowToOperation(existing) };
+      return { created: false, operation: rowToOperation(existing), invitedIds: [] };
     }
 
     const opData = data as Record<string, unknown> | undefined;
@@ -202,7 +202,7 @@ export function createOperation(
       );
     }
 
-    return { created: true, operation };
+    return { created: true, operation, invitedIds: guests as string[] };
   });
 }
 
@@ -305,7 +305,7 @@ export function changeParticipation(
   memberId: string,
   status: ParticipationStatus | null,
   expected: ParticipationStatus | null | undefined
-): { conflict: boolean; item: Participant | null } {
+): { conflict: boolean; item: Participant | null; invitedOperation?: Operation } {
   return db.transaction(() => {
     const op = db.one<OperationRow>("SELECT * FROM operations WHERE id = ?", operationId);
     const old = db.one<ParticipantRow>(
@@ -386,7 +386,12 @@ export function changeParticipation(
       item.role
     );
 
-    return { conflict: false, item };
+    const newlyInvited = !own && status === "registered" && current !== "registered";
+    return {
+      conflict: false,
+      item,
+      ...(newlyInvited ? { invitedOperation: rowToOperation(op) } : {}),
+    };
   });
 }
 
@@ -455,7 +460,13 @@ export function sendOperationMessage(
   member: PublicMember,
   operationId: string,
   body: Record<string, unknown>
-): { created: boolean; page: DiscussionPage } {
+): {
+  created: boolean;
+  page: DiscussionPage;
+  operationTitle?: string;
+  participantTargets?: string[];
+  messageText?: string;
+} {
   const id = body.id;
   if (typeof id !== "string" || !/^msg_[0-9a-f-]{36}$/.test(id)) {
     throw unprocessable("Identifiant invalide.");
@@ -501,7 +512,20 @@ export function sendOperationMessage(
       now
     );
 
-    return { created: true, page: buildMessagePage(db, operationId, from, older) };
+    const participants = db.all<{ member_id: string }>(
+      `SELECT member_id FROM participants
+       WHERE operation_id = ? AND status IN ('registered', 'bench', 'confirmed') AND member_id != ?`,
+      operationId,
+      member.id
+    );
+
+    return {
+      created: true,
+      page: buildMessagePage(db, operationId, from, older),
+      operationTitle: op.title,
+      participantTargets: participants.map((p) => p.member_id),
+      messageText: text,
+    };
   });
 }
 

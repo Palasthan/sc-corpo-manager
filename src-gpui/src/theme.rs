@@ -70,6 +70,76 @@ impl Accent {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NotificationPosition {
+    #[default]
+    TopRight,
+    BottomRight,
+    TopLeft,
+    BottomLeft,
+}
+
+impl NotificationPosition {
+    pub const ALL: [Self; 4] = [
+        Self::TopRight,
+        Self::BottomRight,
+        Self::TopLeft,
+        Self::BottomLeft,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TopRight => "Haut droite",
+            Self::BottomRight => "Bas droite",
+            Self::TopLeft => "Haut gauche",
+            Self::BottomLeft => "Bas gauche",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NotificationSettings {
+    pub popup_enabled: bool,
+    pub sound_enabled: bool,
+    pub position: NotificationPosition,
+    pub duration_secs: u8,
+    pub disabled_types: Vec<String>,
+}
+
+impl Default for NotificationSettings {
+    fn default() -> Self {
+        Self {
+            popup_enabled: true,
+            sound_enabled: true,
+            position: NotificationPosition::TopRight,
+            duration_secs: 6,
+            disabled_types: Vec::new(),
+        }
+    }
+}
+
+impl NotificationSettings {
+    pub const DURATIONS: [u8; 6] = [3, 5, 6, 8, 10, 12];
+
+    pub fn clamped_duration_secs(&self) -> u8 {
+        self.duration_secs.clamp(3, 12)
+    }
+
+    pub fn is_type_enabled(&self, category: &str) -> bool {
+        !self.disabled_types.iter().any(|item| item == category)
+    }
+
+    pub fn set_type_enabled(&mut self, category: &str, enabled: bool) {
+        if enabled {
+            self.disabled_types.retain(|item| item != category);
+        } else if !self.disabled_types.iter().any(|item| item == category) {
+            self.disabled_types.push(category.to_owned());
+        }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -78,6 +148,7 @@ pub struct Preferences {
     pub detect_blueprints: bool,
     pub show_intro_videos: bool,
     pub animate_background: bool,
+    pub notifications: NotificationSettings,
 }
 
 impl Default for Preferences {
@@ -88,6 +159,7 @@ impl Default for Preferences {
             detect_blueprints: true,
             show_intro_videos: false,
             animate_background: true,
+            notifications: NotificationSettings::default(),
         }
     }
 }
@@ -123,10 +195,20 @@ mod tests {
         for prefs in [Preferences::default(), previous.clone()] {
             assert!(!prefs.show_intro_videos);
             assert!(prefs.animate_background);
+            assert!(prefs.notifications.popup_enabled);
+            assert!(prefs.notifications.sound_enabled);
+            assert_eq!(prefs.notifications.duration_secs, 6);
+            assert!(prefs.notifications.is_type_enabled("planning_invite"));
         }
+        let mut notifications = previous.notifications.clone();
+        notifications.popup_enabled = false;
+        notifications.position = super::NotificationPosition::BottomLeft;
+        notifications.duration_secs = 10;
+        notifications.set_type_enabled("tricount_entry", false);
         let changed = Preferences {
             show_intro_videos: true,
             animate_background: false,
+            notifications,
             ..previous
         };
         let restored: Preferences =
@@ -134,6 +216,14 @@ mod tests {
         assert!(restored.show_intro_videos);
         assert!(!restored.animate_background);
         assert!(!restored.detect_blueprints);
+        assert!(!restored.notifications.popup_enabled);
+        assert_eq!(
+            restored.notifications.position,
+            super::NotificationPosition::BottomLeft
+        );
+        assert_eq!(restored.notifications.duration_secs, 10);
+        assert!(!restored.notifications.is_type_enabled("tricount_entry"));
+        assert!(restored.notifications.is_type_enabled("planning_invite"));
     }
 }
 

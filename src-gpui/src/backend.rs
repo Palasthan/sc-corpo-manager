@@ -605,6 +605,32 @@ impl Authenticated {
         )
     }
 
+    pub fn notification_types(&self) -> Result<Vec<NotificationTypeDef>, ApiError> {
+        let response: NotificationTypesResponse =
+            self.request_json(Method::GET, "/v1/notifications/types", None)?;
+        Ok(response.types)
+    }
+
+    pub fn ws_ticket(&self) -> Result<String, ApiError> {
+        let response: WsTicketResponse = self.request_json(Method::POST, "/v1/ws-ticket", None)?;
+        if response.ticket.is_empty() {
+            return Err(ApiError::Backend("Ticket WebSocket manquant.".into()));
+        }
+        Ok(response.ticket)
+    }
+
+    pub fn ws_url(&self, ticket: &str) -> Result<Url, ApiError> {
+        let mut url = self.endpoint.url_for(&format!("/v1/ws?ticket={ticket}"))?;
+        let scheme = match url.scheme() {
+            "https" => "wss",
+            "http" => "ws",
+            _ => return Err(ApiError::Backend("Schéma WebSocket invalide.".into())),
+        };
+        url.set_scheme(scheme)
+            .map_err(|_| ApiError::Backend("URL WebSocket invalide.".into()))?;
+        Ok(url)
+    }
+
     fn request_json<T: DeserializeOwned>(
         &self,
         method: Method,
@@ -720,6 +746,48 @@ pub struct ParticipationResponse {
 struct RemovedResponse {
     #[serde(rename = "removedId")]
     removed_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct NotificationTypeDef {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_true")]
+    pub default_enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct NotificationTypesResponse {
+    types: Vec<NotificationTypeDef>,
+}
+
+#[derive(Deserialize)]
+struct WsTicketResponse {
+    ticket: String,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct NotificationEvent {
+    pub id: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub badge: String,
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub color: Option<String>,
+    #[serde(default = "default_true")]
+    pub sound: bool,
+    #[serde(default)]
+    pub sound_name: Option<String>,
 }
 
 #[derive(Deserialize)]

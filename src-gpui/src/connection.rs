@@ -6,6 +6,7 @@ use corpo_core::member_token::{forget_matching_token, read_corpo_token, remember
 use gpui_kit::{
     base::Disableable,
     component::{
+        IconName, Sizable,
         button::{Button, ButtonVariants},
         checkbox::Checkbox,
         input::{Input, InputEvent, InputState},
@@ -15,9 +16,13 @@ use gpui_kit::{
 };
 
 use crate::{
-    backend::{ApiError, Authenticated, Endpoint, Member, valid_member_token},
+    backend::{ApiError, Authenticated, Endpoint, Member, NotificationTypeDef, valid_member_token},
     dashboard::muted,
-    theme::{Accent, HEADING, MUTED, Preferences, card, heading},
+    notifications,
+    theme::{
+        Accent, BORDER, HEADING, MUTED, NotificationPosition, NotificationSettings, Preferences,
+        card, heading,
+    },
 };
 
 struct Session {
@@ -38,6 +43,8 @@ pub struct Connection {
     auth_error: Option<String>,
     session: Option<Session>,
     configuring: bool,
+    notification_types: Vec<NotificationTypeDef>,
+    notification_types_open: bool,
     _token_subscription: Subscription,
     _backend_subscription: Subscription,
 }
@@ -85,8 +92,25 @@ impl Connection {
             auth_error: None,
             session: None,
             configuring: false,
+            notification_types: notifications::default_notification_types(),
+            notification_types_open: false,
             _token_subscription: token_subscription,
             _backend_subscription: backend_subscription,
+        }
+    }
+
+    pub fn notifications(&self) -> &NotificationSettings {
+        &self.preferences.notifications
+    }
+
+    pub fn set_notification_types(
+        &mut self,
+        types: Vec<NotificationTypeDef>,
+        cx: &mut Context<Self>,
+    ) {
+        if !types.is_empty() && self.notification_types != types {
+            self.notification_types = types;
+            cx.notify();
         }
     }
 
@@ -528,6 +552,224 @@ impl Connection {
                     })),
             )
     }
+
+    fn notifications_settings(&self, cx: &mut Context<Self>) -> Div {
+        let settings = &self.preferences.notifications;
+        let active_duration = settings.clamped_duration_secs();
+        let enabled_count = self
+            .notification_types
+            .iter()
+            .filter(|item| settings.is_type_enabled(&item.id))
+            .count();
+        let total_count = self.notification_types.len();
+
+        card()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(heading("Notifications"))
+                    .child(
+                        Button::new("settings-test-notification")
+                            .ghost()
+                            .small()
+                            .label("Tester une notification")
+                            .on_click(cx.listener(|this, _, _, _| {
+                                notifications::show_test_notification(
+                                    &this.preferences.notifications,
+                                    this.accent().color(),
+                                );
+                            })),
+                    ),
+            )
+            .child(muted(
+                "Les alertes de la corporation s’affichent en temps réel par-dessus le jeu sans voler le focus.",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_4()
+                    .child(
+                        Checkbox::new("settings-notif-popup")
+                            .label("Afficher la popup de notification")
+                            .checked(settings.popup_enabled)
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                let mut preferences = this.preferences.clone();
+                                preferences.notifications.popup_enabled = *checked;
+                                this.save_preferences(preferences);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Checkbox::new("settings-notif-sound")
+                            .label("Activer le son des notifications")
+                            .checked(settings.sound_enabled)
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                let mut preferences = this.preferences.clone();
+                                preferences.notifications.sound_enabled = *checked;
+                                this.save_preferences(preferences);
+                                cx.notify();
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_sm().text_color(rgb(HEADING)).child("Position à l’écran"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(NotificationPosition::ALL.map(|position| {
+                                let selected = settings.position == position;
+                                let button = Button::new(SharedString::from(format!(
+                                    "settings-notif-pos-{}",
+                                    position.label()
+                                )))
+                                .small()
+                                .label(position.label())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let mut preferences = this.preferences.clone();
+                                    preferences.notifications.position = position;
+                                    this.save_preferences(preferences);
+                                    cx.notify();
+                                }));
+                                if selected {
+                                    button.primary()
+                                } else {
+                                    button.ghost()
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_sm().text_color(rgb(HEADING)).child("Durée d’affichage"))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .children(NotificationSettings::DURATIONS.map(|secs| {
+                                let selected = active_duration == secs;
+                                let button = Button::new(SharedString::from(format!(
+                                    "settings-notif-dur-{secs}"
+                                )))
+                                .small()
+                                .label(format!("{secs} s"))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let mut preferences = this.preferences.clone();
+                                    preferences.notifications.duration_secs = secs;
+                                    this.save_preferences(preferences);
+                                    cx.notify();
+                                }));
+                                if selected {
+                                    button.primary()
+                                } else {
+                                    button.ghost()
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgba(BORDER))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(HEADING))
+                                            .child("Types de notifications"),
+                                    )
+                                    .child(muted(format!(
+                                        "{enabled_count}/{total_count} actifs"
+                                    ))),
+                            )
+                            .child(
+                                Button::new("settings-toggle-notif-types")
+                                    .ghost()
+                                    .small()
+                                    .icon(if self.notification_types_open {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .accessibility_label(if self.notification_types_open {
+                                        "Replier les types de notifications"
+                                    } else {
+                                        "Déployer les types de notifications"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.notification_types_open =
+                                            !this.notification_types_open;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .when(self.notification_types_open, |panel| {
+                        panel.children(self.notification_types.iter().map(|item| {
+                            let id = item.id.clone();
+                            let enabled = settings.is_type_enabled(&item.id);
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .pt_1()
+                                .child(
+                                    Checkbox::new(SharedString::from(format!(
+                                        "settings-notif-type-{}",
+                                        item.id
+                                    )))
+                                    .label(item.label.clone())
+                                    .checked(enabled)
+                                    .on_click(cx.listener(move |this, checked, _, cx| {
+                                        let mut preferences = this.preferences.clone();
+                                        preferences
+                                            .notifications
+                                            .set_type_enabled(&id, *checked);
+                                        this.save_preferences(preferences);
+                                        cx.notify();
+                                    })),
+                                )
+                                .when(!item.description.trim().is_empty(), |row| {
+                                    row.child(
+                                        div()
+                                            .pl_6()
+                                            .text_xs()
+                                            .text_color(rgb(MUTED))
+                                            .child(item.description.clone()),
+                                    )
+                                })
+                        }))
+                    }),
+            )
+    }
 }
 
 impl Render for Connection {
@@ -578,6 +820,7 @@ impl Render for Connection {
                         .child(self.appearance(cx)),
                 )
                 .child(self.star_citizen_settings(cx))
+                .child(self.notifications_settings(cx))
                 .child(
                     card()
                         .child(heading("À propos"))

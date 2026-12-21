@@ -371,7 +371,7 @@ export function closeSalvageSession(
   member: PublicMember,
   id: string,
   body: Record<string, unknown>
-): SalvageSession {
+): { closedNow: boolean; session: SalvageSession; tricountEntry?: Expense } {
   if (!isGenericId(id)) {
     throw unprocessable("Session de salvage invalide.");
   }
@@ -394,7 +394,7 @@ export function closeSalvageSession(
 
     if (previous.status === SALVAGE_CLOSED) {
       if (previous.tricount_entry_json) {
-        return rowToSession(previous);
+        return { closedNow: false, session: rowToSession(previous) };
       }
       throw conflict("salvage_closed", "Cette session de salvage est clôturée.");
     }
@@ -503,7 +503,7 @@ export function closeSalvageSession(
       id
     );
 
-    return rowToSession(closedRow);
+    return { closedNow: true, session: rowToSession(closedRow), tricountEntry };
   });
 }
 

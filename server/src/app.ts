@@ -71,11 +71,22 @@ import {
   listStockLots,
   moveStockLots,
 } from "./domain/stock";
+import {
+  createNotification,
+  formatAuec,
+  formatOperationDateParis,
+  NOTIFICATION_TYPES,
+  truncateText,
+  validateAdminNotification,
+  type NotificationSink,
+} from "./domain/notifications";
 import { ApiError, badRequest, notFound, unprocessable } from "./errors";
 
 export interface AppOptions {
   adminApiKey?: string;
   fetchImpl?: typeof fetch;
+  notify?: NotificationSink;
+  issueWsTicket?: (memberId: string) => string;
 }
 
 type AppVariables = {
@@ -184,10 +195,19 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
     return c.json(report, 200);
   });
 
+  const emit = options.notify ?? (() => 0);
+
   app.post("/v1/admin/blueprints/normalize", async (c) => {
     const reference = await fetchWikiBlueprintReference(options.fetchImpl ?? fetch);
     const result = applyBlueprintNormalization(c.get("db"), reference);
     return c.json(result, 200);
+  });
+
+  app.post("/v1/admin/notify", async (c) => {
+    const body = await readJsonObject(c);
+    const { targets, event } = validateAdminNotification(body);
+    const delivered = emit(targets, event);
+    return c.json({ ok: true, id: event.id, delivered }, 200);
   });
 
   // Member authentication middleware for all non-admin, non-health /v1/* routes
@@ -201,6 +221,16 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
     const member = resolveMemberByHandle(db, handle);
     c.set("member", member);
     await next();
+  });
+
+  app.get("/v1/notifications/types", (c) => c.json({ types: NOTIFICATION_TYPES }));
+
+  app.post("/v1/ws-ticket", (c) => {
+    if (!options.issueWsTicket) {
+      throw notFound("Notifications temps réel indisponibles.");
+    }
+    const ticket = options.issueWsTicket(c.get("member").id);
+    return c.json({ ticket });
   });
 
   // Bootstrap (grouped read replacing list_many)
@@ -286,7 +316,25 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
   });
   app.post("/v1/operations", async (c) => {
     const body = await readJsonObject(c);
-    const { created, operation } = createOperation(c.get("db"), c.get("member"), body);
+    const actor = c.get("member");
+    const { created, operation, invitedIds } = createOperation(c.get("db"), actor, body);
+    if (created && invitedIds.length > 0) {
+      const details = [operation.location, formatOperationDateParis(operation.start_time)]
+        .filter(Boolean)
+        .join(" · ");
+      const suffix = details ? ` (${details})` : "";
+      emit(
+        invitedIds,
+        createNotification({
+          category: "planning_invite",
+          badge: "Planning · Invitation",
+          title: operation.title,
+          body: `${actor.display_name} t’a invité à cette opération${suffix}.`,
+          color: null,
+          sound: "05-pulsar",
+        })
+      );
+    }
     return c.json(operation, created ? 201 : 200);
   });
   app.patch("/v1/operations/:id", async (c) => {
@@ -317,15 +365,35 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
             : (() => {
                 throw unprocessable("Statut attendu invalide.");
               })();
+    const actor = c.get("member");
+    const targetMemberId = c.req.param("memberId");
     const result = changeParticipation(
       c.get("db"),
-      c.get("member"),
+      actor,
       c.req.param("opId"),
-      c.req.param("memberId"),
+      targetMemberId,
       status,
       expected
     );
-    return c.json(result);
+    if (result.invitedOperation) {
+      const op = result.invitedOperation;
+      const details = [op.location, formatOperationDateParis(op.start_time)]
+        .filter(Boolean)
+        .join(" · ");
+      const suffix = details ? ` (${details})` : "";
+      emit(
+        [targetMemberId],
+        createNotification({
+          category: "planning_invite",
+          badge: "Planning · Invitation",
+          title: op.title,
+          body: `${actor.display_name} t’a invité à cette opération${suffix}.`,
+          color: null,
+          sound: "05-pulsar",
+        })
+      );
+    }
+    return c.json({ conflict: result.conflict, item: result.item });
   });
   app.delete("/v1/operations/:opId/participants/:memberId", (c) => {
     const expected = parseExpectedParticipation(c.req.query("expected"));
@@ -347,12 +415,26 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
   });
   app.post("/v1/operations/:opId/messages", async (c) => {
     const body = await readJsonObject(c);
-    const { created, page } = sendOperationMessage(
+    const actor = c.get("member");
+    const { created, page, operationTitle, participantTargets, messageText } = sendOperationMessage(
       c.get("db"),
-      c.get("member"),
+      actor,
       c.req.param("opId"),
       body
     );
+    if (created && participantTargets && participantTargets.length > 0 && operationTitle) {
+      emit(
+        participantTargets,
+        createNotification({
+          category: "planning_message",
+          badge: `Discussion · ${operationTitle}`,
+          title: `${actor.display_name} a écrit un message`,
+          body: truncateText(messageText ?? "", 160),
+          color: null,
+          sound: "02-echo",
+        })
+      );
+    }
     return c.json(page, created ? 201 : 200);
   });
   app.patch("/v1/operations/:opId/messages/:msgId", async (c) => {
@@ -388,7 +470,32 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
   app.get("/v1/expenses", (c) => c.json(getExpenseLedger(c.get("db"))));
   app.post("/v1/expenses", async (c) => {
     const body = await readJsonObject(c);
-    const { created, expense } = createExpense(c.get("db"), c.get("member"), body);
+    const actor = c.get("member");
+    const { created, expense } = createExpense(c.get("db"), actor, body);
+    if (created) {
+      const targets = [
+        ...new Set(
+          expense.participant_ids.filter(
+            (id) => !id.startsWith("guest:") && id !== actor.id
+          )
+        ),
+      ];
+      if (targets.length > 0) {
+        const isGain = expense.type === "gain";
+        const kindLabel = isGain ? "un gain" : "une dépense";
+        emit(
+          targets,
+          createNotification({
+            category: "tricount_entry",
+            badge: isGain ? "Tricount · Nouveau gain" : "Tricount · Nouvelle dépense",
+            title: expense.label,
+            body: `${actor.display_name} a ajouté ${kindLabel} de ${formatAuec(expense.amount)} avec toi.`,
+            color: isGain ? "#3ddc97" : "#ffb020",
+            sound: "04-cascade",
+          })
+        );
+      }
+    }
     return c.json(expense, created ? 201 : 200);
   });
   app.delete("/v1/expenses/:id", (c) => {
@@ -468,7 +575,36 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
   });
   app.post("/v1/salvage/:id/close", async (c) => {
     const body = await readJsonObject(c);
-    return c.json(closeSalvageSession(c.get("db"), c.get("member"), c.req.param("id"), body));
+    const actor = c.get("member");
+    const { closedNow, session, tricountEntry } = closeSalvageSession(
+      c.get("db"),
+      actor,
+      c.req.param("id"),
+      body
+    );
+    if (closedNow && tricountEntry) {
+      const targets = [
+        ...new Set(
+          tricountEntry.participant_ids.filter(
+            (id) => !id.startsWith("guest:") && id !== actor.id
+          )
+        ),
+      ];
+      if (targets.length > 0) {
+        emit(
+          targets,
+          createNotification({
+            category: "tricount_entry",
+            badge: "Tricount · Nouveau gain",
+            title: tricountEntry.label,
+            body: `${actor.display_name} a clôturé la session (${formatAuec(tricountEntry.amount)} à partager).`,
+            color: "#3ddc97",
+            sound: "04-cascade",
+          })
+        );
+      }
+    }
+    return c.json(session);
   });
   app.delete("/v1/salvage/:id", (c) => {
     deleteSalvageSession(c.get("db"), c.req.param("id"));
@@ -479,7 +615,31 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
   app.get("/v1/blueprints", (c) => c.json(listBlueprints(c.get("db"))));
   app.post("/v1/blueprints/import", async (c) => {
     const body = await readJsonObject(c);
-    return c.json(importBlueprints(c.get("db"), c.get("member"), body));
+    const actor = c.get("member");
+    const { result, unlockedWishlistByOwner } = importBlueprints(c.get("db"), actor, body);
+    for (const [ownerId, recipeNames] of unlockedWishlistByOwner) {
+      const count = recipeNames.length;
+      const title =
+        count === 1
+          ? `${actor.display_name} a débloqué ${recipeNames[0]}`
+          : `${actor.display_name} a débloqué ${count} blueprints de ta wishlist`;
+      const text =
+        count === 1
+          ? "Recette de ta wishlist maintenant disponible dans la corporation."
+          : recipeNames.slice(0, 4).join(", ") + (count > 4 ? ` (+${count - 4})` : "");
+      emit(
+        [ownerId],
+        createNotification({
+          category: "blueprint_wishlist_unlocked",
+          badge: "Blueprints · Wishlist",
+          title,
+          body: text,
+          color: "#ae95ff",
+          sound: "06-aurore",
+        })
+      );
+    }
+    return c.json(result);
   });
   app.get("/v1/blueprints/wishlist", (c) => c.json(listBlueprintWishlist(c.get("db"))));
   app.post("/v1/blueprints/wishlist", async (c) => {

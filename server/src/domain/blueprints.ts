@@ -90,11 +90,16 @@ export function listBlueprints(db: DbContext): SharedBlueprint[] {
   return rows;
 }
 
+export interface BlueprintImportOutcome {
+  result: BlueprintImportResult;
+  unlockedWishlistByOwner: Map<string, string[]>;
+}
+
 export function importBlueprints(
   db: DbContext,
   member: PublicMember,
   body: Record<string, unknown>
-): BlueprintImportResult {
+): BlueprintImportOutcome {
   const { version, blueprints } = body;
   if (version !== 2 || !Array.isArray(blueprints) || blueprints.length === 0) {
     throw unprocessable("Format d’inventaire Blueprints invalide.");
@@ -125,6 +130,7 @@ export function importBlueprints(
 
   return db.transaction(() => {
     let added = 0;
+    const newlyAddedKeys = new Map<string, string>();
 
     for (const [key, entry] of batch) {
       const existing = db.one<BlueprintRow>(
@@ -163,6 +169,7 @@ export function importBlueprints(
           player
         );
         added++;
+        newlyAddedKeys.set(key, existing?.name ?? entry.name);
       }
     }
 
@@ -178,11 +185,36 @@ export function importBlueprints(
       }
     }
 
+    // Find other corporation members who had any newly unlocked blueprint on their wishlist.
+    const unlockedWishlistByOwner = new Map<string, string[]>();
+    if (newlyAddedKeys.size > 0) {
+      const otherWishes = db.all<WishRow>(
+        "SELECT * FROM blueprint_wishlist WHERE owner_id != ?",
+        member.id
+      );
+      for (const wish of otherWishes) {
+        const key = recipeKey(wish.name);
+        const unlockedName = newlyAddedKeys.get(key);
+        if (!unlockedName) continue;
+        let list = unlockedWishlistByOwner.get(wish.owner_id);
+        if (!list) {
+          list = [];
+          unlockedWishlistByOwner.set(wish.owner_id, list);
+        }
+        if (!list.includes(unlockedName)) {
+          list.push(unlockedName);
+        }
+      }
+    }
+
     return {
-      player,
-      added,
-      existing: batch.size - added,
-      wishlist_removed: wishlistRemoved,
+      result: {
+        player,
+        added,
+        existing: batch.size - added,
+        wishlist_removed: wishlistRemoved,
+      },
+      unlockedWishlistByOwner,
     };
   });
 }

@@ -3,6 +3,7 @@ import { createCorpoApp, type AppOptions } from "../src/app";
 import { memberTokenHash } from "../src/auth";
 import type { SqlCursor, SqlRow, SqlRunner, SqlValue } from "../src/db/helpers";
 import { applyMigrations } from "../src/db/schema";
+import type { NotificationEvent, NotificationTargets } from "../src/domain/notifications";
 
 export const ADMIN_KEY = "test-admin-key-0123456789abcdef0123456789abcdef";
 export const TOKEN_ADA = "ada-member-token-0123456789abcdef0123456789abcdef";
@@ -54,22 +55,35 @@ export function createSqliteRunner(): { db: DatabaseSync; runner: SqlRunner } {
   return { db, runner };
 }
 
+export interface EmittedNotification {
+  targets: NotificationTargets;
+  event: NotificationEvent;
+}
+
 export interface TestHarness {
   db: DatabaseSync;
   runner: SqlRunner;
   app: ReturnType<typeof createCorpoApp>;
+  notifications: EmittedNotification[];
   request: (
     method: string,
     path: string,
-    options?: { token?: string | null; body?: unknown }
-  ) => Promise<{ status: number; json: any }>;
+    options?: { token?: string | null; body?: unknown; headers?: Record<string, string> }
+  ) => Promise<{ status: number; json: any; headers: Headers }>;
   seedTokens: (entries: Array<{ token: string; handle: string }>) => void;
 }
 
 export function createTestHarness(appOptions: Partial<AppOptions> = {}): TestHarness {
   const { db, runner } = createSqliteRunner();
+  const notifications: EmittedNotification[] = [];
+  let ticketCounter = 0;
   const app = createCorpoApp(runner, {
     adminApiKey: ADMIN_KEY,
+    notify: (targets, event) => {
+      notifications.push({ targets, event });
+      return targets === "all" ? 1 : targets.length;
+    },
+    issueWsTicket: (memberId) => `ticket_${++ticketCounter}_${memberId}`,
     ...appOptions,
   });
 
@@ -86,7 +100,10 @@ export function createTestHarness(appOptions: Partial<AppOptions> = {}): TestHar
   };
 
   const request: TestHarness["request"] = async (method, path, opts = {}) => {
-    const headers: Record<string, string> = { Accept: "application/json" };
+    const headers: Record<string, string> = {
+      Accept: "application/json",
+      ...(opts.headers ?? {}),
+    };
     if (opts.token) {
       headers["Authorization"] = `Bearer ${opts.token}`;
     }
@@ -105,8 +122,8 @@ export function createTestHarness(appOptions: Partial<AppOptions> = {}): TestHar
         json = text;
       }
     }
-    return { status: res.status, json };
+    return { status: res.status, json, headers: res.headers };
   };
 
-  return { db, runner, app, request, seedTokens };
+  return { db, runner, app, notifications, request, seedTokens };
 }

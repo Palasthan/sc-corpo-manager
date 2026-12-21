@@ -1249,6 +1249,7 @@ dependencies = [
  "image",
  "jiff",
  "lb-wry",
+ "native-tls",
  "rand 0.9.5",
  "raw-window-handle",
  "reqwest",

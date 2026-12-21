@@ -1,0 +1,1322 @@
+use std::{
+    collections::VecDeque,
+    io::{self, Read, Write},
+    net::TcpStream,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use native_tls::TlsConnector;
+use reqwest::Url;
+use serde::Deserialize;
+use uuid::Uuid;
+
+use crate::{
+    backend::{ApiError, Authenticated, NotificationEvent, NotificationTypeDef},
+    theme::NotificationSettings,
+};
+
+const MAX_FRAME_BYTES: usize = 64 * 1024;
+const PING_INTERVAL: Duration = Duration::from_secs(45);
+const READ_POLL: Duration = Duration::from_secs(1);
+
+pub fn default_notification_types() -> Vec<NotificationTypeDef> {
+    vec![
+        NotificationTypeDef {
+            id: "planning_invite".into(),
+            label: "Invitations aux opérations".into(),
+            description: "Quand tu es invité dans une opération du planning.".into(),
+            default_enabled: true,
+        },
+        NotificationTypeDef {
+            id: "planning_message".into(),
+            label: "Messages du planning".into(),
+            description:
+                "Quand un message est posté sur une opération où tu es Invité, Peut-être ou Confirmé."
+                    .into(),
+            default_enabled: true,
+        },
+        NotificationTypeDef {
+            id: "tricount_entry".into(),
+            label: "Tricount (dépenses et gains)".into(),
+            description: "Quand une dépense ou un gain est créé avec toi comme participant.".into(),
+            default_enabled: true,
+        },
+        NotificationTypeDef {
+            id: "blueprint_wishlist_unlocked".into(),
+            label: "Blueprints en wishlist".into(),
+            description:
+                "Quand un membre de la corporation débloque un blueprint de ta wishlist.".into(),
+            default_enabled: true,
+        },
+        NotificationTypeDef {
+            id: "announcement".into(),
+            label: "Annonces de la corporation".into(),
+            description: "Annonces générales envoyées par un administrateur.".into(),
+            default_enabled: true,
+        },
+    ]
+}
+
+pub fn parse_hex_color(value: Option<&str>, fallback: u32) -> u32 {
+    let Some(raw) = value.map(str::trim) else {
+        return fallback;
+    };
+    let Some(hex) = raw.strip_prefix('#') else {
+        return fallback;
+    };
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return fallback;
+    }
+    u32::from_str_radix(hex, 16).unwrap_or(fallback)
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        return trimmed.to_owned();
+    }
+    let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+    while out.ends_with(char::is_whitespace) {
+        out.pop();
+    }
+    out.push('…');
+    out
+}
+
+pub fn should_deliver(event: &NotificationEvent, settings: &NotificationSettings) -> (bool, bool) {
+    if !event.category.is_empty() && !settings.is_type_enabled(&event.category) {
+        return (false, false);
+    }
+    let show_popup = settings.popup_enabled;
+    let play_sound = settings.sound_enabled && event.sound;
+    (show_popup, play_sound)
+}
+
+pub fn show_test_notification(settings: &NotificationSettings, accent_rgb: u32) {
+    let sample = NotificationEvent {
+        id: format!("test_{}", Uuid::new_v4()),
+        category: "announcement".into(),
+        badge: "Corpo Manager · Test".into(),
+        title: "Notification en jeu active".into(),
+        body: format!(
+            "Position : {} · Durée : {} s",
+            settings.position.label(),
+            settings.clamped_duration_secs()
+        ),
+        color: None,
+        sound: true,
+        sound_name: None,
+    };
+    if settings.popup_enabled {
+        let color = parse_hex_color(sample.color.as_deref(), accent_rgb);
+        overlay::show(
+            truncate_chars(&sample.badge, 48),
+            truncate_chars(&sample.title, 80),
+            truncate_chars(&sample.body, 220),
+            color,
+            settings.position,
+            Duration::from_secs(u64::from(settings.clamped_duration_secs())),
+        );
+    }
+    if settings.sound_enabled {
+        play_notification_sound(sample.sound_name.as_deref());
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum ServerPush {
+    Hello {
+        #[serde(default)]
+        types: Vec<NotificationTypeDef>,
+    },
+    Notification(NotificationEvent),
+    #[serde(other)]
+    Other,
+}
+
+pub struct NotificationClient {
+    stop: Arc<AtomicBool>,
+    settings: Arc<RwLock<NotificationSettings>>,
+    accent: Arc<AtomicU32>,
+    _worker: Option<JoinHandle<()>>,
+}
+
+impl NotificationClient {
+    pub fn start(
+        api: Arc<Authenticated>,
+        initial_settings: NotificationSettings,
+        accent_rgb: u32,
+        on_types: impl Fn(Vec<NotificationTypeDef>) + Send + Sync + 'static,
+    ) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let settings = Arc::new(RwLock::new(initial_settings));
+        let accent = Arc::new(AtomicU32::new(accent_rgb));
+
+        let stop_flag = stop.clone();
+        let settings_ref = settings.clone();
+        let accent_ref = accent.clone();
+
+        let worker = thread::Builder::new()
+            .name("corpo-notifications-ws".into())
+            .spawn(move || {
+                run_ws_loop(api, stop_flag, settings_ref, accent_ref, &on_types);
+            })
+            .ok();
+
+        Self {
+            stop,
+            settings,
+            accent,
+            _worker: worker,
+        }
+    }
+
+    pub fn update_preferences(&self, next: NotificationSettings, accent_rgb: u32) {
+        if let Ok(mut guard) = self.settings.write() {
+            *guard = next;
+        }
+        self.accent.store(accent_rgb, Ordering::Relaxed);
+    }
+}
+
+impl Drop for NotificationClient {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+fn run_ws_loop(
+    api: Arc<Authenticated>,
+    stop: Arc<AtomicBool>,
+    settings: Arc<RwLock<NotificationSettings>>,
+    accent: Arc<AtomicU32>,
+    on_types: &(dyn Fn(Vec<NotificationTypeDef>) + Send + Sync),
+) {
+    let mut seen_ids: VecDeque<String> = VecDeque::with_capacity(64);
+    let mut backoff = Duration::from_secs(2);
+
+    while !stop.load(Ordering::Relaxed) {
+        let ticket = match api.ws_ticket() {
+            Ok(ticket) => ticket,
+            Err(ApiError::InvalidToken) | Err(ApiError::UnknownAction) => break,
+            Err(_) => {
+                sleep_interruptible(backoff, &stop);
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+                continue;
+            }
+        };
+        let Ok(url) = api.ws_url(&ticket) else {
+            break;
+        };
+
+        let connected = run_ws_session(&url, &stop, |message| match message {
+            ServerPush::Hello { types } => {
+                if !types.is_empty() {
+                    on_types(types);
+                }
+            }
+            ServerPush::Notification(event) => {
+                if seen_ids.iter().any(|id| id == &event.id) {
+                    return;
+                }
+                if seen_ids.len() >= 64 {
+                    seen_ids.pop_front();
+                }
+                seen_ids.push_back(event.id.clone());
+
+                let prefs = settings.read().map(|g| g.clone()).unwrap_or_default();
+                let (show_popup, play_sound) = should_deliver(&event, &prefs);
+                if show_popup {
+                    let color =
+                        parse_hex_color(event.color.as_deref(), accent.load(Ordering::Relaxed));
+                    overlay::show(
+                        truncate_chars(&event.badge, 48),
+                        truncate_chars(&event.title, 80),
+                        truncate_chars(&event.body, 220),
+                        color,
+                        prefs.position,
+                        Duration::from_secs(u64::from(prefs.clamped_duration_secs())),
+                    );
+                }
+                if play_sound {
+                    play_notification_sound(event.sound_name.as_deref());
+                }
+            }
+            ServerPush::Other => {}
+        });
+
+        if connected {
+            backoff = Duration::from_secs(2);
+        } else {
+            backoff = (backoff * 2).min(Duration::from_secs(30));
+        }
+        sleep_interruptible(backoff, &stop);
+    }
+}
+
+fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
+    let deadline = Instant::now() + duration;
+    while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(remaining.min(Duration::from_millis(200)));
+    }
+}
+
+// --- Minimal RFC 6455 WebSocket client over TcpStream / native-tls ---
+
+trait WsTransport: Read + Write {}
+impl<T: Read + Write> WsTransport for T {}
+
+fn connect_transport(url: &Url) -> io::Result<Box<dyn WsTransport>> {
+    let host = url
+        .host_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing host"))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing port"))?;
+
+    let tcp = TcpStream::connect((host, port))?;
+    tcp.set_read_timeout(Some(READ_POLL))?;
+    tcp.set_write_timeout(Some(Duration::from_secs(10)))?;
+
+    if url.scheme() == "wss" {
+        let connector = TlsConnector::new().map_err(io::Error::other)?;
+        let tls = connector.connect(host, tcp).map_err(io::Error::other)?;
+        Ok(Box::new(tls))
+    } else {
+        Ok(Box::new(tcp))
+    }
+}
+
+fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn perform_handshake(stream: &mut dyn WsTransport, url: &Url) -> io::Result<()> {
+    let host = url.host_str().unwrap_or_default();
+    let host_header = match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host.to_owned(),
+    };
+    let path_and_query = match url.query() {
+        Some(q) => format!("{}?{q}", url.path()),
+        None => url.path().to_owned(),
+    };
+    let key = base64_encode(Uuid::new_v4().as_bytes());
+
+    let request = format!(
+        "GET {path_and_query} HTTP/1.1\r\n\
+         Host: {host_header}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: {key}\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    stream.write_all(request.as_bytes())?;
+    stream.flush()?;
+
+    let mut response = Vec::with_capacity(512);
+    let mut byte = [0u8; 1];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !response.ends_with(b"\r\n\r\n") {
+        if response.len() > 8192 || Instant::now() > deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "WebSocket handshake timeout or header too large",
+            ));
+        }
+        match stream.read(&mut byte) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "Connection closed during handshake",
+                ));
+            }
+            Ok(_) => response.push(byte[0]),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+
+    let status_line = std::str::from_utf8(&response)
+        .unwrap_or_default()
+        .lines()
+        .next()
+        .unwrap_or_default();
+    if !status_line.contains(" 101 ") {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("WebSocket upgrade rejected: {status_line}"),
+        ));
+    }
+    Ok(())
+}
+
+fn send_client_frame(stream: &mut dyn WsTransport, opcode: u8, payload: &[u8]) -> io::Result<()> {
+    let mut header = Vec::with_capacity(14);
+    header.push(0x80 | (opcode & 0x0f));
+    let len = payload.len();
+    if len < 126 {
+        header.push(0x80 | (len as u8));
+    } else if len <= 0xffff {
+        header.push(0x80 | 126);
+        header.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        header.push(0x80 | 127);
+        header.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    let mask_uuid = Uuid::new_v4();
+    let mask = &mask_uuid.as_bytes()[..4];
+    header.extend_from_slice(mask);
+    stream.write_all(&header)?;
+
+    let mut masked = payload.to_vec();
+    for (i, byte) in masked.iter_mut().enumerate() {
+        *byte ^= mask[i % 4];
+    }
+    stream.write_all(&masked)?;
+    stream.flush()
+}
+
+fn read_exact_or_stop(
+    stream: &mut dyn WsTransport,
+    buf: &mut [u8],
+    stop: &AtomicBool,
+    first_byte_timeout_ok: bool,
+) -> io::Result<bool> {
+    let mut offset = 0;
+    while offset < buf.len() {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(false);
+        }
+        match stream.read(&mut buf[offset..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "WebSocket peer closed",
+                ));
+            }
+            Ok(n) => offset += n,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if offset == 0 && first_byte_timeout_ok {
+                    return Ok(false);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(true)
+}
+
+enum WsFrame {
+    Text(String),
+    Ping(Vec<u8>),
+    Close,
+    Ignore,
+}
+
+fn read_frame(stream: &mut dyn WsTransport, stop: &AtomicBool) -> io::Result<Option<WsFrame>> {
+    let mut head = [0u8; 2];
+    if !read_exact_or_stop(stream, &mut head, stop, true)? {
+        return Ok(None);
+    }
+    let opcode = head[0] & 0x0f;
+    let masked = (head[1] & 0x80) != 0;
+    let mut len = (head[1] & 0x7f) as u64;
+    if len == 126 {
+        let mut ext = [0u8; 2];
+        if !read_exact_or_stop(stream, &mut ext, stop, false)? {
+            return Ok(None);
+        }
+        len = u16::from_be_bytes(ext) as u64;
+    } else if len == 127 {
+        let mut ext = [0u8; 8];
+        if !read_exact_or_stop(stream, &mut ext, stop, false)? {
+            return Ok(None);
+        }
+        len = u64::from_be_bytes(ext);
+    }
+    if len as usize > MAX_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WebSocket frame too large",
+        ));
+    }
+    let mask = if masked {
+        let mut m = [0u8; 4];
+        if !read_exact_or_stop(stream, &mut m, stop, false)? {
+            return Ok(None);
+        }
+        Some(m)
+    } else {
+        None
+    };
+    let mut payload = vec![0u8; len as usize];
+    if !payload.is_empty() && !read_exact_or_stop(stream, &mut payload, stop, false)? {
+        return Ok(None);
+    }
+    if let Some(m) = mask {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= m[i % 4];
+        }
+    }
+
+    Ok(Some(match opcode {
+        0x1 => WsFrame::Text(String::from_utf8_lossy(&payload).into_owned()),
+        0x8 => WsFrame::Close,
+        0x9 => WsFrame::Ping(payload),
+        _ => WsFrame::Ignore,
+    }))
+}
+
+fn run_ws_session(url: &Url, stop: &AtomicBool, mut on_message: impl FnMut(ServerPush)) -> bool {
+    let Ok(mut stream) = connect_transport(url) else {
+        return false;
+    };
+    if perform_handshake(&mut *stream, url).is_err() {
+        return false;
+    }
+
+    let mut last_ping = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        if last_ping.elapsed() >= PING_INTERVAL {
+            // Text "ping" matches Cloudflare DO setWebSocketAutoResponse("ping", "pong")
+            // so the Durable Object stays hibernated (0 GB-s, 0 requests).
+            if send_client_frame(&mut *stream, 0x1, b"ping").is_err() {
+                break;
+            }
+            last_ping = Instant::now();
+        }
+        match read_frame(&mut *stream, stop) {
+            Ok(Some(WsFrame::Text(text))) => {
+                if text == "pong" {
+                    continue;
+                }
+                if let Ok(push) = serde_json::from_str::<ServerPush>(&text) {
+                    on_message(push);
+                }
+            }
+            Ok(Some(WsFrame::Ping(data))) => {
+                if send_client_frame(&mut *stream, 0xA, &data).is_err() {
+                    break;
+                }
+            }
+            Ok(Some(WsFrame::Close)) => break,
+            Ok(Some(WsFrame::Ignore)) | Ok(None) => {}
+            Err(_) => break,
+        }
+    }
+
+    let _ = send_client_frame(&mut *stream, 0x8, &[]);
+    true
+}
+
+include!(concat!(env!("OUT_DIR"), "/notification_sounds.rs"));
+
+static DEFAULT_NOTIFICATION_SOUND_WAVE: &[u8] =
+    include_bytes!("../assets/notifications/03-balise.wav");
+
+pub fn resolve_sound_wave(sound_name: Option<&str>) -> &'static [u8] {
+    if let Some(raw) = sound_name {
+        let normalized = raw.trim().to_ascii_lowercase();
+        let key = normalized.strip_suffix(".wav").unwrap_or(&normalized);
+        if !key.is_empty()
+            && let Some((_, bytes)) = EMBEDDED_SOUNDS.iter().find(|(name, _)| *name == key)
+        {
+            return bytes;
+        }
+    }
+    DEFAULT_NOTIFICATION_SOUND_WAVE
+}
+
+#[cfg(windows)]
+fn play_notification_sound(sound_name: Option<&str>) {
+    use windows_sys::Win32::Media::Audio::{PlaySoundA, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+    let wave = resolve_sound_wave(sound_name);
+    unsafe {
+        PlaySoundA(
+            wave.as_ptr(),
+            std::ptr::null_mut(),
+            SND_MEMORY | SND_NODEFAULT | SND_ASYNC,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn play_notification_sound(_sound_name: Option<&str>) {}
+
+// --- Ephemeral Win32 click-through layered toast overlay (0 RAM / 0 CPU at rest) ---
+
+#[cfg(windows)]
+mod overlay {
+    use std::{
+        collections::VecDeque,
+        ffi::c_void,
+        ptr::{null, null_mut},
+        sync::{Mutex, OnceLock, mpsc},
+        thread,
+        time::{Duration, Instant},
+    };
+
+    use windows_sys::Win32::{
+        Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM},
+        Graphics::Gdi::{
+            AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
+            CLEARTYPE_QUALITY, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
+            CreateSolidBrush, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
+            DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, FW_BOLD, FW_NORMAL, FW_SEMIBOLD,
+            GetDC, PS_SOLID, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor,
+            TRANSPARENT,
+        },
+        System::LibraryLoader::GetModuleHandleW,
+        UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+            HWND_TOPMOST, KillTimer, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
+            RegisterClassW, SPI_GETWORKAREA, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE,
+            SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, ULW_ALPHA,
+            UpdateLayeredWindow, WM_APP, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        },
+    };
+
+    use crate::theme::NotificationPosition;
+
+    const TOAST_WIDTH: i32 = 340;
+    const TOAST_GAP: i32 = 10;
+    const SCREEN_MARGIN: i32 = 18;
+    const MAX_TOASTS: usize = 3;
+    const WM_SHOW_TOAST: u32 = WM_APP + 1;
+    const TIMER_TICK_ID: usize = 1;
+
+    struct ToastPayload {
+        badge: String,
+        title: String,
+        body: String,
+        accent_rgb: u32,
+        position: NotificationPosition,
+        duration: Duration,
+    }
+
+    struct ActiveToast {
+        hwnd: HWND,
+        height: i32,
+        position: NotificationPosition,
+        expires_at: Instant,
+    }
+
+    struct WorkerHandle {
+        tx: mpsc::Sender<ToastPayload>,
+        anchor_hwnd: isize,
+    }
+
+    static WORKER: OnceLock<Mutex<Option<WorkerHandle>>> = OnceLock::new();
+    static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
+
+    fn worker_slot() -> &'static Mutex<Option<WorkerHandle>> {
+        WORKER.get_or_init(|| Mutex::new(None))
+    }
+
+    fn wide(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn class_name() -> Vec<u16> {
+        wide("CorpoManagerToastWindow")
+    }
+
+    unsafe extern "system" fn toast_wnd_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    fn ensure_class_registered() {
+        CLASS_REGISTERED.get_or_init(|| unsafe {
+            let name = class_name();
+            let hinstance = GetModuleHandleW(null());
+            let wc = WNDCLASSW {
+                style: 0,
+                lpfnWndProc: Some(toast_wnd_proc),
+                cbClsExtra: 0,
+                cbWndExtra: 0,
+                hInstance: hinstance,
+                hIcon: null_mut(),
+                hCursor: null_mut(),
+                hbrBackground: null_mut(),
+                lpszMenuName: null(),
+                lpszClassName: name.as_ptr(),
+            };
+            RegisterClassW(&wc);
+        });
+    }
+
+    pub fn show(
+        badge: String,
+        title: String,
+        body: String,
+        accent_rgb: u32,
+        position: NotificationPosition,
+        duration: Duration,
+    ) {
+        spawn_or_send(ToastPayload {
+            badge,
+            title,
+            body,
+            accent_rgb,
+            position,
+            duration,
+        });
+    }
+
+    fn spawn_or_send(payload: ToastPayload) {
+        let mut guard = worker_slot().lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(handle) = guard.as_ref() {
+            match handle.tx.send(payload) {
+                Ok(()) => {
+                    unsafe {
+                        PostMessageW(handle.anchor_hwnd as HWND, WM_SHOW_TOAST, 0, 0);
+                    }
+                    return;
+                }
+                Err(mpsc::SendError(unsent)) => {
+                    *guard = None;
+                    start_worker(&mut guard, unsent);
+                    return;
+                }
+            }
+        }
+        start_worker(&mut guard, payload);
+    }
+
+    fn start_worker(slot: &mut Option<WorkerHandle>, first: ToastPayload) {
+        let (tx, rx) = mpsc::channel::<ToastPayload>();
+        let _ = tx.send(first);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<isize>(1);
+
+        let spawned = thread::Builder::new()
+            .name("corpo-toast-win32".into())
+            .spawn(move || run_toast_thread(rx, ready_tx));
+
+        if spawned.is_ok()
+            && let Ok(anchor_hwnd) = ready_rx.recv_timeout(Duration::from_secs(2))
+            && anchor_hwnd != 0
+        {
+            *slot = Some(WorkerHandle { tx, anchor_hwnd });
+        }
+    }
+
+    fn run_toast_thread(rx: mpsc::Receiver<ToastPayload>, ready_tx: mpsc::SyncSender<isize>) {
+        ensure_class_registered();
+        unsafe {
+            let class = class_name();
+            let hinstance = GetModuleHandleW(null());
+            let anchor = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                null_mut(),
+                null_mut(),
+                hinstance,
+                null(),
+            );
+            if anchor.is_null() {
+                let _ = ready_tx.send(0);
+                return;
+            }
+            // Ensure message queue exists before signalling ready.
+            let mut dummy: MSG = std::mem::zeroed();
+            PeekMessageW(&mut dummy, null_mut(), 0, 0, PM_NOREMOVE);
+            let _ = ready_tx.send(anchor as isize);
+
+            SetTimer(anchor, TIMER_TICK_ID, 250, None);
+            let mut active: VecDeque<ActiveToast> = VecDeque::new();
+
+            drain_incoming(&rx, &mut active);
+
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                if msg.message == WM_SHOW_TOAST {
+                    drain_incoming(&rx, &mut active);
+                } else if msg.message == WM_TIMER && msg.wParam == TIMER_TICK_ID {
+                    drain_incoming(&rx, &mut active);
+                    let now = Instant::now();
+                    let mut changed = false;
+                    while let Some(pos) = active.iter().position(|t| t.expires_at <= now) {
+                        if let Some(expired) = active.remove(pos) {
+                            DestroyWindow(expired.hwnd);
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        reposition_toasts(&active);
+                    }
+                    if active.is_empty() {
+                        // Atomically detach worker slot if no new items arrived.
+                        let mut guard = worker_slot().lock().unwrap_or_else(|err| err.into_inner());
+                        drain_incoming(&rx, &mut active);
+                        if active.is_empty() {
+                            *guard = None;
+                            KillTimer(anchor, TIMER_TICK_ID);
+                            DestroyWindow(anchor);
+                            PostQuitMessage(0);
+                            break;
+                        }
+                    }
+                } else {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+
+            for toast in active {
+                DestroyWindow(toast.hwnd);
+            }
+        }
+    }
+
+    unsafe fn drain_incoming(
+        rx: &mpsc::Receiver<ToastPayload>,
+        active: &mut VecDeque<ActiveToast>,
+    ) {
+        let mut added = false;
+        while let Ok(payload) = rx.try_recv() {
+            while active.len() >= MAX_TOASTS {
+                if let Some(oldest) = active.pop_front() {
+                    unsafe {
+                        DestroyWindow(oldest.hwnd);
+                    }
+                }
+            }
+            if let Some(toast) = unsafe { create_toast_window(&payload) } {
+                active.push_back(toast);
+                added = true;
+            }
+        }
+        if added {
+            unsafe {
+                reposition_toasts(active);
+            }
+        }
+    }
+
+    fn work_area() -> RECT {
+        let mut rect = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        unsafe {
+            SystemParametersInfoW(SPI_GETWORKAREA, 0, &mut rect as *mut RECT as *mut c_void, 0);
+        }
+        rect
+    }
+
+    unsafe fn reposition_toasts(active: &VecDeque<ActiveToast>) {
+        let area = work_area();
+        for pos in NotificationPosition::ALL {
+            let mut offset = SCREEN_MARGIN;
+            for toast in active.iter().filter(|t| t.position == pos) {
+                let x = match pos {
+                    NotificationPosition::TopRight | NotificationPosition::BottomRight => {
+                        area.right - TOAST_WIDTH - SCREEN_MARGIN
+                    }
+                    NotificationPosition::TopLeft | NotificationPosition::BottomLeft => {
+                        area.left + SCREEN_MARGIN
+                    }
+                };
+                let y = match pos {
+                    NotificationPosition::TopRight | NotificationPosition::TopLeft => {
+                        area.top + offset
+                    }
+                    NotificationPosition::BottomRight | NotificationPosition::BottomLeft => {
+                        area.bottom - offset - toast.height
+                    }
+                };
+                unsafe {
+                    SetWindowPos(
+                        toast.hwnd,
+                        HWND_TOPMOST,
+                        x,
+                        y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE,
+                    );
+                }
+                offset += toast.height + TOAST_GAP;
+            }
+        }
+    }
+
+    fn rgb_to_colorref(rgb: u32) -> COLORREF {
+        let r = (rgb >> 16) & 0xff;
+        let g = (rgb >> 8) & 0xff;
+        let b = rgb & 0xff;
+        (b << 16) | (g << 8) | r
+    }
+
+    unsafe fn create_toast_window(payload: &ToastPayload) -> Option<ActiveToast> {
+        let has_body = !payload.body.trim().is_empty();
+        let body_lines = if !has_body {
+            0
+        } else {
+            ((payload.body.chars().count() as i32 + 37) / 38).clamp(1, 3)
+        };
+        let height = 56 + body_lines * 18 + if has_body { 10 } else { 4 };
+
+        let class = class_name();
+        let hinstance = unsafe { GetModuleHandleW(null()) };
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST
+                    | WS_EX_NOACTIVATE
+                    | WS_EX_TRANSPARENT
+                    | WS_EX_TOOLWINDOW
+                    | WS_EX_LAYERED,
+                class.as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                TOAST_WIDTH,
+                height,
+                null_mut(),
+                null_mut(),
+                hinstance,
+                null(),
+            )
+        };
+        if hwnd.is_null() {
+            return None;
+        }
+
+        unsafe {
+            paint_layered_toast(hwnd, TOAST_WIDTH, height, payload);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+
+        Some(ActiveToast {
+            hwnd,
+            height,
+            position: payload.position,
+            expires_at: Instant::now() + payload.duration,
+        })
+    }
+
+    unsafe fn paint_layered_toast(hwnd: HWND, width: i32, height: i32, payload: &ToastPayload) {
+        unsafe {
+            let screen_dc = GetDC(null_mut());
+            let mem_dc = CreateCompatibleDC(screen_dc);
+
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: width,
+                    biHeight: -height, // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB,
+                    biSizeImage: 0,
+                    biXPelsPerMeter: 0,
+                    biYPelsPerMeter: 0,
+                    biClrUsed: 0,
+                    biClrImportant: 0,
+                },
+                bmiColors: [std::mem::zeroed()],
+            };
+
+            let mut bits: *mut c_void = null_mut();
+            let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+            if dib.is_null() || bits.is_null() {
+                DeleteDC(mem_dc);
+                ReleaseDC(null_mut(), screen_dc);
+                return;
+            }
+            let old_bmp = SelectObject(mem_dc, dib);
+
+            // Clear to transparent black (0x00000000)
+            let pixel_count = (width * height) as usize;
+            let pixels = std::slice::from_raw_parts_mut(bits as *mut u32, pixel_count);
+            pixels.fill(0);
+
+            // Draw card background (#141e2b) with border (#38506b) using GDI
+            let bg_brush = CreateSolidBrush(rgb_to_colorref(0x141e2b));
+            let border_pen = CreatePen(PS_SOLID, 1, rgb_to_colorref(0x38506b));
+            let old_brush = SelectObject(mem_dc, bg_brush);
+            let old_pen = SelectObject(mem_dc, border_pen);
+            RoundRect(mem_dc, 0, 0, width, height, 14, 14);
+            SelectObject(mem_dc, old_brush);
+            SelectObject(mem_dc, old_pen);
+            DeleteObject(bg_brush);
+            DeleteObject(border_pen);
+
+            // Left colored accent stripe
+            let accent_brush = CreateSolidBrush(rgb_to_colorref(payload.accent_rgb));
+            let accent_pen = CreatePen(PS_SOLID, 1, rgb_to_colorref(payload.accent_rgb));
+            let old_brush = SelectObject(mem_dc, accent_brush);
+            let old_pen = SelectObject(mem_dc, accent_pen);
+            RoundRect(mem_dc, 1, 8, 5, height - 8, 4, 4);
+            SelectObject(mem_dc, old_brush);
+            SelectObject(mem_dc, old_pen);
+            DeleteObject(accent_brush);
+            DeleteObject(accent_pen);
+
+            SetBkMode(mem_dc, TRANSPARENT as i32);
+            let font_face = wide("Segoe UI");
+
+            // Badge (uppercase, accent color)
+            let badge_font = CreateFontW(
+                -12,
+                0,
+                0,
+                0,
+                FW_SEMIBOLD as i32,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                CLEARTYPE_QUALITY as u32,
+                0,
+                font_face.as_ptr(),
+            );
+            let old_font = SelectObject(mem_dc, badge_font);
+            SetTextColor(mem_dc, rgb_to_colorref(payload.accent_rgb));
+            let badge_text = wide(&payload.badge.to_uppercase());
+            let mut badge_rect = RECT {
+                left: 16,
+                top: 10,
+                right: width - 14,
+                bottom: 26,
+            };
+            DrawTextW(
+                mem_dc,
+                badge_text.as_ptr(),
+                (badge_text.len() - 1) as i32,
+                &mut badge_rect,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            SelectObject(mem_dc, old_font);
+            DeleteObject(badge_font);
+
+            // Title (bold white #f5f9ff)
+            let title_font = CreateFontW(
+                -15,
+                0,
+                0,
+                0,
+                FW_BOLD as i32,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                CLEARTYPE_QUALITY as u32,
+                0,
+                font_face.as_ptr(),
+            );
+            let old_font = SelectObject(mem_dc, title_font);
+            SetTextColor(mem_dc, rgb_to_colorref(0xf5f9ff));
+            let title_text = wide(&payload.title);
+            let mut title_rect = RECT {
+                left: 16,
+                top: 28,
+                right: width - 14,
+                bottom: 48,
+            };
+            DrawTextW(
+                mem_dc,
+                title_text.as_ptr(),
+                (title_text.len() - 1) as i32,
+                &mut title_rect,
+                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+            SelectObject(mem_dc, old_font);
+            DeleteObject(title_font);
+
+            // Body (#d3deeb)
+            if !payload.body.trim().is_empty() {
+                let body_font = CreateFontW(
+                    -13,
+                    0,
+                    0,
+                    0,
+                    FW_NORMAL as i32,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    CLEARTYPE_QUALITY as u32,
+                    0,
+                    font_face.as_ptr(),
+                );
+                let old_font = SelectObject(mem_dc, body_font);
+                SetTextColor(mem_dc, rgb_to_colorref(0xd3deeb));
+                let body_text = wide(&payload.body);
+                let mut body_rect = RECT {
+                    left: 16,
+                    top: 50,
+                    right: width - 14,
+                    bottom: height - 10,
+                };
+                DrawTextW(
+                    mem_dc,
+                    body_text.as_ptr(),
+                    (body_text.len() - 1) as i32,
+                    &mut body_rect,
+                    DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+                SelectObject(mem_dc, old_font);
+                DeleteObject(body_font);
+            }
+
+            // GDI leaves the alpha byte at 0 on painted pixels; convert every non-zero pixel to
+            // premultiplied ARGB at 240/255 (~94% opacity) for crisp UpdateLayeredWindow compositing.
+            const ALPHA: u32 = 240;
+            for px in pixels.iter_mut() {
+                if *px != 0 {
+                    let r = ((*px >> 16) & 0xff) * ALPHA / 255;
+                    let g = ((*px >> 8) & 0xff) * ALPHA / 255;
+                    let b = (*px & 0xff) * ALPHA / 255;
+                    *px = (ALPHA << 24) | (r << 16) | (g << 8) | b;
+                }
+            }
+
+            let size = SIZE {
+                cx: width,
+                cy: height,
+            };
+            let src_pt = POINT { x: 0, y: 0 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                BlendFlags: 0,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+            };
+            UpdateLayeredWindow(
+                hwnd,
+                screen_dc,
+                null(),
+                &size,
+                mem_dc,
+                &src_pt,
+                0,
+                &blend,
+                ULW_ALPHA,
+            );
+
+            SelectObject(mem_dc, old_bmp);
+            DeleteObject(dib);
+            DeleteDC(mem_dc);
+            ReleaseDC(null_mut(), screen_dc);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod overlay {
+    use crate::theme::NotificationPosition;
+    use std::time::Duration;
+
+    pub fn show(
+        _badge: String,
+        _title: String,
+        _body: String,
+        _accent_rgb: u32,
+        _position: NotificationPosition,
+        _duration: Duration,
+    ) {
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        sync::Arc,
+        sync::atomic::{AtomicBool, Ordering},
+        thread,
+    };
+
+    use super::*;
+
+    #[test]
+    fn hex_color_and_delivery_preferences_filter_properly() {
+        assert_eq!(parse_hex_color(Some("#3ddc97"), 0x51d8e6), 0x3ddc97);
+        assert_eq!(parse_hex_color(Some("invalid"), 0x51d8e6), 0x51d8e6);
+        assert_eq!(parse_hex_color(None, 0x51d8e6), 0x51d8e6);
+
+        let mut settings = NotificationSettings::default();
+        let event = NotificationEvent {
+            id: "n1".into(),
+            category: "planning_invite".into(),
+            badge: "Planning".into(),
+            title: "Op".into(),
+            body: "Test".into(),
+            color: None,
+            sound: true,
+            sound_name: Some("05-pulsar".into()),
+        };
+        assert_eq!(should_deliver(&event, &settings), (true, true));
+
+        settings.set_type_enabled("planning_invite", false);
+        assert_eq!(should_deliver(&event, &settings), (false, false));
+
+        settings.set_type_enabled("planning_invite", true);
+        settings.popup_enabled = false;
+        assert_eq!(should_deliver(&event, &settings), (false, true));
+
+        settings.sound_enabled = false;
+        assert_eq!(should_deliver(&event, &settings), (false, false));
+
+        assert_eq!(resolve_sound_wave(None), DEFAULT_NOTIFICATION_SOUND_WAVE);
+        assert_eq!(
+            resolve_sound_wave(Some("son-inexistant")),
+            DEFAULT_NOTIFICATION_SOUND_WAVE
+        );
+        assert_eq!(
+            resolve_sound_wave(Some("   ")),
+            DEFAULT_NOTIFICATION_SOUND_WAVE
+        );
+        assert_eq!(
+            resolve_sound_wave(Some("03-balise")),
+            DEFAULT_NOTIFICATION_SOUND_WAVE
+        );
+        assert_eq!(
+            resolve_sound_wave(Some("03-BALISE.wav")),
+            DEFAULT_NOTIFICATION_SOUND_WAVE
+        );
+        assert_ne!(
+            resolve_sound_wave(Some("05-pulsar")),
+            DEFAULT_NOTIFICATION_SOUND_WAVE
+        );
+        assert_eq!(
+            resolve_sound_wave(Some("05-pulsar")),
+            resolve_sound_wave(Some("05-pulsar.wav"))
+        );
+        assert_ne!(
+            resolve_sound_wave(Some("blueprint-acquired")),
+            DEFAULT_NOTIFICATION_SOUND_WAVE
+        );
+    }
+
+    #[test]
+    fn websocket_client_receives_hello_and_notification_frames_from_local_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            write!(
+                stream,
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n"
+            )
+            .unwrap();
+
+            let write_server_text = |s: &mut TcpStream, text: &str| {
+                let bytes = text.as_bytes();
+                let mut frame = vec![0x81u8];
+                if bytes.len() < 126 {
+                    frame.push(bytes.len() as u8);
+                } else {
+                    frame.push(126);
+                    frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+                }
+                frame.extend_from_slice(bytes);
+                s.write_all(&frame).unwrap();
+                s.flush().unwrap();
+            };
+
+            write_server_text(
+                &mut stream,
+                r#"{"type":"hello","types":[{"id":"planning_invite","label":"Invitations","description":"","default_enabled":true}]}"#,
+            );
+            write_server_text(
+                &mut stream,
+                r##"{"type":"notification","id":"n_1","category":"planning_invite","badge":"Planning","title":"Raid","body":"Go","color":"#3ddc97","sound":true,"sound_name":"05-pulsar"}"##,
+            );
+            // Send close frame
+            stream.write_all(&[0x88, 0x00]).unwrap();
+        });
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let url = Url::parse(&format!("ws://{addr}/v1/ws?ticket=abc")).unwrap();
+        let mut received_types = Vec::new();
+        let mut received_notifs = Vec::new();
+        let connected = run_ws_session(&url, &stop, |msg| match msg {
+            ServerPush::Hello { types } => received_types = types,
+            ServerPush::Notification(n) => received_notifs.push(n),
+            ServerPush::Other => {}
+        });
+        server.join().unwrap();
+
+        assert!(connected);
+        assert_eq!(received_types.len(), 1);
+        assert_eq!(received_types[0].id, "planning_invite");
+        assert_eq!(received_notifs.len(), 1);
+        assert_eq!(received_notifs[0].title, "Raid");
+        assert_eq!(received_notifs[0].color.as_deref(), Some("#3ddc97"));
+        assert_eq!(received_notifs[0].sound_name.as_deref(), Some("05-pulsar"));
+        assert!(!stop.load(Ordering::Relaxed));
+    }
+}

@@ -29,6 +29,7 @@ mod navigation;
 mod navigation_test;
 mod news;
 mod news_api;
+mod notifications;
 mod planning;
 mod refinery;
 mod refinery_data;
@@ -148,6 +149,7 @@ struct Shell {
     members_timer: Option<Task<()>>,
     catalog: Option<Entity<Catalog>>,
     live_blueprints: Option<Entity<blueprint_live::LiveBlueprints>>,
+    notifications: Option<(notifications::NotificationClient, Task<()>)>,
     starfield: Starfield,
 }
 
@@ -212,6 +214,7 @@ impl Shell {
             members_timer: None,
             catalog: None,
             live_blueprints: None,
+            notifications: None,
             starfield: Starfield::new(),
         }
     }
@@ -383,10 +386,54 @@ impl Shell {
                 .detach();
                 data.update(cx, |data, cx| data.visit(Some(View::Dashboard), cx));
                 self.corporation = Some(data);
+
+                let (notif_settings, notif_accent) = {
+                    let session = self.account.read(cx);
+                    (session.notifications().clone(), session.accent().color())
+                };
+                let (types_tx, types_rx) = async_channel::unbounded();
+                let types_tx_http = types_tx.clone();
+                let api_for_types = api.clone();
+                cx.background_spawn(async move {
+                    if let Ok(types) = api_for_types.notification_types()
+                        && !types.is_empty()
+                    {
+                        let _ = types_tx_http.try_send(types);
+                    }
+                })
+                .detach();
+                let client = notifications::NotificationClient::start(
+                    api.clone(),
+                    notif_settings,
+                    notif_accent,
+                    move |types| {
+                        let _ = types_tx.try_send(types);
+                    },
+                );
+                let types_task = cx.spawn(async move |shell, cx| {
+                    while let Ok(types) = types_rx.recv().await {
+                        if shell
+                            .update(cx, |this, cx| {
+                                this.account.update(cx, |account, cx| {
+                                    account.set_notification_types(types, cx);
+                                });
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+                self.notifications = Some((client, types_task));
             }
             let session = self.account.read(cx);
             let folder = session.game_folder();
             let detection = session.blueprint_detection();
+            let notif_settings = session.notifications().clone();
+            let notif_accent = session.accent().color();
+            if let Some((client, _)) = &self.notifications {
+                client.update_preferences(notif_settings, notif_accent);
+            }
             if let Some(live) = &self.live_blueprints {
                 live.update(cx, |live, cx| live.watch(folder, detection, cx));
             }
@@ -407,6 +454,7 @@ impl Shell {
             self.catalog = None;
             self.members_timer = None;
             self.live_blueprints = None;
+            self.notifications = None;
             image_cache::clear(cx);
         }
         cx.notify();

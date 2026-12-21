@@ -788,7 +788,7 @@ impl Render for LiveBlueprints {
 #[cfg(windows)]
 fn play_chime() {
     use windows_sys::Win32::Media::Audio::{PlaySoundA, SND_MEMORY, SND_NODEFAULT, SND_SYNC};
-    static WAVE: &[u8] = include_bytes!("../assets/blueprint-acquired.wav");
+    static WAVE: &[u8] = include_bytes!("../assets/notifications/blueprint-acquired.wav");
     // Synchronous on the audio worker so bursts play in order. The WAV lives for the process lifetime.
     unsafe {
         PlaySoundA(

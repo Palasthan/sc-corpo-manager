@@ -203,7 +203,9 @@ possessions est dans l’onglet `Blueprints`.
 
 ### Alertes d’incapacité et de mort
 
-Le client envoie `request_id`, `occurred_at` et `telemetry` sur le WebSocket de présence.
+Dès qu’une alerte est prête, le client réveille le WebSocket de présence pour envoyer
+`request_id`, `occurred_at` et `telemetry`. Les alertes passent avant les positions en attente.
+Le chargement des images et l’affichage des notifications se font en parallèle des échanges réseau.
 Sans accusé de réception sous trois secondes, il réutilise le même identifiant par HTTP.
 Le signalement expire après 15 secondes.
 

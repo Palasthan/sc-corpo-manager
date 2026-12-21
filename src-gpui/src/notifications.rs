@@ -1,21 +1,28 @@
 use std::{
     collections::VecDeque,
-    io::{self, Read, Write},
-    net::TcpStream,
+    io,
+    pin::pin,
     sync::{
         Arc, Mutex, RwLock,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicU32, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use gpui_kit::{AssetSource, RenderImage, assets::AllAssets};
+use futures_lite::future::FutureExt as _;
+use gpui_kit::{AppContext, AssetSource, RenderImage, assets::AllAssets};
 use image::{ImageBuffer, Rgba, imageops::FilterType};
 use native_tls::TlsConnector;
 use reqwest::Url;
 use serde::Deserialize;
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpStream,
+    sync::Notify,
+    time::{Instant, sleep_until, timeout},
+};
 use uuid::Uuid;
 
 use crate::{
@@ -29,7 +36,8 @@ use crate::{
 
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const PING_INTERVAL: Duration = Duration::from_secs(45);
-const READ_POLL: Duration = Duration::from_secs(1);
+const PONG_TIMEOUT: Duration = Duration::from_secs(15);
+const IO_TIMEOUT: Duration = Duration::from_secs(10);
 const TOAST_THUMB_BOX: u32 = 56;
 const IMAGE_FETCH_TIMEOUT: Duration = Duration::from_millis(1500);
 
@@ -353,14 +361,17 @@ struct LinkState {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct PresenceLink(Arc<Mutex<LinkState>>);
+pub(crate) struct PresenceLink {
+    state: Arc<Mutex<LinkState>>,
+    wake: Arc<Notify>,
+}
 
 impl PresenceLink {
     pub fn send(&self, snapshot: &corpo_core::presence::PresenceSnapshot) -> Option<SavedPresence> {
         let (reply, rx) = mpsc::sync_channel(1);
         let id = Uuid::new_v4().to_string();
         {
-            let mut state = self.0.lock().ok()?;
+            let mut state = self.state.lock().ok()?;
             if !state.ready || state.pending.is_some() {
                 return None;
             }
@@ -374,8 +385,9 @@ impl PresenceLink {
                 reply,
             });
         }
+        self.wake.notify_one();
         let result = rx.recv_timeout(Duration::from_secs(5)).ok().flatten();
-        if let Ok(mut state) = self.0.lock() {
+        if let Ok(mut state) = self.state.lock() {
             state.pending.take_if(|p| p.id == id);
         }
         result
@@ -385,7 +397,7 @@ impl PresenceLink {
     pub(crate) fn send_player_alert(&self, report: &PlayerAlertReport, timeout: Duration) -> bool {
         let (reply, rx) = mpsc::sync_channel(1);
         {
-            let mut state = self.0.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
             if !state.ready || state.alert.is_some() {
                 return false;
             }
@@ -397,8 +409,9 @@ impl PresenceLink {
                 reply,
             });
         }
+        self.wake.notify_one();
         let ok = rx.recv_timeout(timeout).unwrap_or(false);
-        self.0
+        self.state
             .lock()
             .unwrap()
             .alert
@@ -406,32 +419,24 @@ impl PresenceLink {
         ok
     }
 
-    fn flush(&self, stream: &mut dyn WsTransport) -> io::Result<()> {
-        let alert = self
-            .0
-            .lock()
-            .unwrap()
-            .alert
-            .as_mut()
-            .and_then(|p| p.payload.take());
-        if let Some(bytes) = alert {
-            send_client_frame(stream, 1, &bytes)?;
-        }
-        let payload = self
-            .0
-            .lock()
-            .unwrap()
-            .pending
-            .as_mut()
-            .and_then(|p| p.payload.take());
-        if let Some(bytes) = payload {
-            send_client_frame(stream, 1, &bytes)?;
+    async fn flush(&self, stream: &mut (impl AsyncWrite + Unpin)) -> io::Result<()> {
+        // Notify retains a permit even if the worker has not started waiting yet.
+        // Drain both slots because two simultaneous notifications can coalesce.
+        let (alert, position) = {
+            let mut state = self.state.lock().unwrap();
+            (
+                state.alert.as_mut().and_then(|p| p.payload.take()),
+                state.pending.as_mut().and_then(|p| p.payload.take()),
+            )
+        };
+        for bytes in [alert, position].into_iter().flatten() {
+            send_client_frame(stream, 1, &bytes).await?;
         }
         Ok(())
     }
 
     fn disconnect(&self) {
-        let mut state = self.0.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         state.ready = false;
         state.alert = None;
         state.pending = None;
@@ -439,32 +444,43 @@ impl PresenceLink {
 }
 
 pub struct NotificationClient {
-    stop: Arc<AtomicBool>,
+    stop: async_channel::Sender<()>,
     settings: Arc<RwLock<NotificationSettings>>,
     accent: Arc<AtomicU32>,
     _worker: Option<JoinHandle<()>>,
+    _delivery: gpui_kit::Task<()>,
 }
 
 impl NotificationClient {
     pub fn start(
+        cx: &gpui_kit::App,
         api: Arc<Authenticated>,
         initial_settings: NotificationSettings,
         accent_rgb: u32,
         presence: PresenceLink,
         on_push: impl Fn(ServerPush) + Send + Sync + 'static,
     ) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
+        let (stop, shutdown) = async_channel::bounded(1);
         let settings = Arc::new(RwLock::new(initial_settings));
         let accent = Arc::new(AtomicU32::new(accent_rgb));
 
-        let stop_flag = stop.clone();
         let settings_ref = settings.clone();
         let accent_ref = accent.clone();
+
+        // Image loading and native toast startup can block. Deliver in order on
+        // GPUI's existing background executor, independently of the socket.
+        let (events, inbox) = async_channel::unbounded::<NotificationEvent>();
+        let delivery = cx.background_spawn(async move {
+            while let Ok(event) = inbox.recv().await {
+                let prefs = settings_ref.read().map(|g| g.clone()).unwrap_or_default();
+                deliver_notification(&event, &prefs, accent_ref.load(Ordering::Relaxed));
+            }
+        });
 
         let worker = thread::Builder::new()
             .name("corpo-notifications-ws".into())
             .spawn(move || {
-                run_ws_loop(api, stop_flag, settings_ref, accent_ref, presence, &on_push);
+                run_ws_loop(api, shutdown, events, presence, &on_push);
             })
             .ok();
 
@@ -473,6 +489,7 @@ impl NotificationClient {
             settings,
             accent,
             _worker: worker,
+            _delivery: delivery,
         }
     }
 
@@ -486,27 +503,37 @@ impl NotificationClient {
 
 impl Drop for NotificationClient {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.close();
     }
 }
 
 fn run_ws_loop(
     api: Arc<Authenticated>,
-    stop: Arc<AtomicBool>,
-    settings: Arc<RwLock<NotificationSettings>>,
-    accent: Arc<AtomicU32>,
+    stop: async_channel::Receiver<()>,
+    events: async_channel::Sender<NotificationEvent>,
     presence: PresenceLink,
     on_push: &(dyn Fn(ServerPush) + Send + Sync),
 ) {
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        return;
+    };
+    let backoff_wait = |delay| {
+        runtime.block_on(async {
+            let _ = timeout(delay, stop.recv()).await;
+        })
+    };
     let mut seen_ids: VecDeque<String> = VecDeque::with_capacity(64);
     let mut backoff = Duration::from_secs(2);
 
-    while !stop.load(Ordering::Relaxed) {
+    while !stop.is_closed() {
         let ticket = match api.ws_ticket() {
             Ok(ticket) => ticket,
             Err(ApiError::InvalidToken) | Err(ApiError::UnknownAction) => break,
             Err(_) => {
-                sleep_interruptible(backoff, &stop);
+                backoff_wait(backoff);
                 backoff = (backoff * 2).min(Duration::from_secs(30));
                 continue;
             }
@@ -515,23 +542,27 @@ fn run_ws_loop(
             break;
         };
 
-        let connected = run_ws_session(&url, &stop, &presence, |message| match message {
-            ServerPush::Notification(event) => {
-                if seen_ids.iter().any(|id| id == &event.id) {
-                    return;
-                }
-                if seen_ids.len() >= 64 {
-                    seen_ids.pop_front();
-                }
-                seen_ids.push_back(event.id.clone());
+        let connected =
+            runtime.block_on(run_ws_session(
+                &url,
+                &stop,
+                &presence,
+                |message| match message {
+                    ServerPush::Notification(event) => {
+                        if seen_ids.iter().any(|id| id == &event.id) {
+                            return;
+                        }
+                        if seen_ids.len() >= 64 {
+                            seen_ids.pop_front();
+                        }
+                        seen_ids.push_back(event.id.clone());
 
-                let prefs = settings.read().map(|g| g.clone()).unwrap_or_default();
-                deliver_notification(&event, &prefs, accent.load(Ordering::Relaxed));
-            }
-            ServerPush::Other => {}
-            other => on_push(other),
-        });
-        presence.disconnect();
+                        let _ = events.try_send(event);
+                    }
+                    ServerPush::Other => {}
+                    other => on_push(other),
+                },
+            ));
         on_push(ServerPush::Disconnected);
 
         if connected {
@@ -539,42 +570,38 @@ fn run_ws_loop(
         } else {
             backoff = (backoff * 2).min(Duration::from_secs(30));
         }
-        sleep_interruptible(backoff, &stop);
+        backoff_wait(backoff);
     }
 }
 
-fn sleep_interruptible(duration: Duration, stop: &AtomicBool) {
-    let deadline = Instant::now() + duration;
-    while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        thread::sleep(remaining.min(Duration::from_millis(200)));
-    }
-}
+// --- Minimal RFC 6455 WebSocket client over Tokio TCP / native TLS ---
 
-// --- Minimal RFC 6455 WebSocket client over TcpStream / native-tls ---
+trait WsTransport: AsyncRead + AsyncWrite + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Unpin> WsTransport for T {}
 
-trait WsTransport: Read + Write {}
-impl<T: Read + Write> WsTransport for T {}
-
-fn connect_transport(url: &Url) -> io::Result<Box<dyn WsTransport>> {
+async fn connect_transport(url: &Url) -> io::Result<Box<dyn WsTransport>> {
     let host = url
         .host_str()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing host"))?;
     let port = url
         .port_or_known_default()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing port"))?;
-
-    let tcp = TcpStream::connect((host, port))?;
-    tcp.set_read_timeout(Some(READ_POLL))?;
-    tcp.set_write_timeout(Some(Duration::from_secs(10)))?;
-
-    if url.scheme() == "wss" {
-        let connector = TlsConnector::new().map_err(io::Error::other)?;
-        let tls = connector.connect(host, tcp).map_err(io::Error::other)?;
-        Ok(Box::new(tls))
+    let tcp = TcpStream::connect((host, port)).await?;
+    tcp.set_nodelay(true)?;
+    let mut stream: Box<dyn WsTransport> = if url.scheme() == "wss" {
+        let connector =
+            tokio_native_tls::TlsConnector::from(TlsConnector::new().map_err(io::Error::other)?);
+        Box::new(
+            connector
+                .connect(host, tcp)
+                .await
+                .map_err(io::Error::other)?,
+        )
     } else {
-        Ok(Box::new(tcp))
-    }
+        Box::new(tcp)
+    };
+    perform_handshake(&mut *stream, url).await?;
+    Ok(stream)
 }
 
 fn base64_encode(input: &[u8]) -> String {
@@ -601,7 +628,7 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
-fn perform_handshake(stream: &mut dyn WsTransport, url: &Url) -> io::Result<()> {
+async fn perform_handshake(stream: &mut dyn WsTransport, url: &Url) -> io::Result<()> {
     let host = url.host_str().unwrap_or_default();
     let host_header = match url.port() {
         Some(port) => format!("{host}:{port}"),
@@ -621,37 +648,18 @@ fn perform_handshake(stream: &mut dyn WsTransport, url: &Url) -> io::Result<()> 
          Sec-WebSocket-Key: {key}\r\n\
          Sec-WebSocket-Version: 13\r\n\r\n"
     );
-    stream.write_all(request.as_bytes())?;
-    stream.flush()?;
+    stream.write_all(request.as_bytes()).await?;
+    stream.flush().await?;
 
     let mut response = Vec::with_capacity(512);
-    let mut byte = [0u8; 1];
-    let deadline = Instant::now() + Duration::from_secs(10);
     while !response.ends_with(b"\r\n\r\n") {
-        if response.len() > 8192 || Instant::now() > deadline {
+        if response.len() >= 8192 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "WebSocket handshake timeout or header too large",
+                "WebSocket header too large",
             ));
         }
-        match stream.read(&mut byte) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "Connection closed during handshake",
-                ));
-            }
-            Ok(_) => response.push(byte[0]),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                continue;
-            }
-            Err(err) => return Err(err),
-        }
+        response.push(stream.read_u8().await?);
     }
 
     let status_line = std::str::from_utf8(&response)
@@ -668,65 +676,32 @@ fn perform_handshake(stream: &mut dyn WsTransport, url: &Url) -> io::Result<()> 
     Ok(())
 }
 
-fn send_client_frame(stream: &mut dyn WsTransport, opcode: u8, payload: &[u8]) -> io::Result<()> {
-    let mut header = Vec::with_capacity(14);
-    header.push(0x80 | (opcode & 0x0f));
+async fn send_client_frame(
+    stream: &mut (impl AsyncWrite + Unpin),
+    opcode: u8,
+    payload: &[u8],
+) -> io::Result<()> {
     let len = payload.len();
+    let mut frame = Vec::with_capacity(14 + len);
+    frame.push(0x80 | (opcode & 0x0f));
     if len < 126 {
-        header.push(0x80 | (len as u8));
+        frame.push(0x80 | (len as u8));
     } else if len <= 0xffff {
-        header.push(0x80 | 126);
-        header.extend_from_slice(&(len as u16).to_be_bytes());
+        frame.push(0x80 | 126);
+        frame.extend_from_slice(&(len as u16).to_be_bytes());
     } else {
-        header.push(0x80 | 127);
-        header.extend_from_slice(&(len as u64).to_be_bytes());
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(len as u64).to_be_bytes());
     }
     let mask_uuid = Uuid::new_v4();
     let mask = &mask_uuid.as_bytes()[..4];
-    header.extend_from_slice(mask);
-    stream.write_all(&header)?;
-
-    let mut masked = payload.to_vec();
-    for (i, byte) in masked.iter_mut().enumerate() {
-        *byte ^= mask[i % 4];
-    }
-    stream.write_all(&masked)?;
-    stream.flush()
-}
-
-fn read_exact_or_stop(
-    stream: &mut dyn WsTransport,
-    buf: &mut [u8],
-    stop: &AtomicBool,
-    first_byte_timeout_ok: bool,
-) -> io::Result<bool> {
-    let mut offset = 0;
-    while offset < buf.len() {
-        if stop.load(Ordering::Relaxed) {
-            return Ok(false);
-        }
-        match stream.read(&mut buf[offset..]) {
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "WebSocket peer closed",
-                ));
-            }
-            Ok(n) => offset += n,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
-            {
-                if offset == 0 && first_byte_timeout_ok {
-                    return Ok(false);
-                }
-            }
-            Err(err) => return Err(err),
-        }
-    }
-    Ok(true)
+    frame.extend_from_slice(mask);
+    frame.extend(payload.iter().enumerate().map(|(i, b)| b ^ mask[i % 4]));
+    timeout(IO_TIMEOUT, async {
+        stream.write_all(&frame).await?;
+        stream.flush().await
+    })
+    .await?
 }
 
 enum WsFrame {
@@ -736,101 +711,137 @@ enum WsFrame {
     Ignore,
 }
 
-fn read_frame(stream: &mut dyn WsTransport, stop: &AtomicBool) -> io::Result<Option<WsFrame>> {
-    let mut head = [0u8; 2];
-    if !read_exact_or_stop(stream, &mut head, stop, true)? {
-        return Ok(None);
-    }
-    let opcode = head[0] & 0x0f;
-    let masked = (head[1] & 0x80) != 0;
-    let mut len = (head[1] & 0x7f) as u64;
-    if len == 126 {
-        let mut ext = [0u8; 2];
-        if !read_exact_or_stop(stream, &mut ext, stop, false)? {
-            return Ok(None);
-        }
-        len = u16::from_be_bytes(ext) as u64;
-    } else if len == 127 {
-        let mut ext = [0u8; 8];
-        if !read_exact_or_stop(stream, &mut ext, stop, false)? {
-            return Ok(None);
-        }
-        len = u64::from_be_bytes(ext);
-    }
-    if len as usize > MAX_FRAME_BYTES {
+async fn read_frame(stream: &mut (impl AsyncRead + Unpin)) -> io::Result<WsFrame> {
+    let opcode = stream.read_u8().await? & 0x0f;
+    let flags = stream.read_u8().await?;
+    let len = match flags & 0x7f {
+        126 => u64::from(stream.read_u16().await?),
+        127 => stream.read_u64().await?,
+        n => u64::from(n),
+    };
+    if len > MAX_FRAME_BYTES as u64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "WebSocket frame too large",
         ));
     }
-    let mask = if masked {
+    let mask = if flags & 0x80 != 0 {
         let mut m = [0u8; 4];
-        if !read_exact_or_stop(stream, &mut m, stop, false)? {
-            return Ok(None);
-        }
+        stream.read_exact(&mut m).await?;
         Some(m)
     } else {
         None
     };
     let mut payload = vec![0u8; len as usize];
-    if !payload.is_empty() && !read_exact_or_stop(stream, &mut payload, stop, false)? {
-        return Ok(None);
-    }
+    stream.read_exact(&mut payload).await?;
     if let Some(m) = mask {
         for (i, b) in payload.iter_mut().enumerate() {
             *b ^= m[i % 4];
         }
     }
 
-    Ok(Some(match opcode {
+    Ok(match opcode {
         0x1 => WsFrame::Text(String::from_utf8_lossy(&payload).into_owned()),
         0x8 => WsFrame::Close,
         0x9 => WsFrame::Ping(payload),
         _ => WsFrame::Ignore,
-    }))
+    })
 }
 
-fn run_ws_session(
+async fn run_ws_session(
     url: &Url,
-    stop: &AtomicBool,
+    stop: &async_channel::Receiver<()>,
     presence: &PresenceLink,
-    mut on_message: impl FnMut(ServerPush),
+    on_message: impl FnMut(ServerPush),
 ) -> bool {
-    let Ok(mut stream) = connect_transport(url) else {
+    let shutdown = async {
+        let _ = stop.recv().await;
+        None
+    };
+    let connect = async { timeout(IO_TIMEOUT, connect_transport(url)).await.ok()?.ok() };
+    let Some(stream) = shutdown.or(connect).await else {
         return false;
     };
-    if perform_handshake(&mut *stream, url).is_err() {
-        return false;
-    }
+    let _ = exchange_frames(
+        stream,
+        stop,
+        presence,
+        on_message,
+        PING_INTERVAL,
+        PONG_TIMEOUT,
+    )
+    .await;
+    // Release callers waiting for an ACK before reconnecting.
+    presence.disconnect();
+    true
+}
 
-    let mut last_ping = Instant::now();
-    let mut awaiting_pong = false;
-    while !stop.load(Ordering::Relaxed) {
-        if presence.flush(&mut *stream).is_err() {
-            break;
-        }
-        if awaiting_pong && last_ping.elapsed() > Duration::from_secs(15) {
-            break;
-        }
-        if last_ping.elapsed() >= PING_INTERVAL {
-            // Text "ping" matches Cloudflare DO setWebSocketAutoResponse("ping", "pong")
-            // so the Durable Object stays hibernated (0 GB-s, 0 requests).
-            if send_client_frame(&mut *stream, 0x1, b"ping").is_err() {
-                break;
+async fn exchange_frames(
+    stream: impl WsTransport,
+    stop: &async_channel::Receiver<()>,
+    presence: &PresenceLink,
+    mut on_message: impl FnMut(ServerPush),
+    ping_interval: Duration,
+    pong_timeout: Duration,
+) -> io::Result<()> {
+    enum Activity {
+        Incoming(io::Result<WsFrame>),
+        Outgoing,
+        Heartbeat,
+        Shutdown,
+    }
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let mut next_ping = Instant::now() + ping_interval;
+    let mut pong_deadline = None;
+
+    loop {
+        // read_exact may have consumed part of a frame when an outgoing message
+        // wakes us. Keep that same future until the complete frame has arrived.
+        let mut incoming = pin!(read_frame(&mut reader));
+        let frame = loop {
+            let deadline = pong_deadline.unwrap_or(next_ping);
+            let shutdown = async {
+                let _ = stop.recv().await;
+                Activity::Shutdown
+            };
+            let heartbeat = async {
+                sleep_until(deadline).await;
+                Activity::Heartbeat
+            };
+            let outgoing = async {
+                presence.wake.notified().await;
+                Activity::Outgoing
+            };
+            let read = async { Activity::Incoming(incoming.as_mut().await) };
+            match shutdown.or(heartbeat).or(outgoing).or(read).await {
+                Activity::Shutdown => break WsFrame::Close,
+                Activity::Incoming(frame) => break frame?,
+                Activity::Outgoing => presence.flush(&mut writer).await?,
+                Activity::Heartbeat if pong_deadline.is_some() => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "WebSocket pong timeout",
+                    ));
+                }
+                Activity::Heartbeat => {
+                    // Cloudflare handles the text ping without waking the Durable Object.
+                    send_client_frame(&mut writer, 1, b"ping").await?;
+                    let now = Instant::now();
+                    next_ping = now + ping_interval;
+                    pong_deadline = Some(now + pong_timeout);
+                }
             }
-            last_ping = Instant::now();
-            awaiting_pong = true;
-        }
-        match read_frame(&mut *stream, stop) {
-            Ok(Some(WsFrame::Text(text))) => {
+        };
+        match frame {
+            WsFrame::Text(text) => {
                 if text == "pong" {
-                    awaiting_pong = false;
+                    pong_deadline = None;
                     continue;
                 }
                 if let Ok(push) = serde_json::from_str::<ServerPush>(&text) {
                     match push {
                         ServerPush::PlayerAlertAck { request_id, ok } => {
-                            let mut state = presence.0.lock().unwrap();
+                            let mut state = presence.state.lock().unwrap();
                             if let Some(p) = state.alert.take_if(|p| p.id == request_id) {
                                 let _ = p.reply.try_send(ok);
                             }
@@ -839,32 +850,24 @@ fn run_ws_session(
                             request_id,
                             position,
                         } => {
-                            let mut state = presence.0.lock().unwrap();
+                            let mut state = presence.state.lock().unwrap();
                             if let Some(p) = state.pending.take_if(|p| p.id == request_id) {
                                 let _ = p.reply.try_send(position);
                             }
                         }
                         ServerPush::PresenceSync { .. } => {
-                            presence.0.lock().unwrap().ready = true;
+                            presence.state.lock().unwrap().ready = true;
                             on_message(push);
                         }
                         _ => on_message(push),
                     }
                 }
             }
-            Ok(Some(WsFrame::Ping(data))) => {
-                if send_client_frame(&mut *stream, 0xA, &data).is_err() {
-                    break;
-                }
-            }
-            Ok(Some(WsFrame::Close)) => break,
-            Ok(Some(WsFrame::Ignore)) | Ok(None) => {}
-            Err(_) => break,
+            WsFrame::Ping(data) => send_client_frame(&mut writer, 0xA, &data).await?,
+            WsFrame::Close => return send_client_frame(&mut writer, 0x8, &[]).await,
+            WsFrame::Ignore => {}
         }
     }
-
-    let _ = send_client_frame(&mut *stream, 0x8, &[]);
-    true
 }
 
 include!(concat!(env!("OUT_DIR"), "/notification_sounds.rs"));
@@ -1712,13 +1715,7 @@ mod overlay {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        io::{BufRead, BufReader, Write},
-        net::TcpListener,
-        sync::Arc,
-        sync::atomic::{AtomicBool, Ordering},
-        thread,
-    };
+    use std::{net::TcpListener, thread};
 
     use super::*;
 
@@ -1860,100 +1857,109 @@ mod tests {
         assert_eq!(center & 0xff, 230 * 240 / 255);
     }
 
+    fn test_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    async fn accept_websocket(listener: TcpListener) -> TcpStream {
+        listener.set_nonblocking(true).unwrap();
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.set_nodelay(true).unwrap();
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            header.push(stream.read_u8().await.unwrap());
+        }
+        stream.write_all(
+            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n"
+        ).await.unwrap();
+        stream
+    }
+
+    async fn write_server_text(stream: &mut TcpStream, text: &str) {
+        let bytes = text.as_bytes();
+        let mut frame = vec![0x81u8];
+        if bytes.len() < 126 {
+            frame.push(bytes.len() as u8);
+        } else {
+            frame.push(126);
+            frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(bytes);
+        stream.write_all(&frame).await.unwrap();
+    }
+
+    async fn receive_json(stream: &mut TcpStream) -> serde_json::Value {
+        let WsFrame::Text(msg) = timeout(Duration::from_secs(4), read_frame(stream))
+            .await
+            .unwrap()
+            .unwrap()
+        else {
+            panic!("missing message")
+        };
+        serde_json::from_str(&msg).unwrap()
+    }
+
     #[test]
     fn websocket_shares_notifications_and_acknowledged_presence_on_one_connection() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let mut line = String::new();
-            loop {
-                line.clear();
-                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                    break;
-                }
-            }
-            write!(
-                stream,
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: dummy\r\n\r\n"
-            )
-            .unwrap();
-
-            let write_server_text = |s: &mut TcpStream, text: &str| {
-                let bytes = text.as_bytes();
-                let mut frame = vec![0x81u8];
-                if bytes.len() < 126 {
-                    frame.push(bytes.len() as u8);
-                } else {
-                    frame.push(126);
-                    frame.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
-                }
-                frame.extend_from_slice(bytes);
-                s.write_all(&frame).unwrap();
-                s.flush().unwrap();
-            };
-
+        let server = async move {
+            let mut stream = accept_websocket(listener).await;
             write_server_text(
                 &mut stream,
                 r#"{"type":"hello","types":[{"id":"planning_invite","label":"Invitations","description":"","default_enabled":true}]}"#,
-            );
-            write_server_text(
-                &mut stream,
-                r##"{"type":"notification","id":"n_1","category":"planning_invite","badge":"Planning","title":"Raid","body":"Go","color":"#3ddc97","sound":true,"sound_name":"05-pulsar"}"##,
-            );
+            ).await;
             write_server_text(
                 &mut stream,
                 r#"{"type":"presence_sync","members":[{"id":"m","display_name":"Ada","handle":"Ada","telemetry":true}]}"#,
-            );
-            stream
-                .set_read_timeout(Some(Duration::from_secs(4)))
-                .unwrap();
-            let mut receive = || {
-                let Some(WsFrame::Text(msg)) =
-                    read_frame(&mut stream, &AtomicBool::new(false)).unwrap()
-                else {
-                    panic!("missing message")
-                };
-                serde_json::from_str::<serde_json::Value>(&msg).unwrap()
-            };
-            let position = receive();
+            ).await;
+            let position = receive_json(&mut stream).await;
             assert_eq!(position["type"], "presence");
             assert_eq!(position["telemetry"], true);
             assert_eq!(position["location_name"], "Orison");
             let ack = serde_json::json!({"type":"presence_ack","request_id":position["request_id"],
                 "position":{"id":"m","shard":"a","telemetry":true,"location_name":"Orison","presence_at":"2026-01-02T00:00:00Z"}});
-            write_server_text(&mut stream, &ack.to_string());
+            write_server_text(&mut stream, &ack.to_string()).await;
+            // Do not complete the incoming notification until the first alert arrives.
+            let notification = br##"{"type":"notification","id":"n_1","category":"planning_invite","badge":"Planning","title":"Raid","body":"Go","color":"#3ddc97","sound":true,"sound_name":"05-pulsar"}"##;
+            stream.write_all(&[0x81, 126]).await.unwrap();
+            stream.write_u16(notification.len() as u16).await.unwrap();
+            stream.write_all(&notification[..10]).await.unwrap();
             for kind in ["incapacitation", "death"] {
-                let Some(WsFrame::Text(msg)) =
-                    read_frame(&mut stream, &AtomicBool::new(false)).unwrap()
-                else {
-                    panic!("missing {kind} report");
-                };
-                let report: serde_json::Value = serde_json::from_str(&msg).unwrap();
+                let report = receive_json(&mut stream).await;
+                if kind == "incapacitation" {
+                    stream.write_all(&notification[10..]).await.unwrap();
+                }
                 assert_eq!(report["type"], kind);
                 assert_eq!(report["telemetry"], true);
                 assert!(report.get("handle").is_none());
-                write_server_text(
-                &mut stream,
-                &serde_json::json!({"type": format!("{kind}_ack"), "request_id": report["request_id"], "ok": true}).to_string(),
-            );
+                let ack = serde_json::json!({"type": format!("{kind}_ack"), "request_id": report["request_id"], "ok": true});
+                write_server_text(&mut stream, &ack.to_string()).await;
             }
-            // Send close frame
-            stream.write_all(&[0x88, 0x00]).unwrap();
-        });
+            stream.write_all(&[0x88, 0x00]).await.unwrap();
+            assert!(matches!(
+                read_frame(&mut stream).await.unwrap(),
+                WsFrame::Close
+            ));
+        };
 
-        let stop = Arc::new(AtomicBool::new(false));
+        let (_stop, shutdown) = async_channel::bounded(1);
         let url = Url::parse(&format!("ws://{addr}/v1/ws?ticket=abc")).unwrap();
         let mut received_types = Vec::new();
         let mut received_notifs = Vec::new();
         let presence = PresenceLink::default();
         let mut writer = None;
-        let connected = run_ws_session(&url, &stop, &presence, |msg| match msg {
+        let worker = run_ws_session(&url, &shutdown, &presence, |msg| match msg {
             ServerPush::PresenceSync { members } => {
                 assert!(members[0].telemetry);
                 let link = presence.clone();
                 writer = Some(thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(50));
+                    let sent = Instant::now();
                     let result = link.send(&corpo_core::presence::PresenceSnapshot {
                         telemetry: true,
                         shard: "a".into(),
@@ -1963,8 +1969,12 @@ mod tests {
                         },
                         updated_at: "2026-01-02T00:00:00Z".into(),
                     });
+                    eprintln!("presence (loopback ACK) {:?}", sent.elapsed());
+                    assert!(sent.elapsed() < Duration::from_millis(700));
                     use corpo_core::presence::PlayerAlert;
                     for kind in [PlayerAlert::Incapacitation, PlayerAlert::Death] {
+                        thread::sleep(Duration::from_millis(50));
+                        let sent = Instant::now();
                         assert!(link.send_player_alert(
                             &PlayerAlertReport {
                                 kind,
@@ -1974,6 +1984,8 @@ mod tests {
                             },
                             Duration::from_secs(3)
                         ));
+                        eprintln!("{kind:?} (loopback ACK) {:?}", sent.elapsed());
+                        assert!(sent.elapsed() < Duration::from_millis(700));
                     }
                     result
                 }));
@@ -1982,7 +1994,14 @@ mod tests {
             ServerPush::Notification(n) => received_notifs.push(n),
             _ => {}
         });
-        server.join().unwrap();
+        let (connected, ()) = test_runtime().block_on(async {
+            timeout(
+                Duration::from_secs(6),
+                futures_lite::future::zip(worker, server),
+            )
+            .await
+            .unwrap()
+        });
 
         assert!(connected);
         let saved = writer.unwrap().join().unwrap().unwrap();
@@ -1995,6 +2014,104 @@ mod tests {
         assert_eq!(received_notifs[0].title, "Raid");
         assert_eq!(received_notifs[0].color.as_deref(), Some("#3ddc97"));
         assert_eq!(received_notifs[0].sound_name.as_deref(), Some("05-pulsar"));
-        assert!(!stop.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn websocket_heartbeat_accepts_pong_then_times_out_on_silence() {
+        test_runtime().block_on(async {
+            let (client, mut peer) = tokio::io::duplex(8192);
+            let presence = PresenceLink::default();
+            let (_stop, shutdown) = async_channel::bounded(1);
+            let worker = exchange_frames(client, &shutdown, &presence, |_| {}, Duration::from_millis(120), Duration::from_millis(60));
+            let server = async {
+                for i in 0..2 {
+                    assert!(matches!(read_frame(&mut peer).await.unwrap(), WsFrame::Text(s) if s == "ping"));
+                    if i == 0 {
+                        peer.write_all(b"\x81\x04pong").await.unwrap();
+                    }
+                }
+            };
+            let (result, ()) = timeout(Duration::from_secs(2), futures_lite::future::zip(worker, server)).await.unwrap();
+            assert_eq!(result.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        });
+    }
+
+    #[test]
+    fn websocket_disconnect_releases_unacknowledged_alert_before_reconnect() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("ws://{}/ws", listener.local_addr().unwrap())).unwrap();
+        let (_stop, shutdown) = async_channel::bounded(1);
+        let presence = PresenceLink::default();
+        let runtime = test_runtime();
+        for acknowledge in [false, true] {
+            let mut writer = None;
+            let worker = run_ws_session(&url, &shutdown, &presence, |msg| {
+                if let ServerPush::PresenceSync { .. } = msg {
+                    let link = presence.clone();
+                    writer = Some(thread::spawn(move || {
+                        link.send_player_alert(
+                            &PlayerAlertReport {
+                                kind: corpo_core::presence::PlayerAlert::Death,
+                                request_id: Uuid::new_v4().to_string(),
+                                occurred_at: jiff::Timestamp::now().to_string(),
+                                telemetry: false,
+                            },
+                            Duration::from_secs(3),
+                        )
+                    }));
+                }
+            });
+            let server = async {
+                let mut stream = accept_websocket(listener.try_clone().unwrap()).await;
+                write_server_text(&mut stream, r#"{"type":"presence_sync","members":[]}"#).await;
+                let report = receive_json(&mut stream).await;
+                assert_eq!(report["type"], "death");
+                if acknowledge {
+                    let ack = serde_json::json!({"type": "death_ack", "request_id": report["request_id"], "ok": true});
+                    write_server_text(&mut stream, &ack.to_string()).await;
+                }
+            };
+            runtime.block_on(async {
+                timeout(
+                    Duration::from_secs(2),
+                    futures_lite::future::zip(worker, server),
+                )
+                .await
+                .unwrap()
+            });
+            assert!(!presence.state.lock().unwrap().ready);
+            let start = Instant::now();
+            assert_eq!(writer.unwrap().join().unwrap(), acknowledge);
+            assert!(start.elapsed() < Duration::from_millis(700));
+        }
+    }
+
+    #[test]
+    fn websocket_shutdown_interrupts_idle_session() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("ws://{}/ws", listener.local_addr().unwrap())).unwrap();
+        let (stop, shutdown) = async_channel::bounded(1);
+        let presence = PresenceLink::default();
+        test_runtime().block_on(async {
+            let ready = Notify::new();
+            let server = async {
+                let mut stream = accept_websocket(listener).await;
+                write_server_text(&mut stream, r#"{"type":"presence_sync","members":[]}"#).await;
+                ready.notified().await;
+                assert!(presence.state.lock().unwrap().ready);
+                stop.close();
+                assert!(matches!(
+                    read_frame(&mut stream).await.unwrap(),
+                    WsFrame::Close
+                ));
+            };
+            let worker = run_ws_session(&url, &shutdown, &presence, |_| ready.notify_one());
+            let _ = timeout(
+                Duration::from_millis(700),
+                futures_lite::future::zip(worker, server),
+            )
+            .await
+            .unwrap();
+        });
     }
 }

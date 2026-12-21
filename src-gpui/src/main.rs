@@ -405,6 +405,7 @@ impl Shell {
                 })
                 .detach();
                 let client = notifications::NotificationClient::start(
+                    cx,
                     api.clone(),
                     notif_settings,
                     notif_accent,

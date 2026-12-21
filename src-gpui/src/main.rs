@@ -43,6 +43,7 @@ mod stock_locations;
 mod stock_ocr;
 mod stock_workspace;
 mod table_sort;
+mod telemetry;
 mod theme;
 mod tricount;
 #[cfg(windows)]

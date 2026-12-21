@@ -149,6 +149,15 @@ Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
   la détection des blueprints est désactivée. Il partage avec la corporation la shard,
   les noms des lieux et l’heure du dernier changement, y compris au démarrage si le journal
   contient une présence plus récente. Les journaux restent sur le poste.
+- **Paramètres → Télémétrie Star Citizen** vérifie le flux gRPC local sur
+  `127.0.0.1:2942`. Active **Game Telemetry** dans le jeu puis copie **Game Telemetry
+  Passphrase** dans le champ masqué et clique sur **Vérifier la télémétrie**.
+  Windows protège la passphrase après un test réussi. **Oublier** efface cette copie.
+  La case est cochée par défaut et grisée tant que le flux n’est pas confirmé.
+  Une fois la case décochée, seule une vérification manuelle ouvre brièvement le flux.
+  Pour retrouver la shard dans le flux, active aussi **Game Telemetry Debug Info**.
+  Si le pseudo RSI correspond, ta ligne dans **Membres** reflète le jeu sur ton PC.
+  La télémétrie reste locale. Le partage de présence via `Game.log` est indépendant.
 - **Blueprints** présente le catalogue partagé et les recettes du Wiki. Quand tu enregistres
   ton premier dossier de jeu, **Importer mes blueprints** ouvre l’onglet **Importer depuis le jeu**
   pour analyser tous les journaux disponibles. **Plus tard** ferme cette proposition.

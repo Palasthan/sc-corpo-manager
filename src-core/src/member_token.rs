@@ -37,6 +37,23 @@ pub fn forget_matching_token(endpoint: &str, token: &str) -> Result<(), String> 
     forget_corpo_token_at(&token_file()?, endpoint, Some(token))
 }
 
+// Keep the game passphrase separate from both the member token and plain JSON settings.
+fn telemetry_file() -> io::Result<PathBuf> {
+    Ok(app_data_dir()?.join("star-citizen-telemetry.dat"))
+}
+
+pub fn read_telemetry_key() -> io::Result<Option<String>> {
+    load_member_token(&telemetry_file()?)
+}
+
+pub fn remember_telemetry_key(key: &str) -> io::Result<()> {
+    save_member_token(&telemetry_file()?, key)
+}
+
+pub fn forget_telemetry_key() -> io::Result<()> {
+    delete_member_token(&telemetry_file()?)
+}
+
 fn token_file() -> Result<PathBuf, String> {
     Ok(app_data_dir()
         .map_err(|error| error.to_string())?

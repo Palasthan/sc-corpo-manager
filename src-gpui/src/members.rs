@@ -66,8 +66,22 @@ impl Shell {
             .members
             .as_ref()
             .map(|snapshot| snapshot.rows.as_slice());
+        // The local overlay never mutates Corporation or the outgoing presence queue.
+        let account = self.account.read(cx);
+        let shared = members.unwrap_or_default();
+        let local = account.local_telemetry().and_then(|reading| {
+            let id = &account.member()?.id;
+            let mut row = shared.iter().find(|m| &m.id == id)?.clone();
+            row.location = reading.position.label();
+            row.shard.clone_from(&reading.shard);
+            row.presence_at = now.to_string();
+            Some(row)
+        });
+        let rows: Vec<_> = shared
+            .iter()
+            .map(|row| local.as_ref().filter(|own| own.id == row.id).unwrap_or(row))
+            .collect();
         let mut groups = BTreeMap::new();
-        let rows = members.unwrap_or_default();
         let mut active = 0;
         for member in rows.iter().filter(|m| active_member(m, now)) {
             active += 1;
@@ -83,9 +97,8 @@ impl Shell {
         {
             summary.push_str(&format!(" · {count} sur {}", format_shard(shard)));
         }
-        let mut filtered = members
-            .unwrap_or_default()
-            .iter()
+        let mut filtered = rows
+            .into_iter()
             .filter(|member| {
                 query.is_empty()
                     || member.display_name.to_lowercase().contains(&query)

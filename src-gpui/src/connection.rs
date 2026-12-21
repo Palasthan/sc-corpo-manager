@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 mod game_folder;
+mod telemetry;
 
 use corpo_core::member_token::{forget_matching_token, read_corpo_token, remember_corpo_token};
 use gpui_kit::{
@@ -33,6 +34,7 @@ struct Session {
 pub struct Connection {
     preferences: Preferences,
     folder: game_folder::GameFolder,
+    telemetry: telemetry::Telemetry,
     pub(crate) journal_status: Option<String>,
     preferences_error: Option<String>,
     backend_input: Entity<InputState>,
@@ -82,6 +84,7 @@ impl Connection {
         Self {
             preferences,
             folder: game_folder::GameFolder::new(window, cx),
+            telemetry: telemetry::Telemetry::new(window, cx),
             journal_status: None,
             preferences_error,
             backend_input,
@@ -160,6 +163,7 @@ impl Connection {
     pub fn reject_token(&mut self, api: &Arc<Authenticated>, cx: &mut Context<Self>) {
         if self.api().is_some_and(|current| Arc::ptr_eq(api, current)) {
             self.session = None;
+            self.telemetry.stop();
             let _ = forget_matching_token(&self.preferences.endpoint, api.token());
             self.auth_error = Some(ApiError::InvalidToken.message());
             cx.notify();
@@ -167,6 +171,7 @@ impl Connection {
     }
 
     pub fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.telemetry.stop();
         let session = self.session.take();
         self.auth_error = None;
         self.configuring = false;
@@ -259,7 +264,12 @@ impl Connection {
             let _ = connection.update(cx, |this, cx| {
                 this.auth_busy = false;
                 match result {
-                    Ok(session) => this.session = session,
+                    Ok(session) => {
+                        this.session = session;
+                        if this.session.is_some() {
+                            this.restore_telemetry(cx);
+                        }
+                    }
                     Err(error) => this.auth_error = Some(error),
                 }
                 cx.notify();
@@ -341,6 +351,7 @@ impl Connection {
             self.backend_notice = Some((message.into(), false));
             if changed {
                 self.session = None;
+                self.telemetry.stop();
                 self.auth_error = None;
                 self.restore(window, cx);
             }
@@ -820,6 +831,7 @@ impl Render for Connection {
                         .child(self.appearance(cx)),
                 )
                 .child(self.star_citizen_settings(cx))
+                .child(self.telemetry_settings(cx))
                 .child(self.notifications_settings(cx))
                 .child(
                     card()
@@ -841,7 +853,7 @@ impl Render for Connection {
     }
 }
 
-fn notice(id: &'static str, message: &str, error: bool) -> impl IntoElement {
+fn notice(id: &'static str, message: &str, error: bool) -> impl IntoElement + Styled {
     div()
         .id(id)
         .role(if error { Role::Alert } else { Role::Status })

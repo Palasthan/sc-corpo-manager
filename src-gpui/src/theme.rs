@@ -146,6 +146,7 @@ pub struct Preferences {
     pub accent: Accent,
     pub endpoint: String,
     pub detect_blueprints: bool,
+    pub use_telemetry: bool,
     pub show_intro_videos: bool,
     pub animate_background: bool,
     pub notifications: NotificationSettings,
@@ -157,6 +158,7 @@ impl Default for Preferences {
             accent: Accent::default(),
             endpoint: String::new(),
             detect_blueprints: true,
+            use_telemetry: true,
             show_intro_videos: false,
             animate_background: true,
             notifications: NotificationSettings::default(),
@@ -195,6 +197,7 @@ mod tests {
         for prefs in [Preferences::default(), previous.clone()] {
             assert!(!prefs.show_intro_videos);
             assert!(prefs.animate_background);
+            assert!(prefs.use_telemetry);
             assert!(prefs.notifications.popup_enabled);
             assert!(prefs.notifications.sound_enabled);
             assert_eq!(prefs.notifications.duration_secs, 6);
@@ -208,6 +211,7 @@ mod tests {
         let changed = Preferences {
             show_intro_videos: true,
             animate_background: false,
+            use_telemetry: false,
             notifications,
             ..previous
         };
@@ -215,6 +219,7 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&changed).unwrap()).unwrap();
         assert!(restored.show_intro_videos);
         assert!(!restored.animate_background);
+        assert!(!restored.use_telemetry);
         assert!(!restored.detect_blueprints);
         assert!(!restored.notifications.popup_enabled);
         assert_eq!(

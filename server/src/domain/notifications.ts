@@ -41,6 +41,18 @@ export const NOTIFICATION_TYPES: readonly NotificationTypeDef[] = [
     default_enabled: true,
   },
   {
+    id: "member_incapacitated",
+    label: "Incapacité d’un membre",
+    description: "Quand un autre membre est incapacité dans l’univers persistant.",
+    default_enabled: true,
+  },
+  {
+    id: "member_dead",
+    label: "Mort d’un membre",
+    description: "Quand un autre membre meurt dans l’univers persistant.",
+    default_enabled: true,
+  },
+  {
     id: "announcement",
     label: "Annonces de la corporation",
     description: "Annonces générales envoyées par un administrateur.",
@@ -57,6 +69,8 @@ export const NOTIFICATION_SOUNDS = [
   "05-pulsar",
   "06-aurore",
   "blueprint-acquired",
+  "incapacitated",
+  "dead",
 ] as const;
 
 export interface NotificationEvent {
@@ -69,11 +83,12 @@ export interface NotificationEvent {
   color: string | null;
   sound: boolean;
   sound_name: string | null;
+  icon: string | null;
   image_url: string | null;
   created_at: string;
 }
 
-export type NotificationTargets = "all" | string[];
+export type NotificationTargets = "all" | string[] | { exceptMemberId: string };
 
 export type NotificationSink = (targets: NotificationTargets, event: NotificationEvent) => number;
 
@@ -134,6 +149,7 @@ export function createNotification(input: {
   color?: string | null;
   sound?: boolean | string | null;
   sound_name?: string | null;
+  icon?: string | null;
   image_url?: string | null;
 }): NotificationEvent {
   let sound = true;
@@ -160,6 +176,7 @@ export function createNotification(input: {
     color: input.color && HEX_COLOR.test(input.color) ? input.color.toLowerCase() : null,
     sound,
     sound_name: soundName,
+    icon: input.icon ?? null,
     image_url: input.image_url ? normalizeImageUrl(input.image_url) : null,
     created_at: new Date().toISOString(),
   };
@@ -210,6 +227,14 @@ export function validateAdminNotification(body: Record<string, unknown>): {
     soundName = normalized;
   }
 
+  let icon: string | null = null;
+  if (body.icon != null && body.icon !== "") {
+    if (typeof body.icon !== "string" || !/^[a-z0-9][a-z0-9-]{0,63}$/.test(body.icon)) {
+      throw unprocessable("Nom d’icône invalide.");
+    }
+    icon = body.icon;
+  }
+
   let imageUrl: string | null = null;
   if (body.image_url !== undefined && body.image_url !== null && body.image_url !== "") {
     if (typeof body.image_url !== "string") {
@@ -245,6 +270,7 @@ export function validateAdminNotification(body: Record<string, unknown>): {
       sound,
       sound_name: soundName,
       image_url: imageUrl,
+      icon,
     }),
   };
 }

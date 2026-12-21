@@ -86,6 +86,8 @@ fn main() -> io::Result<()> {
             let base_lower = base_key.to_ascii_lowercase();
             let kind = if base_lower == "hud_law_enteredjurisdiction" {
                 "pattern"
+            } else if base_lower == "hints_actorstatusdownedenter" {
+                "downed"
             } else if base_lower.starts_with("jurisdictions_name_") {
                 if is_english {
                     "canonical"

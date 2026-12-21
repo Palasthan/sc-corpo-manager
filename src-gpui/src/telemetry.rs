@@ -1,7 +1,7 @@
-//! Read-only Star Citizen 5.0 TelemetryStream. Decode only the fields needed for presence.
+//! Read-only Star Citizen 5.0 TelemetryStream. Decode only the fields needed for presence and player alerts.
 use std::time::Duration;
 
-use corpo_core::presence::Position;
+use corpo_core::presence::{PlayerAlert, Position};
 use prost::Message;
 use tokio::time::{Instant, timeout, timeout_at};
 use tonic::{Code, Request, client::Grpc, codegen::http::uri::PathAndQuery, transport::Endpoint};
@@ -18,10 +18,59 @@ struct Empty {}
 struct Frame {
     #[prost(message, optional, tag = "1")]
     header: Option<Header>,
+    #[prost(message, optional, tag = "5")]
+    events: Option<EventsFrame>,
     #[prost(message, optional, tag = "6")]
     actor: Option<Actor>,
     #[prost(message, optional, tag = "9")]
     game: Option<Game>,
+}
+#[derive(Clone, PartialEq, Message)]
+struct EventsFrame {
+    #[prost(message, repeated, tag = "1")]
+    events: Vec<GameEvent>,
+}
+#[derive(Clone, PartialEq, Message)]
+struct GameEvent {
+    #[prost(int32, tag = "1")]
+    kind: i32,
+}
+pub(crate) struct Alert {
+    pub kind: PlayerAlert,
+    pub time: jiff::Timestamp,
+}
+
+impl Frame {
+    fn in_pu(&self) -> bool {
+        self.game
+            .as_ref()
+            .is_some_and(|g| g.state == 3 && g.game_mode == "SC_Default")
+    }
+
+    fn alerts(&self) -> Vec<Alert> {
+        const ACTOR_DEAD: i32 = 2;
+        const ACTOR_DOWNED: i32 = 6;
+        let Some(events) = self.events.as_ref().filter(|_| self.in_pu()) else {
+            return Vec::new();
+        };
+        // These events refer to the local player, even if the actor has already
+        // disappeared from the death frame. The signed-in account supplies identity.
+        events
+            .events
+            .iter()
+            .filter_map(|event| {
+                let kind = match event.kind {
+                    ACTOR_DEAD => PlayerAlert::Death,
+                    ACTOR_DOWNED => PlayerAlert::Incapacitation,
+                    _ => return None,
+                };
+                Some(Alert {
+                    kind,
+                    time: jiff::Timestamp::now(),
+                })
+            })
+            .collect()
+    }
 }
 #[derive(Clone, PartialEq, Message)]
 struct Header {
@@ -32,6 +81,8 @@ struct Header {
 struct Game {
     #[prost(int32, tag = "1")]
     state: i32,
+    #[prost(string, tag = "3")]
+    game_mode: String,
     #[prost(message, optional, tag = "5")]
     debug: Option<GameDebug>,
 }
@@ -49,8 +100,6 @@ struct Actor {
 struct ActorState {
     #[prost(message, optional, tag = "6")]
     location: Option<Location>,
-    #[prost(string, tag = "9")]
-    player: String,
 }
 #[derive(Clone, PartialEq, Message)]
 struct Location {
@@ -84,7 +133,6 @@ impl Status {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(crate) struct Reading {
     pub state: i32,
-    pub player: String,
     pub position: Position,
     pub shard: String,
 }
@@ -99,7 +147,6 @@ impl Reading {
         if game.state == 3
             && let Some(actor) = frame.actor.and_then(|a| a.state)
         {
-            reading.player = actor.player;
             reading.shard = game.debug.map(|d| d.shard).unwrap_or_default();
             if let Some(location) = actor.location {
                 // Outermost first. Keep intermediate levels together for deeper hierarchies.
@@ -120,10 +167,6 @@ impl Reading {
             }
         }
         reading
-    }
-
-    pub fn matches(&self, handle: &str) -> bool {
-        self.state == 3 && !self.player.is_empty() && self.player.eq_ignore_ascii_case(handle)
     }
 }
 
@@ -180,13 +223,16 @@ impl Progress {
     }
 }
 
-async fn receive(key: &str, watch: bool, tx: &async_channel::Sender<Status>) -> Result<(), Status> {
+// Events are transient even when the position stays unchanged.
+type Update = (Status, Vec<Alert>);
+
+async fn receive(key: &str, watch: bool, tx: &async_channel::Sender<Update>) -> Result<(), Status> {
     let mut stream = timeout(STALL, connect(key))
         .await
         .map_err(|_| Status::Inactive)??;
     let mut progress = Progress::default();
     let mut deadline = Instant::now() + STALL;
-    let mut last = None;
+    let mut last: Option<Reading> = None;
     while !tx.is_closed() {
         let frame = timeout_at(deadline, stream.message())
             .await
@@ -201,13 +247,14 @@ async fn receive(key: &str, watch: bool, tx: &async_channel::Sender<Status>) -> 
         }
         deadline = Instant::now() + STALL;
         if !watch {
-            let _ = tx.send(Status::Available).await;
+            let _ = tx.send((Status::Available, vec![])).await;
             break;
         }
+        let alerts = frame.alerts();
         let reading = Reading::from_frame(frame);
-        if last.as_ref() != Some(&reading) {
+        if !alerts.is_empty() || last.as_ref() != Some(&reading) {
             last = Some(reading.clone());
-            if tx.send(Status::Live(reading)).await.is_err() {
+            if tx.send((Status::Live(reading), alerts)).await.is_err() {
                 break;
             }
         }
@@ -215,7 +262,7 @@ async fn receive(key: &str, watch: bool, tx: &async_channel::Sender<Status>) -> 
     Ok(())
 }
 
-pub(crate) fn start(key: String, watch: bool) -> async_channel::Receiver<Status> {
+pub(crate) fn start(key: String, watch: bool) -> async_channel::Receiver<Update> {
     let (tx, rx) = async_channel::bounded(2);
     std::thread::spawn(move || {
         let result = tokio::runtime::Builder::new_current_thread()
@@ -224,7 +271,7 @@ pub(crate) fn start(key: String, watch: bool) -> async_channel::Receiver<Status>
             .map_err(|_| Status::Unavailable)
             .and_then(|rt| rt.block_on(receive(&key, watch, &tx)));
         if let Err(status) = result {
-            let _ = tx.send_blocking(status);
+            let _ = tx.send_blocking((status, vec![]));
         }
     });
     rx
@@ -233,6 +280,35 @@ pub(crate) fn start(key: String, watch: bool) -> async_channel::Receiver<Status>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pu_alerts_distinguish_death_downed_and_respawn_in_frame_order() {
+        let mut frame = Frame {
+            game: Some(Game {
+                state: 3,
+                game_mode: "SC_Default".into(),
+                ..Default::default()
+            }),
+            events: Some(EventsFrame {
+                events: vec![GameEvent { kind: 2 }],
+            }),
+            ..Default::default()
+        };
+        assert_eq!(frame.alerts()[0].kind, PlayerAlert::Death);
+        frame.events.as_mut().unwrap().events =
+            [1, 6, 2, 5].map(|kind| GameEvent { kind }).to_vec();
+        let decoded = Frame::decode(frame.encode_to_vec().as_slice()).unwrap();
+        let alerts = decoded.alerts();
+        assert_eq!(
+            alerts.iter().map(|a| a.kind).collect::<Vec<_>>(),
+            [PlayerAlert::Incapacitation, PlayerAlert::Death]
+        );
+        frame.game.as_mut().unwrap().game_mode = "EA_Duel".into();
+        assert!(frame.alerts().is_empty());
+        frame.game.as_mut().unwrap().game_mode = "SC_Default".into();
+        frame.game.as_mut().unwrap().state = 1;
+        assert!(frame.alerts().is_empty());
+    }
 
     #[test]
     fn requires_advancing_frames_even_in_menus() {
@@ -248,15 +324,14 @@ mod tests {
         assert!(!progress.advanced(&frame));
         frame.header = Some(Header { sequence: 13 });
         assert!(progress.advanced(&frame));
-        assert!(!Reading::from_frame(frame).matches("Ada"));
+        assert!(Reading::from_frame(frame).position.is_empty());
     }
 
     #[test]
-    fn uses_display_names_only_for_the_local_player() {
+    fn resolves_the_position_without_a_player_handle() {
         let frame = Frame {
             actor: Some(Actor {
                 state: Some(ActorState {
-                    player: "Ada".into(),
                     location: Some(Location {
                         hierarchy: ["Stanton", "Crusader", "Orison"]
                             .map(|s| Place { name: s.into() })
@@ -266,6 +341,7 @@ mod tests {
             }),
             game: Some(Game {
                 state: 3,
+                game_mode: "SC_Default".into(),
                 debug: Some(GameDebug {
                     shard: "pub_a".into(),
                 }),
@@ -273,8 +349,7 @@ mod tests {
             ..Default::default()
         };
         let reading = Reading::from_frame(frame);
-        assert!(reading.matches("ada"));
-        assert!(!reading.matches("Lin"));
+        assert_eq!(reading.state, 3);
         assert_eq!(reading.position.label(), "Orison · Crusader · Stanton");
         assert_eq!(reading.shard, "pub_a");
         assert!(matches!(
@@ -291,9 +366,9 @@ mod tests {
         assert!(!key.trim().is_empty());
         let rx = start(key.trim().to_owned(), true);
         match rx.recv_blocking() {
-            Ok(Status::Live(_)) => (),
-            Ok(Status::Inactive) => panic!("No advancing frames"),
-            Ok(Status::Rejected) => panic!("Authentication rejected"),
+            Ok((Status::Live(_), _)) => (),
+            Ok((Status::Inactive, _)) => panic!("No advancing frames"),
+            Ok((Status::Rejected, _)) => panic!("Authentication rejected"),
             _ => panic!("Local telemetry unavailable"),
         }
     }

@@ -102,6 +102,14 @@ impl Connection {
         }
     }
 
+    pub(crate) fn shares_alert(&self, kind: corpo_core::presence::PlayerAlert) -> bool {
+        use corpo_core::presence::PlayerAlert;
+        match kind {
+            PlayerAlert::Incapacitation => self.preferences.share_incapacitation,
+            PlayerAlert::Death => self.preferences.share_death,
+        }
+    }
+
     pub fn notifications(&self) -> &NotificationSettings {
         &self.preferences.notifications
     }

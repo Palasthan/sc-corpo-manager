@@ -1,3 +1,5 @@
+import { DEATH_MESSAGES, INCAPACITATION_MESSAGES } from "../src/domain/player-alerts";
+import { applyMigrations } from "../src/db/schema";
 import { expect, it } from "vitest";
 import { memberTokenHash } from "../src/auth";
 import { DbContext } from "../src/db/helpers";
@@ -22,7 +24,10 @@ function setup() {
     onDirectoryChange: () => hub.directoryChanged(),
   });
   const db = new DbContext(h.runner);
-  const wake = () => new PresenceSockets(db, () => peers);
+  const wake = () => new PresenceSockets(db, () => peers, (targets, event) => {
+    h.notifications.push({ targets, event });
+    return 1;
+  });
   const hub = wake();
   h.seedTokens([{ handle: "Ada", token: TOKEN_ADA }, { handle: "Lin", token: TOKEN_LIN }]);
   function connect(handle: string, token: string) {
@@ -115,4 +120,84 @@ it("keeps live and reconnected clients in sync when the same member alternates v
   expect(updates.at(-1)?.position).toMatchObject({ location_name: "Orison" });
   const result = await h.request("GET", "/v1/members?presence=v2", { token: TOKEN_LIN });
   expect(result.json).toContainEqual(expect.objectContaining({ id: ada.id, location_name: "Orison" }));
+});
+
+it("shares one authenticated downing across WS, wake and HTTP retries, with a separate log cooldown", async () => {
+  const { h, wake, hub, ada, lin } = setup();
+  const report = {
+    type: "incapacitation", request_id: "one", occurred_at: new Date().toISOString(),
+    telemetry: true, id: lin.id, handle: "Lin", body: "spoofed",
+  };
+  hub.message(ada.peer, JSON.stringify(report));
+  expect(ada.peer.inbox.at(-1)).toEqual({ type: "incapacitation_ack", request_id: "one", ok: true });
+  const first = h.notifications[0];
+  expect(first.targets).toEqual({ exceptMemberId: ada.id });
+  expect(first.event).toMatchObject({
+    category: "member_incapacitated", badge: "Incapacité", title: "", color: "#ff5d6c",
+    icon: "briefcase-medical", sound_name: "incapacitated", image_url: null,
+  });
+  expect(new Set(INCAPACITATION_MESSAGES).size).toBe(18);
+  expect(INCAPACITATION_MESSAGES.map(s => "Ada " + s)).toContain(first.event.body);
+
+  const fallback = (body: object, token = TOKEN_ADA) =>
+    h.request("POST", "/v1/incapacitation", { token, body });
+  expect((await fallback(report)).status).toBe(204);
+  expect((await fallback(report, "invalid")).status).toBe(401);
+  expect((await fallback({ ...report, occurred_at: new Date(Date.now() - 16000).toISOString() })).status).toBe(422);
+  h.db.exec("UPDATE player_alert_receipts SET received_at = received_at - 122000");
+  wake().message(ada.peer, JSON.stringify(report));
+  await fallback({ ...report, request_id: "echo", telemetry: false });
+  expect(h.notifications).toHaveLength(1);
+  await fallback({ ...report, request_id: "two" });
+  expect(h.notifications).toHaveLength(2);
+  h.db.exec("UPDATE player_alert_receipts SET received_at = received_at - 181000");
+  await fallback({ ...report, request_id: "three", telemetry: false });
+  expect(h.notifications).toHaveLength(3);
+});
+
+it("migrates existing receipts and keeps death and incapacitation independent", async () => {
+  const { h, wake, ada } = setup();
+  h.db.exec(`DROP TABLE player_alert_receipts;
+    DELETE FROM schema_migrations WHERE version = 5;
+    CREATE TABLE incapacitation_receipts (
+      member_id TEXT NOT NULL, request_id TEXT NOT NULL, received_at INTEGER NOT NULL,
+      PRIMARY KEY (member_id, request_id)
+    )`);
+  h.db.prepare("INSERT INTO incapacitation_receipts VALUES (?, ?, ?)").run(ada.id, "same", Date.now());
+  applyMigrations(h.runner);
+  applyMigrations(h.runner);
+  const report = { request_id: "same", telemetry: true, occurred_at: new Date().toISOString() };
+  const hub = wake();
+  hub.message(ada.peer, JSON.stringify({ ...report, type: "incapacitation" }));
+  expect(h.notifications).toHaveLength(0);
+  hub.message(ada.peer, JSON.stringify({ ...report, type: "death", handle: "Lin" }));
+  expect(ada.peer.inbox.at(-1)).toEqual({ type: "death_ack", request_id: "same", ok: true });
+  const first = h.notifications[0];
+  expect(first.targets).toEqual({ exceptMemberId: ada.id });
+  expect(first.event).toMatchObject({
+    category: "member_dead", badge: "Mort", icon: "ghost", title: "", color: "#ff5d6c",
+    sound_name: "dead", image_url: null,
+  });
+  expect(new Set(DEATH_MESSAGES).size).toBe(6);
+  expect(DEATH_MESSAGES.map(s => "Ada " + s)).toContain(first.event.body);
+
+  const fallback = (body: object, token = TOKEN_ADA) => h.request("POST", "/v1/death", { token, body });
+  expect((await fallback(report)).status).toBe(204);
+  expect((await fallback(report, "invalid")).status).toBe(401);
+  expect((await fallback({ ...report, occurred_at: new Date(Date.now() - 16000).toISOString() })).status).toBe(422);
+  await fallback({ ...report, request_id: "echo", telemetry: false });
+  expect(h.notifications).toHaveLength(1);
+  h.db.exec("UPDATE player_alert_receipts SET received_at = received_at - 124000");
+  await fallback({ ...report, request_id: "second", telemetry: false, type: "incapacitation" });
+  expect(h.notifications.map(n => n.event.category)).toEqual(["member_dead", "member_dead"]);
+});
+
+it("broadcasts both consecutive events and ignores retries made after a wake", () => {
+  const { h, wake, ada } = setup();
+  for (const type of ["incapacitation", "death", "incapacitation", "death"]) {
+    wake().message(ada.peer, JSON.stringify({
+      type, request_id: type, telemetry: false, occurred_at: new Date().toISOString(),
+    }));
+  }
+  expect(h.notifications.map(n => n.event.category)).toEqual(["member_incapacitated", "member_dead"]);
 });

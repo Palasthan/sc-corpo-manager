@@ -159,12 +159,25 @@ Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
   La case est cochée par défaut et grisée tant que le flux n’est pas confirmé.
   Une fois la case décochée, seule une vérification manuelle ouvre brièvement le flux.
   Pour retrouver la shard dans le flux, active aussi **Game Telemetry Debug Info**.
-  Si l’option est cochée, le pseudo RSI correspond au membre connecté et le flux fournit
-  un lieu, l’application privilégie ce lieu sur ton PC et le partage avec la corporation.
-  Elle transmet uniquement les trois niveaux de lieu, la shard si disponible, l’heure du
+  Si l’option est cochée et que le flux fournit un lieu, l’application privilégie ce lieu
+  sur ton PC et le partage avec la corporation. La position et les alertes sont associées
+  au compte connecté à Corpo Manager, même si ton pseudo en jeu est différent.
+  Pour la position, elle transmet les trois niveaux de lieu, la shard si disponible, l’heure du
   changement et la source. La passphrase et les trames brutes restent sur ton PC.
   Si le flux devient indisponible ou si tu décoches la case, les prochaines positions
   de `Game.log` prennent le relais.
+- Dans **Paramètres → Star Citizen**, deux cases permettent de prévenir la corporation
+  lorsque tu es incapacité ou lorsque tu meurs dans l’univers persistant.
+  Dans **Paramètres → Notifications**, **Incapacité d’un membre** et **Mort d’un membre**
+  contrôlent la réception. Ces quatre réglages sont indépendants et activés par défaut.
+  Tous les autres membres connectés reçoivent la même phrase, sans le lieu ni la shard.
+  Une incapacité suivie d’une mort déclenche deux alertes distinctes.
+- La télémétrie signale les incapacités et les morts. Sans flux actif, le client utilise
+  le conseil d’incapacité du jeu et les lignes `[ActorState] Dead` de `Game.log`.
+  Il compare le nom de l’acteur à celui du personnage local dans le journal.
+  Le jeu peut omettre ces messages, en particulier lors de certaines morts.
+  Le filtre ignore les doublons d’un même événement pendant trois secondes.
+  Pour le conseil d’incapacité du journal, souvent répété, ce délai passe à trois minutes.
 - **Blueprints** présente le catalogue partagé et les recettes du Wiki. Quand tu enregistres
   ton premier dossier de jeu, **Importer mes blueprints** ouvre l’onglet **Importer depuis le jeu**
   pour analyser tous les journaux disponibles. **Plus tard** ferme cette proposition.
@@ -187,6 +200,25 @@ Dans le classeur partagé, l’onglet `corpo` contient une ligne par enregistrem
 colonnes `table`, `id` et `json`. Les tables couvrent les membres, la flotte, les opérations,
 les inscriptions, le Tricount, la fonderie, le stockage et le salvage. Le catalogue des
 possessions est dans l’onglet `Blueprints`.
+
+### Alertes d’incapacité et de mort
+
+Le client envoie `request_id`, `occurred_at` et `telemetry` sur le WebSocket de présence.
+Sans accusé de réception sous trois secondes, il réutilise le même identifiant par HTTP.
+Le signalement expire après 15 secondes.
+
+| Événement WebSocket | Accusé | Secours HTTP | Catégorie | Icône | Son |
+|---|---|---|---|---|---|
+| `incapacitation` | `incapacitation_ack` | `POST /v1/incapacitation` | `member_incapacitated` | `briefcase-medical` | `incapacitated.wav` |
+| `death` | `death_ack` | `POST /v1/death` | `member_dead` | `ghost` | `dead.wav` |
+
+Le serveur choisit une seule phrase par alerte et utilise le pseudo du compte authentifié.
+La migration 5 reprend les reçus de la migration 4 dans `player_alert_receipts` pour filtrer
+séparément les deux événements. Une alarme du Durable Object efface les reçus après trois minutes.
+
+Les notifications, y compris celles de `POST /v1/admin/notify`, acceptent un champ
+facultatif `icon` contenant un nom Lucide tel que `briefcase-medical`. Le client charge
+l’icône embarquée si aucune image n’est disponible. Une icône inconnue est ignorée.
 
 ### Présence des membres
 

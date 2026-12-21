@@ -81,7 +81,7 @@ export function createTestHarness(appOptions: Partial<AppOptions> = {}): TestHar
     adminApiKey: ADMIN_KEY,
     notify: (targets, event) => {
       notifications.push({ targets, event });
-      return targets === "all" ? 1 : targets.length;
+      return Array.isArray(targets) ? targets.length : 1;
     },
     issueWsTicket: (memberId) => `ticket_${++ticketCounter}_${memberId}`,
     ...appOptions,

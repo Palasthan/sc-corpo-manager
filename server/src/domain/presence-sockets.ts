@@ -1,3 +1,5 @@
+import { reportPlayerAlert } from "./player-alerts";
+import type { NotificationSink } from "./notifications";
 import type { DbContext } from "../db/helpers";
 import {
   listMembers,
@@ -26,7 +28,11 @@ function send(ws: Socket, payload: string) {
 
 // The socket attachment survives Durable Object hibernation, but not disconnects.
 export class PresenceSockets {
-  constructor(private readonly db: DbContext, private readonly sockets: () => Socket[]) {}
+  constructor(
+    private readonly db: DbContext,
+    private readonly sockets: () => Socket[],
+    private readonly notify: NotificationSink
+  ) {}
 
   private member(identity: SocketIdentity) {
     const row = this.db.one<{ handle: string }>(
@@ -96,6 +102,18 @@ export class PresenceSockets {
     const member = this.member(s);
     if (!member) {
       ws.close(4001, "unauthorized");
+      return;
+    }
+    if (body.type === "incapacitation" || body.type === "death") {
+      const type = `${body.type}_ack`;
+      const request_id = body.request_id;
+      if (typeof request_id !== "string" || request_id.length > 64) return;
+      try {
+        reportPlayerAlert(this.db, member, body.type, body, this.notify);
+        send(ws, JSON.stringify({ type, request_id, ok: true }));
+      } catch {
+        send(ws, JSON.stringify({ type, request_id, ok: false }));
+      }
       return;
     }
     if (body.type === "presence" && typeof body.request_id === "string" && body.request_id.length <= 64) {

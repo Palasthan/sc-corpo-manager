@@ -237,6 +237,25 @@ impl Connection {
             .children(self.folder.error.iter().map(|message| notice("game-folder-error", message, true)))
             .child(detect)
             .child(muted("Le journal sert aussi à importer les blueprints et à partager ta shard et ta position avec la corporation, même si la détection est désactivée."))
+            .child(Checkbox::new("settings-share-incapacitation")
+                .label("Prévenir la corporation lorsque je suis incapacité")
+                .checked(self.preferences.share_incapacitation)
+                .on_click(cx.listener(|this, checked, _, cx| {
+                    let mut prefs = this.preferences.clone();
+                    prefs.share_incapacitation = *checked;
+                    this.save_preferences(prefs);
+                    cx.notify();
+                })))
+            .child(Checkbox::new("settings-share-death")
+                .label("Prévenir la corporation lorsque je meurs")
+                .checked(self.preferences.share_death)
+                .on_click(cx.listener(|this, checked, _, cx| {
+                    let mut prefs = this.preferences.clone();
+                    prefs.share_death = *checked;
+                    this.save_preferences(prefs);
+                    cx.notify();
+                })))
+            .child(muted("Dans l’univers persistant, ces alertes utilisent la télémétrie ou, à défaut, Game.log. Les autres membres connectés voient uniquement ton pseudo dans le message."))
             .when_some(self.folder.active.as_ref(), |panel, active| {
                 panel.when(!saved, |panel| panel.child(muted(format!("Dossier utilisé · {active}"))))
                     .child(muted(self.journal_status.as_deref().unwrap_or("Démarrage de la surveillance…")))

@@ -14,7 +14,7 @@ use std::{
 pub use crate::inventory::Catalog;
 use crate::{
     inventory,
-    presence::{PresenceSnapshot, PresenceTracker},
+    presence::{PlayerAlert, PresenceSnapshot, PresenceTracker},
     storage,
 };
 use notify::{EventKind, RecursiveMode, Watcher};
@@ -29,6 +29,11 @@ pub enum Detection {
 
 pub enum Event {
     Presence(PresenceSnapshot),
+    PlayerAlert {
+        kind: PlayerAlert,
+        occurred_at: String,
+        historical: bool,
+    },
     Status(String),
     History {
         keys: Vec<String>,
@@ -120,15 +125,21 @@ fn run(
                     return;
                 };
                 let text = String::from_utf8_lossy(line);
-                if let Some(event) = PresenceTracker::event(&text)
-                    && let Some(snapshot) = presence
-                        .get_or_insert_with(|| PresenceTracker::new(&dir, root))
-                        .apply(event)
-                {
-                    if initial {
-                        startup = Some(snapshot)
-                    } else {
-                        emit(Event::Presence(snapshot))
+                if let Some(event) = PresenceTracker::event(&text) {
+                    let tracker = presence.get_or_insert_with(|| PresenceTracker::new(&dir, root));
+                    if let Some(kind) = tracker.player_alert(event) {
+                        emit(Event::PlayerAlert {
+                            kind,
+                            occurred_at: event.0.to_owned(),
+                            historical: initial,
+                        });
+                    }
+                    if let Some(snapshot) = tracker.apply(event) {
+                        if initial {
+                            startup = Some(snapshot)
+                        } else {
+                            emit(Event::Presence(snapshot))
+                        }
                     }
                 }
                 if detection != Detection::Off && text.contains("<SHUDEvent_OnNotification>") {
@@ -677,6 +688,69 @@ mod tests {
             ]
             .map(|v| v.as_bytes())
         );
+    }
+
+    #[test]
+    fn distinguishes_startup_and_live_downed_hints_with_blueprints_off() {
+        let root = tempdir().unwrap();
+        let live = root.path().join("LIVE");
+        let ini = live.join("data/Localization/de");
+        fs::create_dir_all(&ini).unwrap();
+        fs::write(
+            ini.join("global.ini"),
+            "Hints_ActorStatusDownedEnter=Hilfe anfordern!\n",
+        )
+        .unwrap();
+        let log = live.join("Game.log");
+        let hint = |time: &str| {
+            format!(
+                "<2026-12-13T{time}Z> [Notice] <SHUDEvent_OnNotification> Added notification \"Titel: Hilfe anfordern!\" [4] to queue.\n"
+            )
+        };
+        fs::write(&log, format!(
+            "<2026-12-13T21:00:00Z> [Notice] <AccountLoginCharacterStatus_Character> Character: createdAt 1 - name Ada - state STATE_CURRENT\n\
+             <2026-12-13T21:00:01Z> [Notice] <ContextEstablisherTaskFinished> gamerules=\"SC_Default\"\n{}",
+            hint("21:00:10")
+        )).unwrap();
+        let stop = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                run(&live, root.path(), Detection::Off, &stop, &|e| {
+                    tx.send(e).unwrap()
+                })
+                .unwrap()
+            });
+            let recv = || rx.recv_timeout(Duration::from_secs(5));
+            let old = recv();
+            let ready = recv();
+            append(&log, hint("21:04:10").as_bytes());
+            let new = recv();
+            append(&log, b"<2026-12-13T21:04:11Z> [Notice] <[ActorState] Dead> [ACTOR STATE] Actor 'Ada' [42] ejected from zone 'ship'\n");
+            let death = recv();
+            stop.store(true, Ordering::Release);
+            assert!(matches!(
+                old,
+                Ok(Event::PlayerAlert {
+                    kind: PlayerAlert::Incapacitation,
+                    historical: true,
+                    ..
+                })
+            ));
+            assert!(matches!(ready, Ok(Event::Status(_))));
+            assert!(matches!(
+                death,
+                Ok(Event::PlayerAlert {
+                    kind: PlayerAlert::Death,
+                    historical: false,
+                    ..
+                })
+            ));
+            assert!(
+                matches!(new, Ok(Event::PlayerAlert { kind: PlayerAlert::Incapacitation, occurred_at, historical: false })
+                if occurred_at == "2026-12-13T21:04:10Z")
+            );
+        });
     }
 
     #[test]

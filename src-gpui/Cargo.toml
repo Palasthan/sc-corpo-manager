@@ -1,6 +1,6 @@
 [package]
 name = "corpo-manager"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 publish = false
 
@@ -19,6 +19,7 @@ tokio = { version = "1", features = ["rt", "time", "net", "sync"] }
 tonic = { version = "0.14", default-features = false, features = ["channel", "codegen"] }
 tonic-prost = "0.14"
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "native-tls"] }
+resvg = { version = "0.46", default-features = false }
 rfd = "0.15"
 ring = "0.17"
 serde = { version = "1", features = ["derive"] }

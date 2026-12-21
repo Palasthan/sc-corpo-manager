@@ -87,7 +87,13 @@ impl Telemetry {
     }
 }
 
+impl EventEmitter<telemetry::Alert> for Connection {}
+
 impl Connection {
+    pub(crate) fn watching_telemetry(&self) -> bool {
+        self.preferences.use_telemetry && matches!(self.telemetry.status, Status::Live(_))
+    }
+
     pub(super) fn restore_telemetry(&mut self, cx: &mut Context<Self>) {
         self.telemetry.stop();
         match read_telemetry_key() {
@@ -136,6 +142,20 @@ impl Connection {
         cx.notify();
     }
 
+    pub(crate) fn accept_telemetry_update(
+        &mut self,
+        status: Status,
+        alerts: Vec<telemetry::Alert>,
+        cx: &mut Context<Self>,
+    ) {
+        self.accept_status(status, cx);
+        if self.local_telemetry().is_some() {
+            for alert in alerts {
+                cx.emit(alert);
+            }
+        }
+    }
+
     fn start_telemetry(&mut self, cx: &mut Context<Self>) {
         let Some(key) = self.telemetry.key.clone() else {
             return;
@@ -148,9 +168,11 @@ impl Connection {
         self.telemetry.task = Some(cx.spawn(async move |account, cx| {
             loop {
                 let updates = telemetry::start(key.clone(), watch);
-                while let Ok(status) = updates.recv().await {
+                while let Ok((status, alerts)) = updates.recv().await {
                     let stop = !watch || matches!(status, Status::Rejected);
-                    let updated = account.update(cx, |this, cx| this.accept_status(status, cx));
+                    let updated = account.update(cx, |this, cx| {
+                        this.accept_telemetry_update(status, alerts, cx);
+                    });
                     if updated.is_err() || stop {
                         return;
                     }
@@ -182,7 +204,7 @@ impl Connection {
         let Status::Live(reading) = &self.telemetry.status else {
             return None;
         };
-        (self.preferences.use_telemetry && reading.matches(&self.member()?.handle))
+        (self.preferences.use_telemetry && reading.state == 3 && self.member().is_some())
             .then_some(reading)
     }
 
@@ -212,7 +234,6 @@ impl Connection {
         });
         let can_verify = (state.key.is_some() && !matches!(state.status, Status::Rejected))
             || !state.input.read(cx).value().trim().is_empty();
-        let mismatched = matches!(&state.status, Status::Live(r) if !r.player.is_empty() && self.local_telemetry().is_none());
         card()
             .child(heading("Télémétrie Star Citizen"))
             .child(muted("Dans les options du jeu, active Game Telemetry et copie Game Telemetry Passphrase. La passphrase vérifiée est protégée par Windows sur ce PC."))
@@ -229,15 +250,14 @@ impl Connection {
             .child(status)
             .when_some(state.storage_error, |panel, error| panel.child(notice("telemetry-storage", error, true)))
             .child(Checkbox::new("settings-use-telemetry")
-                .label("Utiliser la télémétrie pour partager ma position")
+                .label("Utiliser la télémétrie pour la position et les alertes activées")
                 .checked(self.preferences.use_telemetry)
                 .disabled(!state.status.active())
                 .on_click(cx.listener(|this, checked, _, cx| this.set_telemetry(*checked, cx))))
             .when(self.local_telemetry().is_some_and(|r| r.shard.is_empty()), |panel| {
                 panel.child(muted("Pour afficher la shard, active Game Telemetry Debug Info dans le jeu."))
             })
-            .when(mismatched, |panel| panel.child(muted("Le pilote en jeu ne correspond pas au membre connecté.")))
-            .child(muted("Si le pseudo RSI correspond, ta position et ta shard sont partagées avec la corporation via la télémétrie. Sinon, Game.log prend le relais. La passphrase reste sur ton PC."))
+            .child(muted("La position, la shard et les alertes activées sont associées au compte connecté à Corpo Manager, même si ton pseudo en jeu est différent. La passphrase reste sur ton PC."))
     }
 }
 
@@ -278,7 +298,6 @@ mod tests {
                         a.accept_status(
                             Status::Live(Reading {
                                 state: 3,
-                                player: "Ada".into(),
                                 ..Default::default()
                             }),
                             cx,

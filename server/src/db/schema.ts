@@ -246,6 +246,24 @@ export function applyMigrations(runner: SqlRunner): void {
     [1, MIGRATION_V1_STATEMENTS],
     [2, MIGRATION_V2_STATEMENTS],
     [3, [`ALTER TABLE member_presence_v2 ADD COLUMN telemetry INTEGER NOT NULL DEFAULT 0 CHECK (telemetry IN (0, 1))`]],
+    [4, [`CREATE TABLE IF NOT EXISTS incapacitation_receipts (
+      member_id TEXT NOT NULL,
+      request_id TEXT NOT NULL,
+      received_at INTEGER NOT NULL,
+      PRIMARY KEY (member_id, request_id)
+    )`]],
+    [5, [
+      `CREATE TABLE IF NOT EXISTS player_alert_receipts (
+        member_id TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('incapacitation', 'death')),
+        request_id TEXT NOT NULL,
+        received_at INTEGER NOT NULL,
+        PRIMARY KEY (member_id, kind, request_id)
+      )`,
+      `INSERT OR IGNORE INTO player_alert_receipts (member_id, kind, request_id, received_at)
+       SELECT member_id, 'incapacitation', request_id, received_at FROM incapacitation_receipts`,
+      "DROP TABLE incapacitation_receipts",
+    ]],
   ] as const) {
     if (applied.some((row) => row.version === version)) continue;
     runner.transactionSync(() => {

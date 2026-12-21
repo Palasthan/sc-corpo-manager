@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use gpui_kit::RenderImage;
+use gpui_kit::{AssetSource, RenderImage, assets::AllAssets};
 use image::{ImageBuffer, Rgba, imageops::FilterType};
 use native_tls::TlsConnector;
 use reqwest::Url;
@@ -20,7 +20,8 @@ use uuid::Uuid;
 
 use crate::{
     backend::{
-        ApiError, Authenticated, Member, NotificationEvent, NotificationTypeDef, SavedPresence,
+        ApiError, Authenticated, Member, NotificationEvent, NotificationTypeDef, PlayerAlertReport,
+        SavedPresence,
     },
     image_cache::{self, ImageSpec},
     theme::NotificationSettings,
@@ -83,6 +84,38 @@ impl ToastImage {
     }
 }
 
+// Only resolve bundled Lucide names. A server cannot provide an SVG, path or URL here.
+fn toast_icon(name: &str, color: u32) -> Option<ToastImage> {
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return None;
+    }
+    let bytes = AllAssets.load(&format!("icons/{name}.svg")).ok()??;
+    let tree = resvg::usvg::Tree::from_data(&bytes, &Default::default()).ok()?;
+    let size = TOAST_THUMB_BOX;
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(size, size)?;
+    let scale = size as f32 / tree.size().width().max(tree.size().height());
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    // Lucide icons are monochrome. Preserve the antialiased mask in straight-alpha BGRA.
+    let mut bgra = pixmap.take();
+    for pixel in bgra.chunks_exact_mut(4) {
+        pixel[..3].copy_from_slice(&color.to_le_bytes()[..3]);
+    }
+    Some(ToastImage {
+        width: size,
+        height: size,
+        bgra,
+    })
+}
+
 fn fetch_toast_image_with_timeout(url_str: &str) -> Option<ToastImage> {
     let url = Url::parse(url_str).ok()?;
     if url.scheme() != "https" {
@@ -132,6 +165,18 @@ pub fn default_notification_types() -> Vec<NotificationTypeDef> {
             label: "Blueprints en wishlist".into(),
             description:
                 "Quand un membre de la corporation débloque un blueprint de ta wishlist.".into(),
+            default_enabled: true,
+        },
+        NotificationTypeDef {
+            id: "member_incapacitated".into(),
+            label: "Incapacité d’un membre".into(),
+            description: "Quand un autre membre est incapacité dans l’univers persistant.".into(),
+            default_enabled: true,
+        },
+        NotificationTypeDef {
+            id: "member_dead".into(),
+            label: "Mort d’un membre".into(),
+            description: "Quand un autre membre meurt dans l’univers persistant.".into(),
             default_enabled: true,
         },
         NotificationTypeDef {
@@ -193,6 +238,12 @@ pub fn deliver_notification(
             .image_url
             .as_deref()
             .and_then(fetch_toast_image_with_timeout)
+            .or_else(|| {
+                toast_icon(
+                    event.icon.as_deref()?,
+                    parse_hex_color(event.color.as_deref(), accent_rgb),
+                )
+            })
     } else {
         None
     };
@@ -238,6 +289,7 @@ pub fn show_test_notification(settings: &NotificationSettings, accent_rgb: u32) 
         sound: true,
         sound_name: None,
         image_url: None,
+        icon: None,
     };
     if settings.popup_enabled {
         let color = parse_hex_color(sample.color.as_deref(), accent_rgb);
@@ -265,6 +317,11 @@ pub(crate) enum ServerPush {
     PresenceUpdate {
         position: SavedPresence,
     },
+    #[serde(rename = "incapacitation_ack", alias = "death_ack")]
+    PlayerAlertAck {
+        request_id: String,
+        ok: bool,
+    },
     PresenceAck {
         request_id: String,
         position: Option<SavedPresence>,
@@ -282,16 +339,17 @@ pub(crate) enum ServerPush {
 
 // The log monitor coalesces updates and allows just one write in flight.
 // A missing acknowledgement releases the caller to retry over authenticated HTTP.
-struct PendingPosition {
+struct PendingMessage<T> {
     id: String,
     payload: Option<Vec<u8>>,
-    reply: mpsc::SyncSender<Option<SavedPresence>>,
+    reply: mpsc::SyncSender<T>,
 }
 
 #[derive(Default)]
 struct LinkState {
     ready: bool,
-    pending: Option<PendingPosition>,
+    pending: Option<PendingMessage<Option<SavedPresence>>>,
+    alert: Option<PendingMessage<bool>>,
 }
 
 #[derive(Clone, Default)]
@@ -310,7 +368,7 @@ impl PresenceLink {
             message["type"] = "presence".into();
             message["request_id"] = id.clone().into();
             let payload = serde_json::to_vec(&message).ok()?;
-            state.pending = Some(PendingPosition {
+            state.pending = Some(PendingMessage {
                 id: id.clone(),
                 payload: Some(payload),
                 reply,
@@ -323,7 +381,42 @@ impl PresenceLink {
         result
     }
 
+    // Independent slot so a position update cannot block an urgent notification.
+    pub(crate) fn send_player_alert(&self, report: &PlayerAlertReport, timeout: Duration) -> bool {
+        let (reply, rx) = mpsc::sync_channel(1);
+        {
+            let mut state = self.0.lock().unwrap();
+            if !state.ready || state.alert.is_some() {
+                return false;
+            }
+            let mut message = serde_json::json!(report);
+            message["type"] = report.event_type().into();
+            state.alert = Some(PendingMessage {
+                id: report.request_id.clone(),
+                payload: Some(message.to_string().into_bytes()),
+                reply,
+            });
+        }
+        let ok = rx.recv_timeout(timeout).unwrap_or(false);
+        self.0
+            .lock()
+            .unwrap()
+            .alert
+            .take_if(|p| p.id == report.request_id);
+        ok
+    }
+
     fn flush(&self, stream: &mut dyn WsTransport) -> io::Result<()> {
+        let alert = self
+            .0
+            .lock()
+            .unwrap()
+            .alert
+            .as_mut()
+            .and_then(|p| p.payload.take());
+        if let Some(bytes) = alert {
+            send_client_frame(stream, 1, &bytes)?;
+        }
         let payload = self
             .0
             .lock()
@@ -340,6 +433,7 @@ impl PresenceLink {
     fn disconnect(&self) {
         let mut state = self.0.lock().unwrap();
         state.ready = false;
+        state.alert = None;
         state.pending = None;
     }
 }
@@ -735,6 +829,12 @@ fn run_ws_session(
                 }
                 if let Ok(push) = serde_json::from_str::<ServerPush>(&text) {
                     match push {
+                        ServerPush::PlayerAlertAck { request_id, ok } => {
+                            let mut state = presence.0.lock().unwrap();
+                            if let Some(p) = state.alert.take_if(|p| p.id == request_id) {
+                                let _ = p.reply.try_send(ok);
+                            }
+                        }
                         ServerPush::PresenceAck {
                             request_id,
                             position,
@@ -819,10 +919,10 @@ mod overlay {
         Graphics::Gdi::{
             AC_SRC_ALPHA, AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION,
             CLEARTYPE_QUALITY, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen,
-            CreateSolidBrush, DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE,
-            DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, FW_BOLD, FW_NORMAL, FW_SEMIBOLD,
-            GetDC, PS_SOLID, ReleaseDC, RoundRect, SelectObject, SetBkMode, SetTextColor,
-            TRANSPARENT,
+            CreateSolidBrush, DIB_RGB_COLORS, DT_CALCRECT, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX,
+            DT_SINGLELINE, DT_WORDBREAK, DeleteDC, DeleteObject, DrawTextW, FW_BOLD, FW_NORMAL,
+            FW_SEMIBOLD, GetDC, GetTextExtentExPointW, HDC, HFONT, PS_SOLID, ReleaseDC, RoundRect,
+            SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
         },
         System::LibraryLoader::GetModuleHandleW,
         UI::WindowsAndMessaging::{
@@ -1126,6 +1226,140 @@ mod overlay {
         (b << 16) | (g << 8) | r
     }
 
+    fn body_top(payload: &ToastPayload) -> i32 {
+        if payload.title.trim().is_empty() {
+            28
+        } else {
+            50
+        }
+    }
+
+    fn body_font() -> HFONT {
+        unsafe {
+            CreateFontW(
+                -13,
+                0,
+                0,
+                0,
+                FW_NORMAL as i32,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                CLEARTYPE_QUALITY as u32,
+                0,
+                wide("Segoe UI").as_ptr(),
+            )
+        }
+    }
+
+    // DT_WORDBREAK alone expands the measured rectangle for an unbroken
+    // handle wider than the available width. Split just those words first.
+    fn body_text(dc: HDC, body: &str, width: i32) -> Vec<u16> {
+        let mut text = wide(body);
+        let mut start = 0;
+        while start < text.len() - 1 {
+            let word = &text[start..];
+            let length = word.iter().position(|&c| c <= 32).unwrap_or(0);
+            let mut fit = 0;
+            let mut size = SIZE::default();
+            if length > 0
+                && unsafe {
+                    GetTextExtentExPointW(
+                        dc,
+                        word.as_ptr(),
+                        length as i32,
+                        width,
+                        &mut fit,
+                        null_mut(),
+                        &mut size,
+                    )
+                } != 0
+                && fit > 0
+                && (fit as usize) < length
+            {
+                let mut end = start + fit as usize;
+                if (0xd800..=0xdbff).contains(&text[end - 1]) {
+                    end -= 1;
+                }
+                if end > start {
+                    text.insert(end, b'\n' as u16);
+                    start = end + 1;
+                    continue;
+                }
+            }
+            start += length + 1;
+        }
+        text
+    }
+
+    fn toast_height(payload: &ToastPayload, width: i32) -> i32 {
+        let minimum = if payload.image.is_some() {
+            TOAST_THUMB_BOX as i32 + 24
+        } else {
+            60
+        };
+        if payload.body.trim().is_empty() {
+            return minimum;
+        }
+        let left = if payload.image.is_some() {
+            14 + TOAST_THUMB_BOX as i32 + 12
+        } else {
+            16
+        };
+        let mut rect = RECT {
+            left,
+            top: 0,
+            right: width - 14,
+            bottom: 0,
+        };
+        unsafe {
+            let dc = CreateCompatibleDC(null_mut());
+            if dc.is_null() {
+                return minimum.max(120);
+            }
+            let font = body_font();
+            let old = SelectObject(dc, font);
+            let text = body_text(dc, &payload.body, rect.right - left);
+            DrawTextW(
+                dc,
+                text.as_ptr(),
+                (text.len() - 1) as i32,
+                &mut rect,
+                DT_CALCRECT | DT_LEFT | DT_WORDBREAK | DT_NOPREFIX,
+            );
+            SelectObject(dc, old);
+            DeleteObject(font);
+            DeleteDC(dc);
+        }
+        minimum.max(body_top(payload) + rect.bottom + 12)
+    }
+
+    #[test]
+    fn medical_toast_wraps_without_a_title_gap() {
+        let mut payload = ToastPayload {
+            badge: "Incapacité".into(),
+            title: String::new(),
+            body: "Ada a rejoint le mobilier.".into(),
+            accent_rgb: 0xff5d6c,
+            position: NotificationPosition::TopRight,
+            duration: Duration::from_secs(6),
+            image: super::toast_icon("briefcase-medical", 0xff5d6c),
+        };
+        let short = toast_height(&payload, TOAST_WIDTH_WITH_IMAGE);
+        assert_eq!(short, 80);
+        payload.body = format!(
+            "{} a subi une défaillance mécanique de son squelette.",
+            "W".repeat(32)
+        );
+        let long = toast_height(&payload, TOAST_WIDTH_WITH_IMAGE);
+        assert!(long > short, "long {long}, short {short}");
+        payload.title = "Titre".into();
+        assert_eq!(toast_height(&payload, TOAST_WIDTH_WITH_IMAGE), long + 22);
+    }
+
     unsafe fn create_toast_window(payload: &ToastPayload) -> Option<ActiveToast> {
         let has_image = payload.image.is_some();
         let width = if has_image {
@@ -1133,20 +1367,7 @@ mod overlay {
         } else {
             TOAST_WIDTH
         };
-        let has_body = !payload.body.trim().is_empty();
-        let chars_per_line = if has_image { 32 } else { 38 };
-        let body_lines = if !has_body {
-            0
-        } else {
-            ((payload.body.chars().count() as i32 + chars_per_line - 1) / chars_per_line)
-                .clamp(1, 3)
-        };
-        let base_height = 56 + body_lines * 18 + if has_body { 10 } else { 4 };
-        let height = if has_image {
-            base_height.max(TOAST_THUMB_BOX as i32 + 24)
-        } else {
-            base_height
-        };
+        let height = toast_height(payload, width);
 
         let class = class_name();
         let hinstance = unsafe { GetModuleHandleW(null()) };
@@ -1313,49 +1534,13 @@ mod overlay {
             DeleteObject(badge_font);
 
             // Title (bold white #f5f9ff)
-            let title_font = CreateFontW(
-                -15,
-                0,
-                0,
-                0,
-                FW_BOLD as i32,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                CLEARTYPE_QUALITY as u32,
-                0,
-                font_face.as_ptr(),
-            );
-            let old_font = SelectObject(mem_dc, title_font);
-            SetTextColor(mem_dc, rgb_to_colorref(0xf5f9ff));
-            let title_text = wide(&payload.title);
-            let mut title_rect = RECT {
-                left: text_left,
-                top: 28,
-                right: width - 14,
-                bottom: 48,
-            };
-            DrawTextW(
-                mem_dc,
-                title_text.as_ptr(),
-                (title_text.len() - 1) as i32,
-                &mut title_rect,
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-            );
-            SelectObject(mem_dc, old_font);
-            DeleteObject(title_font);
-
-            // Body (#d3deeb)
-            if !payload.body.trim().is_empty() {
-                let body_font = CreateFontW(
-                    -13,
+            if !payload.title.trim().is_empty() {
+                let title_font = CreateFontW(
+                    -15,
                     0,
                     0,
                     0,
-                    FW_NORMAL as i32,
+                    FW_BOLD as i32,
                     0,
                     0,
                     0,
@@ -1366,12 +1551,35 @@ mod overlay {
                     0,
                     font_face.as_ptr(),
                 );
+                let old_font = SelectObject(mem_dc, title_font);
+                SetTextColor(mem_dc, rgb_to_colorref(0xf5f9ff));
+                let title_text = wide(&payload.title);
+                let mut title_rect = RECT {
+                    left: text_left,
+                    top: 28,
+                    right: width - 14,
+                    bottom: 48,
+                };
+                DrawTextW(
+                    mem_dc,
+                    title_text.as_ptr(),
+                    (title_text.len() - 1) as i32,
+                    &mut title_rect,
+                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+                SelectObject(mem_dc, old_font);
+                DeleteObject(title_font);
+            }
+
+            // Body (#d3deeb)
+            if !payload.body.trim().is_empty() {
+                let body_font = body_font();
                 let old_font = SelectObject(mem_dc, body_font);
                 SetTextColor(mem_dc, rgb_to_colorref(0xd3deeb));
-                let body_text = wide(&payload.body);
+                let body_text = body_text(mem_dc, &payload.body, width - 14 - text_left);
                 let mut body_rect = RECT {
                     left: text_left,
-                    top: 50,
+                    top: body_top(payload),
                     right: width - 14,
                     bottom: height - 10,
                 };
@@ -1531,6 +1739,7 @@ mod tests {
             sound: true,
             sound_name: Some("05-pulsar".into()),
             image_url: None,
+            icon: None,
         };
         assert_eq!(should_deliver(&event, &settings), (true, true));
 
@@ -1571,6 +1780,60 @@ mod tests {
         );
         assert_ne!(
             resolve_sound_wave(Some("blueprint-acquired")),
+            DEFAULT_NOTIFICATION_SOUND_WAVE
+        );
+    }
+
+    #[test]
+    fn receiving_medical_notifications_is_independent_from_sharing() {
+        let event: NotificationEvent = serde_json::from_value(serde_json::json!({
+            "id": "test", "title": "", "body": "Ada a rejoint le mobilier.",
+            "icon": "briefcase-medical", "category": "member_incapacitated"
+        }))
+        .unwrap();
+        assert_eq!(event.icon.as_deref(), Some("briefcase-medical"));
+        let mut prefs = crate::theme::Preferences::default();
+        prefs.share_incapacitation = false;
+        assert_eq!(should_deliver(&event, &prefs.notifications), (true, true));
+        prefs.share_incapacitation = true;
+        prefs
+            .notifications
+            .set_type_enabled("member_incapacitated", false);
+        assert_eq!(should_deliver(&event, &prefs.notifications), (false, false));
+        let death = NotificationEvent {
+            category: "member_dead".into(),
+            ..event.clone()
+        };
+        prefs.share_death = false;
+        assert_eq!(should_deliver(&death, &prefs.notifications), (true, true));
+        prefs
+            .notifications
+            .set_type_enabled("member_incapacitated", true);
+        prefs.notifications.set_type_enabled("member_dead", false);
+        assert_eq!(should_deliver(&death, &prefs.notifications), (false, false));
+        assert_eq!(should_deliver(&event, &prefs.notifications), (true, true));
+    }
+
+    #[test]
+    fn embedded_icons_use_the_accent_and_unknown_names_are_optional() {
+        assert!(
+            resolve_sound_wave(Some("dead")) == include_bytes!("../assets/notifications/dead.wav")
+        );
+        for name in ["briefcase-medical", "ghost", "alarm-clock", "rocket"] {
+            let image = toast_icon(name, 0xff5d6c).unwrap();
+            assert_eq!((image.width, image.height), (56, 56));
+            assert!(
+                image
+                    .bgra
+                    .chunks_exact(4)
+                    .any(|p| p == [0x6c, 0x5d, 0xff, 255])
+            );
+            assert!(image.bgra.chunks_exact(4).any(|p| p[3] == 0));
+        }
+        assert!(toast_icon("unknown-icon-name", 0).is_none());
+        assert!(toast_icon("../briefcase-medical", 0).is_none());
+        assert_ne!(
+            resolve_sound_wave(Some("incapacitated")),
             DEFAULT_NOTIFICATION_SOUND_WAVE
         );
     }
@@ -1661,6 +1924,21 @@ mod tests {
             let ack = serde_json::json!({"type":"presence_ack","request_id":position["request_id"],
                 "position":{"id":"m","shard":"a","telemetry":true,"location_name":"Orison","presence_at":"2026-01-02T00:00:00Z"}});
             write_server_text(&mut stream, &ack.to_string());
+            for kind in ["incapacitation", "death"] {
+                let Some(WsFrame::Text(msg)) =
+                    read_frame(&mut stream, &AtomicBool::new(false)).unwrap()
+                else {
+                    panic!("missing {kind} report");
+                };
+                let report: serde_json::Value = serde_json::from_str(&msg).unwrap();
+                assert_eq!(report["type"], kind);
+                assert_eq!(report["telemetry"], true);
+                assert!(report.get("handle").is_none());
+                write_server_text(
+                &mut stream,
+                &serde_json::json!({"type": format!("{kind}_ack"), "request_id": report["request_id"], "ok": true}).to_string(),
+            );
+            }
             // Send close frame
             stream.write_all(&[0x88, 0x00]).unwrap();
         });
@@ -1676,7 +1954,7 @@ mod tests {
                 assert!(members[0].telemetry);
                 let link = presence.clone();
                 writer = Some(thread::spawn(move || {
-                    link.send(&corpo_core::presence::PresenceSnapshot {
+                    let result = link.send(&corpo_core::presence::PresenceSnapshot {
                         telemetry: true,
                         shard: "a".into(),
                         position: corpo_core::presence::Position {
@@ -1684,7 +1962,20 @@ mod tests {
                             ..Default::default()
                         },
                         updated_at: "2026-01-02T00:00:00Z".into(),
-                    })
+                    });
+                    use corpo_core::presence::PlayerAlert;
+                    for kind in [PlayerAlert::Incapacitation, PlayerAlert::Death] {
+                        assert!(link.send_player_alert(
+                            &PlayerAlertReport {
+                                kind,
+                                request_id: Uuid::new_v4().to_string(),
+                                occurred_at: jiff::Timestamp::now().to_string(),
+                                telemetry: true,
+                            },
+                            Duration::from_secs(3)
+                        ));
+                    }
+                    result
                 }));
             }
             ServerPush::Hello { types } => received_types = types,

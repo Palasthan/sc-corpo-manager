@@ -1,3 +1,4 @@
+import { reportPlayerAlert } from "./domain/player-alerts";
 import { Hono, type Context } from "hono";
 import { authenticateMemberHandle, extractBearerToken, memberTokenHash, requireAdmin } from "./auth";
 import { DbContext, type SqlRunner } from "./db/helpers";
@@ -232,6 +233,13 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
   });
 
   app.get("/v1/notifications/types", (c) => c.json({ types: NOTIFICATION_TYPES }));
+
+  for (const kind of ["incapacitation", "death"] as const) {
+    app.post(`/v1/${kind}`, async (c) => {
+      reportPlayerAlert(c.get("db"), c.get("member"), kind, await readJsonObject(c), emit);
+      return c.body(null, 204);
+    });
+  }
 
   app.post("/v1/ws-ticket", (c) => {
     if (!options.issueWsTicket) {

@@ -19,6 +19,8 @@ describe("Real-time notifications & catalog", () => {
       "tricount_entry",
       "blueprint_acquired",
       "blueprint_wishlist_unlocked",
+      "member_incapacitated",
+      "member_dead",
       "announcement",
     ]);
 
@@ -49,11 +51,16 @@ describe("Real-time notifications & catalog", () => {
       token: ADMIN_KEY,
       body: {
         title: "Alerte spéciale",
+        icon: "briefcase-medical",
         sound: "06-Aurore.wav",
         image_url: "https://media.starcitizen.tools/thumb.png",
       },
     });
     expect(customSound.status).toBe(200);
+    expect(h.notifications[1].event.icon).toBe("briefcase-medical");
+    expect((await h.request("POST", "/v1/admin/notify", {
+      token: ADMIN_KEY, body: { title: "Test", icon: "../bad.svg" },
+    })).status).toBe(422);
     expect(h.notifications[1].event.sound).toBe(true);
     expect(h.notifications[1].event.sound_name).toBe("06-aurore");
     expect(h.notifications[1].event.image_url).toBe("https://media.starcitizen.tools/thumb.png");

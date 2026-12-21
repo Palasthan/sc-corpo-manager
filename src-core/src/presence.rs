@@ -6,8 +6,9 @@ use crate::{
 };
 use regex::Regex;
 use std::{
+    cell::OnceCell,
     collections::{BTreeSet, HashMap},
-    path::Path,
+    path::{Path, PathBuf},
     sync::LazyLock,
 };
 
@@ -54,6 +55,7 @@ pub fn format_shard(raw: &str) -> String {
 #[derive(Default)]
 struct Dictionary {
     patterns: Vec<Regex>,
+    downed: BTreeSet<String>,
     keys: HashMap<String, String>,
     canonical: HashMap<String, String>,
     places: HashMap<String, String>,
@@ -76,6 +78,10 @@ impl Dictionary {
             };
             match kind {
                 "pattern" => inventory::push_notification_template(value, &mut templates),
+                "downed" => {
+                    dict.downed
+                        .insert(normalized(&inventory::HUD_TAG.replace_all(value, "")));
+                }
                 "location" => {
                     dict.places.insert(key.into(), value.into());
                 }
@@ -121,7 +127,10 @@ impl Dictionary {
                 if value.is_empty() {
                     return;
                 }
-                if key.eq_ignore_ascii_case("hud_law_EnteredJurisdiction") {
+                if key.eq_ignore_ascii_case("Hints_ActorStatusDownedEnter") {
+                    dict.downed
+                        .insert(normalized(&inventory::HUD_TAG.replace_all(value, "")));
+                } else if key.eq_ignore_ascii_case("hud_law_EnteredJurisdiction") {
                     inventory::push_notification_template(value, &mut templates);
                 } else if key
                     .get(..19)
@@ -326,9 +335,18 @@ fn valid_id(id: &str, max: usize) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayerAlert {
+    Incapacitation,
+    Death,
+}
+
 pub(crate) struct PresenceTracker {
+    character: Option<String>,
+    persistent_universe: bool,
     dict: Dictionary,
-    wiki: Locations,
+    wiki: OnceCell<Locations>,
+    root: PathBuf,
     snapshot: PresenceSnapshot,
     pending: Option<String>,
     last_jurisdiction: String,
@@ -338,8 +356,11 @@ pub(crate) struct PresenceTracker {
 impl PresenceTracker {
     pub(crate) fn new(dir: &Path, root: &Path) -> Self {
         Self {
+            character: None,
+            persistent_universe: false,
             dict: Dictionary::load(dir),
-            wiki: Locations::load(root),
+            wiki: OnceCell::new(),
+            root: root.into(),
             snapshot: Default::default(),
             pending: None,
             last_jurisdiction: String::new(),
@@ -348,8 +369,15 @@ impl PresenceTracker {
     }
 
     pub(crate) fn on_file_reset(&mut self) {
+        self.character = None;
+        self.persistent_universe = false;
         self.pending = None;
         self.last_jurisdiction.clear();
+    }
+
+    // Reading session identity or an incapacity hint must not initiate a network lookup.
+    fn wiki(&self) -> &Locations {
+        self.wiki.get_or_init(|| Locations::load(&self.root))
     }
 
     fn position(&mut self, id: &str) -> Option<Position> {
@@ -358,7 +386,7 @@ impl PresenceTracker {
         }
         // Wiki lookup uses the canonical name. Keep the sender's localized name separately.
         let (name, system) = self.dict.place(id, false);
-        let mut position = self.wiki.resolve(&name, &system);
+        let mut position = self.wiki().resolve(&name, &system);
         let inferred = self.dict.canonical.values().find(|j| {
             [&position.location_name, &position.parent_name]
                 .iter()
@@ -396,7 +424,7 @@ impl PresenceTracker {
                 ..Default::default()
             });
         }
-        let mut position = self.wiki.resolve(name, "");
+        let mut position = self.wiki().resolve(name, "");
         if let Some(local) = self.dict.local.get(key).filter(|s| *s != jurisdiction) {
             position.location_name.clone_from(local);
         }
@@ -414,7 +442,11 @@ impl PresenceTracker {
         let (marker, details) = event.split_once('>')?;
         if !matches!(
             marker,
-            "Join PU"
+            "AccountLoginCharacterStatus_Character"
+                | "ContextEstablisherTaskFinished"
+                | "Channel Disconnected"
+                | "[ActorState] Dead"
+                | "Join PU"
                 | "Update Shard Id"
                 | "RequestLocationInventory"
                 | "Show Location Inventory"
@@ -428,11 +460,63 @@ impl PresenceTracker {
         Some((time, marker, details))
     }
 
+    // Death lines identify an actor explicitly, whereas HUD hints concern the local player.
+    pub(crate) fn player_alert(
+        &mut self,
+        (_, marker, details): (&str, &str, &str),
+    ) -> Option<PlayerAlert> {
+        match marker {
+            "AccountLoginCharacterStatus_Character" => {
+                self.character = details
+                    .split_once(" - name ")
+                    .and_then(|(_, tail)| tail.split_once(" - state STATE_CURRENT"))
+                    .map(|(name, _)| name.trim().to_owned());
+            }
+            "ContextEstablisherTaskFinished" => {
+                if let Some((_, mode)) = details.split_once("gamerules=\"") {
+                    self.persistent_universe = mode.starts_with("SC_Default\"");
+                }
+            }
+            "Channel Disconnected" if details.contains("SC_Default") => {
+                self.persistent_universe = false;
+            }
+            "[ActorState] Dead" if self.persistent_universe => {
+                let player = self.character.as_deref()?;
+                let actor = details.split_once("Actor '")?.1.split_once('\'')?.0;
+                if !actor.is_empty() && actor.eq_ignore_ascii_case(player) {
+                    return Some(PlayerAlert::Death);
+                }
+            }
+            "SHUDEvent_OnNotification" if self.persistent_universe && self.character.is_some() => {
+                let text = details
+                    .trim_start()
+                    .strip_prefix("Added notification \"")?
+                    .rsplit_once("\" [")?
+                    .0;
+                let text = normalized(&inventory::HUD_TAG.replace_all(text, ""));
+                if self
+                    .dict
+                    .downed
+                    .iter()
+                    .any(|hint| !hint.is_empty() && text.ends_with(hint))
+                {
+                    return Some(PlayerAlert::Incapacitation);
+                }
+            }
+            _ => {}
+        }
+        None
+    }
+
     pub(crate) fn apply(
         &mut self,
         (time, marker, details): (&str, &str, &str),
     ) -> Option<PresenceSnapshot> {
         match marker {
+            "AccountLoginCharacterStatus_Character"
+            | "ContextEstablisherTaskFinished"
+            | "Channel Disconnected"
+            | "[ActorState] Dead" => return None,
             "Join PU" | "Update Shard Id" => {
                 let shard = if marker == "Join PU" {
                     details.split_once("shard[")?.1.split_once(']')?.0
@@ -524,7 +608,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let ini = root.path().join("data/Localization/de");
         fs::create_dir_all(&ini).unwrap();
-        fs::write(ini.join("global.ini"),"hud_law_EnteredJurisdiction,P=<EM1>Gebiet %1$s betreten</EM1>\nJurisdictions_Name_002=Kreuzfahrer\nStanton2_Orison=Local\nTerra1_Patch=Neu\n").unwrap();
+        fs::write(ini.join("global.ini"),"hud_law_EnteredJurisdiction,P=<EM1>Gebiet %1$s betreten</EM1>\nJurisdictions_Name_002=Kreuzfahrer\nStanton2_Orison=Local\nTerra1_Patch=Neu\nHints_ActorStatusDownedEnter=Hilfe anfordern!\n").unwrap();
         let labels = [
             "Orison · Crusader · Stanton",
             "Crusader · Stanton",
@@ -540,7 +624,47 @@ mod tests {
                 "parent":if parts.len() == 3 { parts[1] } else { "" }, "system":parts.last()})
         });
         crate::storage::write_json(&root.path().join("locations-cache.json"), &rows).unwrap();
-        PresenceTracker::new(root.path(), root.path())
+        let tracker = PresenceTracker::new(root.path(), root.path());
+        tracker.wiki(); // Read the fixture before the temporary directory is dropped.
+        tracker
+    }
+
+    #[test]
+    fn only_a_local_pu_hud_hint_indicates_incapacitation() {
+        let mut t = tracker();
+        let login = "AccountLoginCharacterStatus_Character> Character: createdAt 1 - name Ada - state STATE_CURRENT";
+        let pu = r#"ContextEstablisherTaskFinished> gamerules="SC_Default""#;
+        let hint = r#"SHUDEvent_OnNotification> Added notification "Titel: Hilfe anfordern!" [4] to queue."#;
+        let detect = |t: &mut PresenceTracker, event: &str| {
+            let line = format!("<2026-12-13T21:00:09.508Z> [Notice] <{event}");
+            t.player_alert(PresenceTracker::event(&line)?)
+        };
+        assert_eq!(detect(&mut t, pu), None);
+        assert_eq!(detect(&mut t, hint), None);
+        detect(&mut t, login);
+        assert_eq!(detect(&mut t, hint), Some(PlayerAlert::Incapacitation));
+        let english = r#"SHUDEvent_OnNotification> Added notification "Incapacitated: While incapacitated, ask others in your party, in chat, or through rescue service beacons to revive you before the 'Time to Death' timer expires." [40] to queue."#;
+        assert_eq!(detect(&mut t, english), Some(PlayerAlert::Incapacitation));
+        assert_eq!(
+            detect(
+                &mut t,
+                &english.replace("SHUDEvent_OnNotification", "UpdateNotificationItem")
+            ),
+            None
+        );
+        assert_eq!(detect(&mut t, "[ActorState] Dead> Actor Ada"), None);
+        let death = "[ActorState] Dead> [ACTOR STATE][CSCActorControlStateDead::PrePhysicsUpdate] Actor 'aDa' [42] ejected from zone 'ship'";
+        assert_eq!(detect(&mut t, death), Some(PlayerAlert::Death));
+        assert_eq!(detect(&mut t, &death.replace("aDa", "Lin")), None);
+        assert_eq!(detect(&mut t, &death.replace("aDa", "Ada2")), None);
+        assert_eq!(detect(&mut t, "CSCActorCorpseUtils> Actor 'Ada'"), None);
+        detect(&mut t, &pu.replace("SC_Default", "EA_Duel"));
+        assert_eq!(detect(&mut t, death), None);
+        assert_eq!(detect(&mut t, hint), None);
+        detect(&mut t, pu);
+        t.on_file_reset();
+        assert_eq!(detect(&mut t, death), None);
+        assert_eq!(detect(&mut t, hint), None);
     }
 
     fn send(t: &mut PresenceTracker, event: &str) -> Option<PresenceSnapshot> {

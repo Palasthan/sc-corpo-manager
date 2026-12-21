@@ -142,6 +142,25 @@ struct ErrorDetail {
     message: Option<String>,
 }
 
+#[derive(Serialize)]
+pub(crate) struct PlayerAlertReport {
+    #[serde(skip)]
+    pub kind: corpo_core::presence::PlayerAlert,
+    pub request_id: String,
+    pub occurred_at: String,
+    pub telemetry: bool,
+}
+
+impl PlayerAlertReport {
+    pub fn event_type(&self) -> &'static str {
+        use corpo_core::presence::PlayerAlert;
+        match self.kind {
+            PlayerAlert::Incapacitation => "incapacitation",
+            PlayerAlert::Death => "death",
+        }
+    }
+}
+
 pub struct Authenticated {
     client: Client,
     endpoint: Endpoint,
@@ -182,6 +201,24 @@ impl Authenticated {
             query.push_str("&presence=v2");
         }
         self.request_json(Method::GET, &query, None)
+    }
+
+    pub(crate) fn report_player_alert(
+        &self,
+        report: &PlayerAlertReport,
+        timeout: Duration,
+    ) -> Result<(), ApiError> {
+        let (code, raw) = self.send_with_timeout(
+            Method::POST,
+            &format!("/v1/{}", report.event_type()),
+            Some(json!(report)),
+            timeout,
+        )?;
+        if code.is_success() {
+            Ok(())
+        } else {
+            Err(map_http_error(code, &raw))
+        }
     }
 
     pub fn update_member_presence(
@@ -664,11 +701,21 @@ impl Authenticated {
         path: &str,
         body: Option<Value>,
     ) -> Result<(StatusCode, Vec<u8>), ApiError> {
+        self.send_with_timeout(method, path, body, Duration::from_secs(30))
+    }
+
+    fn send_with_timeout(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        timeout: Duration,
+    ) -> Result<(StatusCode, Vec<u8>), ApiError> {
         let url = self.endpoint.url_for(path)?;
         let mut req = self
             .client
             .request(method, url)
-            .timeout(Duration::from_secs(30))
+            .timeout(timeout)
             .header(AUTHORIZATION, format!("Bearer {}", self.token))
             .header(ACCEPT, "application/json");
         if let Some(payload) = body {
@@ -789,6 +836,8 @@ pub struct NotificationEvent {
     pub sound_name: Option<String>,
     #[serde(default)]
     pub image_url: Option<String>,
+    #[serde(default)]
+    pub icon: Option<String>,
 }
 
 #[derive(Deserialize)]

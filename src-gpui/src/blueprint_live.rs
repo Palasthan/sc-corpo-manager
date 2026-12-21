@@ -1,3 +1,5 @@
+mod player_alerts;
+
 use std::{
     collections::{HashSet, VecDeque},
     sync::{
@@ -153,6 +155,8 @@ pub struct LiveBlueprints {
     corporation: Entity<Corporation>,
     member_id: String,
     presence: PresenceQueue,
+    alert_filter: player_alerts::AlertFilter,
+    alert_task: Option<Task<()>>,
     presence_timer: Option<Task<()>>,
     detection: Detection,
     account: WeakEntity<Connection>,
@@ -178,6 +182,10 @@ impl LiveBlueprints {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        cx.subscribe(&account, |this, _, event: &crate::telemetry::Alert, cx| {
+            this.player_alert(event.kind, event.time, true, false, cx);
+        })
+        .detach();
         let session = account.read(cx);
         let member_id = session.member().expect("authenticated member").id.clone();
         let outbox = PendingQueue::open(session.endpoint(), &member_id);
@@ -205,6 +213,8 @@ impl LiveBlueprints {
             corporation,
             member_id,
             presence: PresenceQueue::default(),
+            alert_filter: Default::default(),
+            alert_task: None,
             presence_timer: None,
             detection: Detection::Off,
             api,
@@ -273,6 +283,15 @@ impl LiveBlueprints {
             return;
         }
         match event {
+            Event::PlayerAlert {
+                kind,
+                occurred_at,
+                historical,
+            } => {
+                if let Ok(time) = occurred_at.parse() {
+                    self.player_alert(kind, time, false, historical, cx);
+                }
+            }
             Event::Presence(snapshot) => {
                 self.presence.push(
                     snapshot,
@@ -530,6 +549,7 @@ impl LiveBlueprints {
             sound: true,
             sound_name: Some("blueprint-acquired".into()),
             image_url: None,
+            icon: None,
         };
         let thumb =
             image.and_then(|img| crate::notifications::ToastImage::from_render_image(img, 56));
@@ -952,6 +972,87 @@ mod tests {
         check_presence_upload(true);
     }
 
+    #[test]
+    #[ignore = "requires Windows desktop and LOCALAPPDATA in an isolated temporary directory"]
+    fn player_alerts_preserve_order_and_use_the_signed_in_account() {
+        use crate::corporation::Corporation;
+        use corpo_core::{blueprint_monitor::Event, presence::PlayerAlert};
+        let local = std::env::var_os("LOCALAPPDATA").unwrap();
+        assert!(std::path::Path::new(&local).starts_with(std::env::temp_dir()));
+        let (api, server) = fixture_with_timeout(vec![json!({}); 4], Duration::from_secs(10));
+        gpui_kit::application()
+            .with_assets(gpui_kit::assets::Assets)
+            .run(move |cx| {
+                gpui_kit::init(cx);
+                let mut session = None;
+                gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                    let account = cx.new(|cx| Connection::new(window, cx));
+                    let profile = serde_json::from_value(
+                        json!({"id":"pilot-1","handle":"Ada","display_name":"Ada"}),
+                    )
+                    .unwrap();
+                    account.update(cx, |a, cx| a.install_test_session(api, profile, cx));
+                    let api = account.read(cx).api().unwrap().clone();
+                    let data = cx.new(|_| Corporation::new(api.clone(), account.downgrade()));
+                    let live =
+                        cx.new(|cx| LiveBlueprints::new(data, account.clone(), api, window, cx));
+                    let now = jiff::Timestamp::now();
+                    let kinds = [PlayerAlert::Incapacitation, PlayerAlert::Death];
+                    live.update(cx, |v, cx| {
+                        for kind in kinds {
+                            v.on_event(
+                                Event::PlayerAlert {
+                                    kind,
+                                    occurred_at: (now - jiff::SignedDuration::from_secs(5))
+                                        .to_string(),
+                                    historical: false,
+                                },
+                                cx,
+                            );
+                        }
+                    });
+                    account.update(cx, |a, cx| {
+                        let status = crate::telemetry::Status::Live(crate::telemetry::Reading {
+                            state: 3,
+                            ..Default::default()
+                        });
+                        let alerts = kinds
+                            .into_iter()
+                            .map(|kind| crate::telemetry::Alert { kind, time: now })
+                            .collect();
+                        a.accept_telemetry_update(status, alerts, cx);
+                    });
+                    session = Some(account);
+                    live
+                })
+                .unwrap();
+                cx.spawn(async move |cx| {
+                    let requests = cx
+                        .background_spawn(async move { server.join().unwrap() })
+                        .await;
+                    let mut sources = Vec::new();
+                    for request in requests {
+                        assert_eq!(request.method, "POST");
+                        assert_eq!(request.body.as_object().unwrap().len(), 3);
+                        assert!(request.body.get("handle").is_none());
+                        sources.push((request.path, request.body["telemetry"].as_bool().unwrap()));
+                    }
+                    assert_eq!(
+                        sources,
+                        [
+                            ("/v1/incapacitation".to_string(), false),
+                            ("/v1/death".to_string(), false),
+                            ("/v1/incapacitation".to_string(), true),
+                            ("/v1/death".to_string(), true)
+                        ]
+                    );
+                    drop(session);
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+    }
+
     fn check_presence_upload(telemetry: bool) {
         use crate::corporation::{Corporation, View};
         let local = std::env::var_os("LOCALAPPDATA").unwrap();
@@ -1021,7 +1122,6 @@ mod tests {
                             v.sync_telemetry(
                                 Some(&crate::telemetry::Reading {
                                     state: 3,
-                                    player: "Ada".into(),
                                     shard: shard.into(),
                                     position: corpo_core::presence::Position {
                                         system_name: system.into(),

@@ -17,6 +17,7 @@ describe("Real-time notifications & catalog", () => {
       "planning_invite",
       "planning_message",
       "tricount_entry",
+      "tricount_settlement",
       "blueprint_acquired",
       "blueprint_wishlist_unlocked",
       "member_incapacitated",
@@ -325,5 +326,84 @@ describe("Real-time notifications & catalog", () => {
       body: { version: 2, blueprints: [{ name: "Surveyor", category: "Radar" }] },
     });
     expect(h.notifications).toHaveLength(2);
+  });
+
+  it("notifies the payer on Tricount settlement confirmation and broadcasts live invalidations", async () => {
+    const h = createTestHarness();
+    h.seedTokens([
+      { token: TOKEN_ADA, handle: "Ada" },
+      { token: TOKEN_LIN, handle: "Lin" },
+    ]);
+    const ada = (await h.request("GET", "/v1/me", { token: TOKEN_ADA })).json;
+    const lin = (await h.request("GET", "/v1/me", { token: TOKEN_LIN })).json;
+
+    // Ada pays 100 000 aUEC for Ada & Lin -> Lin owes Ada 50 000 aUEC
+    await h.request("POST", "/v1/expenses", {
+      token: TOKEN_ADA,
+      body: {
+        id: "exp_settle_1",
+        label: "Munitions",
+        amount: 100000,
+        type: "depense",
+        payer_id: ada.id,
+        participant_ids: [ada.id, lin.id],
+        created_at: "2026-12-21T10:00:00Z",
+      },
+    });
+    const ledger = (await h.request("GET", "/v1/expenses", { token: TOKEN_ADA })).json;
+    h.notifications.length = 0;
+    h.invalidations.length = 0;
+
+    // Ada confirms receipt of Lin's 50 000 aUEC settlement
+    const receiptBody = {
+      from_id: lin.id,
+      to_id: ada.id,
+      amount: 50000,
+      revision: ledger.revision,
+    };
+    const r1 = await h.request("POST", "/v1/expenses/receipts", {
+      token: TOKEN_ADA,
+      body: receiptBody,
+    });
+    expect(r1.status).toBe(201);
+    expect(h.notifications).toHaveLength(1);
+    expect(h.notifications[0].targets).toEqual([lin.id]);
+    expect(h.notifications[0].event.category).toBe("tricount_settlement");
+    expect(h.notifications[0].event.sound_name).toBe("04-cascade");
+    expect(h.notifications[0].event.icon).toBe("circle-check");
+    expect(h.notifications[0].event.body).toContain("Ada");
+    expect(h.invalidations).toContainEqual({
+      resources: ["expenses"],
+      actor_id: ada.id,
+    });
+
+    // Idempotent retry does NOT re-notify or re-invalidate
+    const r2 = await h.request("POST", "/v1/expenses/receipts", {
+      token: TOKEN_ADA,
+      body: receiptBody,
+    });
+    expect(r2.status).toBe(200);
+    expect(h.notifications).toHaveLength(1);
+    expect(h.invalidations).toHaveLength(1);
+
+    // Operation message emits operation_id invalidation for live chat sync
+    await h.request("POST", "/v1/operations", {
+      token: TOKEN_ADA,
+      body: {
+        id: "op_sync-1",
+        invitees: [lin.id],
+        data: { title: "Sync op", location: "Pyro", description: "", start_time: "2026-12-25T20:00:00Z" },
+      },
+    });
+    h.invalidations.length = 0;
+    await h.request("POST", "/v1/operations/op_sync-1/messages", {
+      token: TOKEN_ADA,
+      body: { id: "msg_00000000-0000-4000-8000-000000000201", text: "Hello live!" },
+    });
+    expect(h.invalidations).toContainEqual({
+      resources: ["operation_messages"],
+      actor_id: ada.id,
+      operation_id: "op_sync-1",
+    });
   });
 });

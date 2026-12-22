@@ -31,6 +31,7 @@ import {
   receiveExpenseSettlement,
 } from "./domain/expenses";
 import {
+  createMemberWithToken,
   listMembers,
   parseMemberRole,
   resolveMemberByHandle,
@@ -85,7 +86,9 @@ import {
   truncateText,
   validateAdminNotification,
   validateModerationNotification,
+  type InvalidationSink,
   type NotificationSink,
+  type SyncResource,
 } from "./domain/notifications";
 import { ApiError, badRequest, forbidden, notFound, unprocessable } from "./errors";
 
@@ -96,6 +99,7 @@ export interface AppOptions {
   issueWsTicket?: (memberId: string, tokenHash: string) => string;
   onPosition?: (position: PositionUpdate | SavedPresence) => void;
   onDirectoryChange?: () => void;
+  onInvalidate?: InvalidationSink;
 }
 
 type AppVariables = {
@@ -204,14 +208,38 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
     const force = c.req.query("force") === "true";
     const report = importFromSheetSnapshot(c.get("db"), body, force);
     options.onDirectoryChange?.();
+    invalidate([
+      "ships",
+      "operations",
+      "participants",
+      "expenses",
+      "refinery",
+      "stock",
+      "component_stock",
+      "salvage",
+      "blueprints",
+      "wishlist_bp",
+    ]);
     return c.json(report, 200);
   });
 
   const emit = options.notify ?? (() => 0);
+  const invalidate = (
+    resources: SyncResource[],
+    actorId?: string,
+    operationId?: string
+  ) => {
+    options.onInvalidate?.({
+      resources,
+      ...(actorId ? { actor_id: actorId } : {}),
+      ...(operationId ? { operation_id: operationId } : {}),
+    });
+  };
 
   app.post("/v1/admin/blueprints/normalize", async (c) => {
     const reference = await fetchWikiBlueprintReference(options.fetchImpl ?? fetch);
     const result = applyBlueprintNormalization(c.get("db"), reference);
+    invalidate(["blueprints"]);
     return c.json(result, 200);
   });
 
@@ -343,6 +371,16 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
     const delivered = emit(targets, event);
     return c.json({ ok: true, id: event.id, delivered }, 200);
   });
+  app.post("/v1/moderation/members", async (c) => {
+    const actor = c.get("member");
+    if (actor.role !== "moderator" && actor.role !== "admin") {
+      throw forbidden("Action réservée aux modérateurs et administrateurs.");
+    }
+    const body = await readJsonObject(c);
+    const created = createMemberWithToken(c.get("db"), body);
+    options.onDirectoryChange?.();
+    return c.json(created, 201);
+  });
   app.put("/v1/presence", async (c) => {
     const body = await readJsonObject(c);
     const saved = updateMemberPresence(c.get("db"), c.get("member"), body);
@@ -359,15 +397,22 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
   app.get("/v1/ships", (c) => c.json(listShips(c.get("db"))));
   app.post("/v1/ships", async (c) => {
     const body = await readJsonObject(c);
-    const { created, ship } = createShip(c.get("db"), c.get("member"), body);
+    const actor = c.get("member");
+    const { created, ship } = createShip(c.get("db"), actor, body);
+    if (created) invalidate(["ships"], actor.id);
     return c.json(ship, created ? 201 : 200);
   });
   app.patch("/v1/ships/:id", async (c) => {
     const body = await readJsonObject(c);
-    return c.json(patchShip(c.get("db"), c.get("member"), c.req.param("id"), body));
+    const actor = c.get("member");
+    const updated = patchShip(c.get("db"), actor, c.req.param("id"), body);
+    invalidate(["ships"], actor.id);
+    return c.json(updated);
   });
   app.delete("/v1/ships/:id", (c) => {
-    deleteShip(c.get("db"), c.get("member"), c.req.param("id"));
+    const actor = c.get("member");
+    deleteShip(c.get("db"), actor, c.req.param("id"));
+    invalidate(["ships"], actor.id);
     return c.body(null, 204);
   });
 
@@ -382,6 +427,9 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
     const body = await readJsonObject(c);
     const actor = c.get("member");
     const { created, operation, invitedIds } = createOperation(c.get("db"), actor, body);
+    if (created) {
+      invalidate(["operations", "participants"], actor.id);
+    }
     if (created && invitedIds.length > 0) {
       const details = [operation.location, formatOperationDateParis(operation.start_time)]
         .filter(Boolean)
@@ -403,10 +451,15 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
   });
   app.patch("/v1/operations/:id", async (c) => {
     const body = await readJsonObject(c);
-    return c.json(patchOperation(c.get("db"), c.get("member"), c.req.param("id"), body));
+    const actor = c.get("member");
+    const updated = patchOperation(c.get("db"), actor, c.req.param("id"), body);
+    invalidate(["operations"], actor.id);
+    return c.json(updated);
   });
   app.delete("/v1/operations/:id", (c) => {
-    deleteOperation(c.get("db"), c.get("member"), c.req.param("id"));
+    const actor = c.get("member");
+    deleteOperation(c.get("db"), actor, c.req.param("id"));
+    invalidate(["operations", "participants"], actor.id);
     return c.body(null, 204);
   });
 
@@ -439,6 +492,9 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
       status,
       expected
     );
+    if (!result.conflict) {
+      invalidate(["participants"], actor.id);
+    }
     if (result.invitedOperation) {
       const op = result.invitedOperation;
       const details = [op.location, formatOperationDateParis(op.start_time)]
@@ -461,14 +517,18 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
   });
   app.delete("/v1/operations/:opId/participants/:memberId", (c) => {
     const expected = parseExpectedParticipation(c.req.query("expected"));
+    const actor = c.get("member");
     const result = changeParticipation(
       c.get("db"),
-      c.get("member"),
+      actor,
       c.req.param("opId"),
       c.req.param("memberId"),
       null,
       expected
     );
+    if (!result.conflict) {
+      invalidate(["participants"], actor.id);
+    }
     return c.json(result);
   });
 
@@ -480,12 +540,16 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
   app.post("/v1/operations/:opId/messages", async (c) => {
     const body = await readJsonObject(c);
     const actor = c.get("member");
+    const opId = c.req.param("opId");
     const { created, page, operationTitle, participantTargets, messageText } = sendOperationMessage(
       c.get("db"),
       actor,
-      c.req.param("opId"),
+      opId,
       body
     );
+    if (created) {
+      invalidate(["operation_messages"], actor.id, opId);
+    }
     if (created && participantTargets && participantTargets.length > 0 && operationTitle) {
       emit(
         participantTargets,
@@ -503,31 +567,35 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
   });
   app.patch("/v1/operations/:opId/messages/:msgId", async (c) => {
     const body = await readJsonObject(c);
-    return c.json(
-      editOperationMessage(
-        c.get("db"),
-        c.get("member"),
-        c.req.param("opId"),
-        c.req.param("msgId"),
-        body
-      )
+    const actor = c.get("member");
+    const opId = c.req.param("opId");
+    const updated = editOperationMessage(
+      c.get("db"),
+      actor,
+      opId,
+      c.req.param("msgId"),
+      body
     );
+    invalidate(["operation_messages"], actor.id, opId);
+    return c.json(updated);
   });
   app.delete("/v1/operations/:opId/messages/:msgId", (c) => {
     const revision = parseOptionalInt(c.req.query("revision"));
     const from = c.req.query("from") ?? null;
     const older = c.req.query("older") === "true";
-    return c.json(
-      deleteOperationMessage(
-        c.get("db"),
-        c.get("member"),
-        c.req.param("opId"),
-        c.req.param("msgId"),
-        revision,
-        from,
-        older
-      )
+    const actor = c.get("member");
+    const opId = c.req.param("opId");
+    const result = deleteOperationMessage(
+      c.get("db"),
+      actor,
+      opId,
+      c.req.param("msgId"),
+      revision,
+      from,
+      older
     );
+    invalidate(["operation_messages"], actor.id, opId);
+    return c.json(result);
   });
 
   // Expenses / Tricount
@@ -537,6 +605,7 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
     const actor = c.get("member");
     const { created, expense } = createExpense(c.get("db"), actor, body);
     if (created) {
+      invalidate(["expenses"], actor.id);
       const targets = [
         ...new Set(
           expense.participant_ids.filter(
@@ -563,12 +632,36 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
     return c.json(expense, created ? 201 : 200);
   });
   app.delete("/v1/expenses/:id", (c) => {
-    deleteExpense(c.get("db"), c.get("member"), c.req.param("id"));
+    const actor = c.get("member");
+    deleteExpense(c.get("db"), actor, c.req.param("id"));
+    invalidate(["expenses"], actor.id);
     return c.body(null, 204);
   });
   app.post("/v1/expenses/receipts", async (c) => {
     const body = await readJsonObject(c);
-    const { created, receipt } = receiveExpenseSettlement(c.get("db"), c.get("member"), body);
+    const actor = c.get("member");
+    const { created, receipt } = receiveExpenseSettlement(c.get("db"), actor, body);
+    if (created) {
+      invalidate(["expenses"], actor.id);
+      const targets = [receipt.from_id, receipt.to_id].filter(
+        (id, index, arr) =>
+          !id.startsWith("guest:") && id !== actor.id && arr.indexOf(id) === index
+      );
+      if (targets.length > 0) {
+        emit(
+          targets,
+          createNotification({
+            category: "tricount_settlement",
+            badge: "Tricount · Règlement reçu",
+            title: `Règlement confirmé · ${formatAuec(receipt.amount)}`,
+            body: `${actor.display_name} a confirmé avoir reçu ton règlement.`,
+            color: "#3ddc97",
+            sound: "04-cascade",
+            icon: "circle-check",
+          })
+        );
+      }
+    }
     return c.json(receipt, created ? 201 : 200);
   });
 
@@ -576,15 +669,22 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
   app.get("/v1/refinery", (c) => c.json(listRefineryJobs(c.get("db"))));
   app.post("/v1/refinery", async (c) => {
     const body = await readJsonObject(c);
+    const actor = c.get("member");
     const { created, job } = createRefineryJob(c.get("db"), body);
+    if (created) invalidate(["refinery"], actor.id);
     return c.json(job, created ? 201 : 200);
   });
   app.patch("/v1/refinery/:id/status", async (c) => {
     const body = await readJsonObject(c);
-    return c.json(updateRefineryStatus(c.get("db"), c.req.param("id"), body.status));
+    const actor = c.get("member");
+    const updated = updateRefineryStatus(c.get("db"), c.req.param("id"), body.status);
+    invalidate(["refinery"], actor.id);
+    return c.json(updated);
   });
   app.delete("/v1/refinery/:id", (c) => {
+    const actor = c.get("member");
     deleteRefineryJob(c.get("db"), c.req.param("id"));
+    invalidate(["refinery"], actor.id);
     return c.body(null, 204);
   });
 
@@ -592,19 +692,29 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
   app.get("/v1/stock", (c) => c.json(listStockLots(c.get("db"))));
   app.post("/v1/stock/deposits", async (c) => {
     const body = await readJsonObject(c);
-    const results = depositStockMany(c.get("db"), c.get("member"), body.deposits);
+    const actor = c.get("member");
+    const results = depositStockMany(c.get("db"), actor, body.deposits);
+    invalidate(["stock"], actor.id);
     return c.json({ results });
   });
   app.post("/v1/stock/move", async (c) => {
     const body = await readJsonObject(c);
-    return c.json(moveStockLots(c.get("db"), c.get("member"), body));
+    const actor = c.get("member");
+    const result = moveStockLots(c.get("db"), actor, body);
+    invalidate(["stock"], actor.id);
+    return c.json(result);
   });
   app.patch("/v1/stock/:id", async (c) => {
     const body = await readJsonObject(c);
-    return c.json(editStockLot(c.get("db"), c.get("member"), c.req.param("id"), body));
+    const actor = c.get("member");
+    const updated = editStockLot(c.get("db"), actor, c.req.param("id"), body);
+    invalidate(["stock"], actor.id);
+    return c.json(updated);
   });
   app.delete("/v1/stock/:id", (c) => {
-    deleteStockLot(c.get("db"), c.get("member"), c.req.param("id"));
+    const actor = c.get("member");
+    deleteStockLot(c.get("db"), actor, c.req.param("id"));
+    invalidate(["stock"], actor.id);
     return c.body(null, 204);
   });
 
@@ -612,30 +722,46 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
   app.get("/v1/component-stock", (c) => c.json(listComponentStock(c.get("db"))));
   app.post("/v1/component-stock/deposits", async (c) => {
     const body = await readJsonObject(c);
-    const results = depositComponentStock(c.get("db"), c.get("member"), body.deposits);
+    const actor = c.get("member");
+    const results = depositComponentStock(c.get("db"), actor, body.deposits);
+    invalidate(["component_stock"], actor.id);
     return c.json({ results });
   });
   app.patch("/v1/component-stock/:id", async (c) => {
     const body = await readJsonObject(c);
-    return c.json(editComponentStock(c.get("db"), c.get("member"), c.req.param("id"), body));
+    const actor = c.get("member");
+    const updated = editComponentStock(c.get("db"), actor, c.req.param("id"), body);
+    invalidate(["component_stock"], actor.id);
+    return c.json(updated);
   });
   app.delete("/v1/component-stock/:id", (c) => {
     const expectedRevision = parseOptionalInt(c.req.query("expectedRevision"));
-    return c.json(
-      deleteComponentStock(c.get("db"), c.get("member"), c.req.param("id"), expectedRevision)
+    const actor = c.get("member");
+    const result = deleteComponentStock(
+      c.get("db"),
+      actor,
+      c.req.param("id"),
+      expectedRevision
     );
+    invalidate(["component_stock"], actor.id);
+    return c.json(result);
   });
 
   // Salvage
   app.get("/v1/salvage", (c) => c.json(listSalvageSessions(c.get("db"))));
   app.post("/v1/salvage", async (c) => {
     const body = await readJsonObject(c);
-    const { created, session } = createSalvageSession(c.get("db"), c.get("member"), body);
+    const actor = c.get("member");
+    const { created, session } = createSalvageSession(c.get("db"), actor, body);
+    if (created) invalidate(["salvage"], actor.id);
     return c.json(session, created ? 201 : 200);
   });
   app.patch("/v1/salvage/:id", async (c) => {
     const body = await readJsonObject(c);
-    return c.json(patchSalvageSession(c.get("db"), c.get("member"), c.req.param("id"), body));
+    const actor = c.get("member");
+    const updated = patchSalvageSession(c.get("db"), actor, c.req.param("id"), body);
+    invalidate(["salvage"], actor.id);
+    return c.json(updated);
   });
   app.post("/v1/salvage/:id/close", async (c) => {
     const body = await readJsonObject(c);
@@ -646,6 +772,9 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
       c.req.param("id"),
       body
     );
+    if (closedNow) {
+      invalidate(tricountEntry ? ["salvage", "expenses"] : ["salvage"], actor.id);
+    }
     if (closedNow && tricountEntry) {
       const targets = [
         ...new Set(
@@ -671,7 +800,9 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
     return c.json(session);
   });
   app.delete("/v1/salvage/:id", (c) => {
+    const actor = c.get("member");
     deleteSalvageSession(c.get("db"), c.req.param("id"));
+    invalidate(["salvage"], actor.id);
     return c.body(null, 204);
   });
 
@@ -681,6 +812,12 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
     const body = await readJsonObject(c);
     const actor = c.get("member");
     const { result, unlockedWishlistByOwner } = importBlueprints(c.get("db"), actor, body);
+    if (result.added > 0 || result.wishlist_removed > 0) {
+      invalidate(
+        result.wishlist_removed > 0 ? ["blueprints", "wishlist_bp"] : ["blueprints"],
+        actor.id
+      );
+    }
     for (const [ownerId, recipeNames] of unlockedWishlistByOwner) {
       const count = recipeNames.length;
       const title =
@@ -708,11 +845,15 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
   app.get("/v1/blueprints/wishlist", (c) => c.json(listBlueprintWishlist(c.get("db"))));
   app.post("/v1/blueprints/wishlist", async (c) => {
     const body = await readJsonObject(c);
-    const { created, wish } = addBlueprintWish(c.get("db"), c.get("member"), body);
+    const actor = c.get("member");
+    const { created, wish } = addBlueprintWish(c.get("db"), actor, body);
+    if (created) invalidate(["wishlist_bp"], actor.id);
     return c.json(wish, created ? 201 : 200);
   });
   app.delete("/v1/blueprints/wishlist/:id", (c) => {
-    deleteBlueprintWish(c.get("db"), c.get("member"), c.req.param("id"));
+    const actor = c.get("member");
+    deleteBlueprintWish(c.get("db"), actor, c.req.param("id"));
+    invalidate(["wishlist_bp"], actor.id);
     return c.body(null, 204);
   });
 

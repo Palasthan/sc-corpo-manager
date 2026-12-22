@@ -1,7 +1,8 @@
+import { memberTokenHash } from "../auth";
 import { sha256Hex } from "../crypto";
 import type { DbContext } from "../db/helpers";
-import { forbidden, notFound, unprocessable } from "../errors";
-import { normalizeKey } from "./text";
+import { conflict, forbidden, notFound, unprocessable } from "../errors";
+import { cleanText, normalizeKey } from "./text";
 
 export type MemberStatus = "active" | "away" | "inactive";
 export type MemberRole = "member" | "moderator" | "admin";
@@ -327,6 +328,87 @@ export function setMemberRole(
   });
 
   return updated;
+}
+
+export function createMemberWithToken(
+  db: DbContext,
+  body: Record<string, unknown>
+): { member: PublicMember; token: string } {
+  const handle = cleanText(body.handle, 100, true);
+  if (/\s/.test(handle)) {
+    throw unprocessable("Le handle ne doit pas contenir d’espaces.");
+  }
+  const displayName = cleanText(body.display_name ?? "", 100, false) || handle;
+  const rank = cleanText(body.rank ?? "", 80, false);
+  const key = normalizeKey(handle);
+
+  const activeToken = db.one<{ handle: string }>(
+    "SELECT handle FROM member_tokens WHERE lower(trim(handle)) = ? AND revoked_at IS NULL LIMIT 1",
+    key
+  );
+  if (activeToken) {
+    throw conflict("member_exists", "Ce membre possède déjà un jeton actif.");
+  }
+
+  const saved = db.one<MemberRow>("SELECT * FROM members WHERE handle_key = ?", key);
+  if (saved && (saved.role === "admin" || saved.role === "moderator")) {
+    throw forbidden("Impossible de créer un jeton pour un modérateur ou administrateur existant.");
+  }
+
+  const legacy = saved
+    ? null
+    : db.one<LegacyUserRow>("SELECT * FROM legacy_users WHERE handle_key = ?", key);
+  const id = saved?.id || legacy?.id || "m_" + sha256Hex(key);
+
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  const token = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const hash = memberTokenHash(token);
+
+  const now = new Date().toISOString();
+  const today = now.slice(0, 10);
+  const createdMember: PublicMember = {
+    id,
+    handle,
+    display_name: displayName,
+    rank: rank || saved?.rank || "",
+    role: "member",
+    status: "active",
+    joined_at: saved?.joined_at || today,
+    notes: saved?.notes || "",
+    created_at: saved?.created_at || now,
+  };
+
+  db.transaction(() => {
+    db.run(
+      `INSERT INTO member_tokens (token_hash, handle, created_at, revoked_at)
+       VALUES (?, ?, ?, NULL)`,
+      hash,
+      handle,
+      now
+    );
+    db.run(
+      `INSERT INTO members (id, handle, handle_key, display_name, rank, role, status, joined_at, notes, created_at)
+       VALUES (?, ?, ?, ?, ?, 'member', ?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET
+         handle = excluded.handle,
+         handle_key = excluded.handle_key,
+         display_name = excluded.display_name,
+         rank = excluded.rank,
+         status = 'active'`,
+      createdMember.id,
+      createdMember.handle,
+      key,
+      createdMember.display_name,
+      createdMember.rank,
+      createdMember.status,
+      createdMember.joined_at,
+      createdMember.notes,
+      createdMember.created_at
+    );
+  });
+
+  return { member: createdMember, token };
 }
 
 export function updateMemberPresence(

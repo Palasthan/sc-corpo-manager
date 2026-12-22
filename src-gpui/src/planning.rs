@@ -53,6 +53,7 @@ pub struct Planning {
     loading_counts: bool,
     draft: Option<Draft>,
     form_error: Option<String>,
+    active_discussion: Option<(String, WeakEntity<Discussion>)>,
     _subscription: Subscription,
 }
 
@@ -73,6 +74,7 @@ impl Planning {
             loading_counts: false,
             draft: None,
             form_error: None,
+            active_discussion: None,
             _subscription: subscription,
         }
     }
@@ -98,6 +100,25 @@ impl Planning {
     pub(crate) fn refresh_message_counts(&mut self, cx: &mut Context<Self>) {
         self.requested_counts = None;
         cx.notify();
+    }
+
+    pub(crate) fn on_messages_invalidated(
+        &mut self,
+        operation_id: Option<&str>,
+        visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.requested_counts = None;
+        if visible {
+            cx.notify();
+        }
+        if let Some((open_id, weak)) = &self.active_discussion
+            && operation_id.is_none_or(|id| id == open_id)
+            && let Some(discussion) = weak.upgrade()
+        {
+            discussion.update(cx, |discussion, cx| discussion.refresh_now(window, cx));
+        }
     }
 
     fn load_counts(&mut self, cx: &mut Context<Self>) {
@@ -245,7 +266,7 @@ impl Planning {
         });
     }
 
-    fn open_event(&self, id: String, title: &str, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_event(&mut self, id: String, title: &str, window: &mut Window, cx: &mut Context<Self>) {
         let corporation = self.corporation.clone();
         let account = self.account.clone();
         let Some(session) = account.upgrade() else {
@@ -276,6 +297,7 @@ impl Planning {
                 cx,
             )
         });
+        self.active_discussion = Some((id.clone(), discussion.downgrade()));
         let details = cx.new(|cx| {
             let subscription = cx.observe(&corporation, |_, _, cx| cx.notify());
             EventDetails {

@@ -29,6 +29,12 @@ export const NOTIFICATION_TYPES: readonly NotificationTypeDef[] = [
     default_enabled: true,
   },
   {
+    id: "tricount_settlement",
+    label: "Tricount (règlements reçus)",
+    description: "Quand un membre confirme avoir reçu ton règlement Tricount.",
+    default_enabled: true,
+  },
+  {
     id: "blueprint_acquired",
     label: "Acquisition d’un blueprint",
     description: "Quand tu acquiers un nouveau blueprint détecté en jeu.",
@@ -91,6 +97,27 @@ export interface NotificationEvent {
 export type NotificationTargets = "all" | string[] | { exceptMemberId: string };
 
 export type NotificationSink = (targets: NotificationTargets, event: NotificationEvent) => number;
+
+export type SyncResource =
+  | "ships"
+  | "operations"
+  | "participants"
+  | "operation_messages"
+  | "expenses"
+  | "refinery"
+  | "stock"
+  | "component_stock"
+  | "salvage"
+  | "blueprints"
+  | "wishlist_bp";
+
+export interface SyncInvalidation {
+  resources: SyncResource[];
+  actor_id?: string;
+  operation_id?: string;
+}
+
+export type InvalidationSink = (event: SyncInvalidation) => void;
 
 const HEX_COLOR = /^#[0-9a-fA-F]{6}$/;
 const SOUND_NAME_PATTERN = /^[a-z0-9._-]{1,64}$/;

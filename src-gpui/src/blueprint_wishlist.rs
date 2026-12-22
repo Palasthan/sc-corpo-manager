@@ -73,6 +73,13 @@ impl Wishlist {
         }
     }
 
+    pub(super) fn invalidate(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.loaded = false;
+        if visible {
+            self.load(true, cx);
+        }
+    }
+
     fn request(
         &mut self,
         operation: impl FnOnce(&Authenticated) -> Result<Change, ApiError> + Send + 'static,

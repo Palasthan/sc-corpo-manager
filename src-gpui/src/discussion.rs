@@ -120,6 +120,10 @@ impl Discussion {
         discussion
     }
 
+    pub(crate) fn refresh_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh(false, window, cx);
+    }
+
     fn refresh(&mut self, older: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.request(DiscussionAction::List { older }, window, cx);
     }

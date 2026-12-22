@@ -297,6 +297,26 @@ impl Catalog {
         }
     }
 
+    pub(super) fn invalidate_remote(
+        &mut self,
+        blueprints: bool,
+        wishlist: bool,
+        visible: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if blueprints {
+            self.loaded = false;
+            if visible {
+                self.load(true, window, cx);
+            }
+        }
+        if wishlist {
+            self.wishlist
+                .update(cx, |wishlist, cx| wishlist.invalidate(visible, cx));
+        }
+    }
+
     pub fn load(&mut self, refresh: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.loading {
             self.refresh_pending |= refresh;

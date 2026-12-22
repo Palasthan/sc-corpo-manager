@@ -58,6 +58,7 @@ pub struct Corporation {
     pub component_stock: Option<Snapshot<ComponentLot>>,
     pub reading: bool,
     pub saving: bool,
+    pending_invalidations: Vec<String>,
     pub error: Option<String>,
 }
 
@@ -81,6 +82,7 @@ impl Corporation {
             component_stock: None,
             reading: false,
             saving: false,
+            pending_invalidations: Vec::new(),
             error: None,
         }
     }
@@ -150,7 +152,10 @@ impl Corporation {
                     Err(error) if this.target == Some(target) => this.error = Some(error.message()),
                     Err(_) => {}
                 }
-                if this.target != Some(target) {
+                if !this.pending_invalidations.is_empty() {
+                    let queued = std::mem::take(&mut this.pending_invalidations);
+                    this.invalidate(&queued, cx);
+                } else if this.target != Some(target) {
                     this.load(false, cx);
                 }
                 cx.notify();
@@ -158,6 +163,83 @@ impl Corporation {
         })
         .detach();
         cx.notify();
+    }
+
+    pub fn invalidate(&mut self, resources: &[String], cx: &mut Context<Self>) {
+        if resources.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut touched = false;
+        for name in resources {
+            match name.as_str() {
+                "ships" => {
+                    if let Some(snapshot) = &mut self.ships {
+                        snapshot.expires = now;
+                    }
+                    touched = true;
+                }
+                "operations" => {
+                    if let Some(snapshot) = &mut self.operations {
+                        snapshot.expires = now;
+                    }
+                    touched = true;
+                }
+                "participants" => {
+                    if let Some(snapshot) = &mut self.participants {
+                        snapshot.expires = now;
+                    }
+                    touched = true;
+                }
+                "expenses" => {
+                    if let Some(snapshot) = &mut self.tricount {
+                        snapshot.entries.expires = now;
+                    }
+                    touched = true;
+                }
+                "refinery" => {
+                    if let Some(snapshot) = &mut self.refinery {
+                        snapshot.expires = now;
+                    }
+                    touched = true;
+                }
+                "salvage" => {
+                    if let Some(snapshot) = &mut self.salvage {
+                        snapshot.expires = now;
+                    }
+                    touched = true;
+                }
+                "stock" => {
+                    if let Some(snapshot) = &mut self.stock {
+                        snapshot.expires = now;
+                    }
+                    touched = true;
+                }
+                "component_stock" => {
+                    if let Some(snapshot) = &mut self.component_stock {
+                        snapshot.expires = now;
+                    }
+                    touched = true;
+                }
+                _ => {}
+            }
+        }
+        if !touched {
+            return;
+        }
+        if self.reading || self.saving {
+            for name in resources {
+                if !self.pending_invalidations.iter().any(|item| item == name) {
+                    self.pending_invalidations.push(name.clone());
+                }
+            }
+            return;
+        }
+        if let Some(target) = self.target
+            && target.tables().iter().any(|table| !self.fresh(*table))
+        {
+            self.load(false, cx);
+        }
     }
 
     pub fn presence_push(
@@ -758,6 +840,10 @@ impl Corporation {
             let _ = data.update(cx, |this, cx| {
                 this.saving = false;
                 on_finished(this, result, cx);
+                if !this.pending_invalidations.is_empty() {
+                    let queued = std::mem::take(&mut this.pending_invalidations);
+                    this.invalidate(&queued, cx);
+                }
                 cx.notify();
             });
         })

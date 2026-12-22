@@ -9,6 +9,7 @@ import {
   NOTIFICATION_TYPES,
   type NotificationEvent,
   type NotificationTargets,
+  type SyncInvalidation,
 } from "./domain/notifications";
 import type { Env } from "./index";
 
@@ -41,6 +42,7 @@ export class CorpoDatabase extends DurableObject<Env> {
       issueWsTicket: (memberId, tokenHash) => this.issueWsTicket(memberId, tokenHash),
       onPosition: position => this.presence.publish(position),
       onDirectoryChange: () => this.presence.directoryChanged(),
+      onInvalidate: (event) => this.broadcastInvalidation(event),
     });
   }
 
@@ -163,5 +165,18 @@ export class CorpoDatabase extends DurableObject<Env> {
       }
     }
     return delivered;
+  }
+
+  private broadcastInvalidation(event: SyncInvalidation): void {
+    const sockets = this.ctx.getWebSockets();
+    if (!sockets.length) return;
+    const payload = JSON.stringify({ type: "invalidate", ...event });
+    for (const ws of sockets) {
+      try {
+        ws.send(payload);
+      } catch {
+        // Ignore broken sockets; Hibernation runtime cleans them up.
+      }
+    }
   }
 }

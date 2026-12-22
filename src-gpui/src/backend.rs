@@ -684,6 +684,27 @@ impl Authenticated {
         )
     }
 
+    pub fn create_member(
+        &self,
+        handle: &str,
+        display_name: Option<&str>,
+        rank: Option<&str>,
+    ) -> Result<CreatedMemberResponse, ApiError> {
+        let mut body = serde_json::Map::new();
+        body.insert("handle".into(), json!(handle));
+        if let Some(name) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("display_name".into(), json!(name));
+        }
+        if let Some(rank) = rank.map(str::trim).filter(|s| !s.is_empty()) {
+            body.insert("rank".into(), json!(rank));
+        }
+        self.request_json(
+            Method::POST,
+            "/v1/moderation/members",
+            Some(Value::Object(body)),
+        )
+    }
+
     pub fn ws_ticket(&self) -> Result<String, ApiError> {
         let response: WsTicketResponse = self.request_json(Method::POST, "/v1/ws-ticket", None)?;
         if response.ticket.is_empty() {
@@ -962,6 +983,12 @@ pub struct ModerationNotifyResponse {
     pub id: String,
     #[serde(default)]
     pub delivered: usize,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct CreatedMemberResponse {
+    pub member: Member,
+    pub token: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]

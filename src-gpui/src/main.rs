@@ -450,20 +450,78 @@ impl Shell {
                         let _ = tx.try_send(push);
                     },
                 );
-                let push_task = cx.spawn(async move |shell, cx| {
+                let push_task = cx.spawn_in(window, async move |shell, cx| {
                     while let Ok(push) = rx.recv().await {
-                        if shell
-                            .update(cx, |this, cx| {
-                                if let notifications::ServerPush::Hello { types } = push {
-                                    this.account.update(cx, |account, cx| {
-                                        account.set_notification_types(types, cx)
-                                    });
-                                } else if let Some(data) = &this.corporation {
-                                    data.update(cx, |data, cx| data.presence_push(push, cx));
-                                }
+                        let ok = cx
+                            .update(|window, cx| {
+                                shell
+                                    .update(cx, |this, cx| match push {
+                                        notifications::ServerPush::Hello { types } => {
+                                            this.account.update(cx, |account, cx| {
+                                                account.set_notification_types(types, cx)
+                                            });
+                                        }
+                                        notifications::ServerPush::Invalidate {
+                                            resources,
+                                            actor_id,
+                                            operation_id,
+                                        } => {
+                                            let own_id = this
+                                                .account
+                                                .read(cx)
+                                                .member()
+                                                .map(|m| m.id.as_str());
+                                            if actor_id.is_some() && actor_id.as_deref() == own_id {
+                                                return;
+                                            }
+                                            if let Some(data) = &this.corporation {
+                                                data.update(cx, |data, cx| {
+                                                    data.invalidate(&resources, cx)
+                                                });
+                                            }
+                                            let has =
+                                                |key: &str| resources.iter().any(|r| r == key);
+                                            if (has("operation_messages") || has("operations"))
+                                                && let Some(planning) = &this.planning
+                                            {
+                                                let visible = this.page == Page::Planning;
+                                                planning.update(cx, |planning, cx| {
+                                                    planning.on_messages_invalidated(
+                                                        operation_id.as_deref(),
+                                                        visible,
+                                                        window,
+                                                        cx,
+                                                    )
+                                                });
+                                            }
+                                            let has_bp = has("blueprints");
+                                            let has_wish = has("wishlist_bp");
+                                            if (has_bp || has_wish)
+                                                && let Some(catalog) = &this.catalog
+                                            {
+                                                let visible = matches!(
+                                                    this.page,
+                                                    Page::Blueprints | Page::Hangar
+                                                );
+                                                catalog.update(cx, |catalog, cx| {
+                                                    catalog.invalidate_remote(
+                                                        has_bp, has_wish, visible, window, cx,
+                                                    )
+                                                });
+                                            }
+                                        }
+                                        other => {
+                                            if let Some(data) = &this.corporation {
+                                                data.update(cx, |data, cx| {
+                                                    data.presence_push(other, cx)
+                                                });
+                                            }
+                                        }
+                                    })
+                                    .is_ok()
                             })
-                            .is_err()
-                        {
+                            .unwrap_or(false);
+                        if !ok {
                             break;
                         }
                     }

@@ -171,4 +171,72 @@ describe("Corporation roles & moderation", () => {
       ).status
     ).toBe(422);
   });
+
+  it("lets moderators and admins create a new member with a usable token and blocks duplicates or privileged handles", async () => {
+    const h = createTestHarness();
+    h.seedTokens([
+      { token: TOKEN_ADA, handle: "Ada" },
+      { token: TOKEN_LIN, handle: "Lin" },
+    ]);
+
+    // Regular member is rejected
+    expect(
+      (
+        await h.request("POST", "/v1/moderation/members", {
+          token: TOKEN_LIN,
+          body: { handle: "Nova" },
+        })
+      ).status
+    ).toBe(403);
+
+    // Promote Lin to moderator and Ada to admin
+    await h.request("PATCH", "/v1/admin/members/Ada/role", {
+      token: ADMIN_KEY,
+      body: { role: "admin" },
+    });
+    await h.request("PATCH", "/v1/admin/members/Lin/role", {
+      token: ADMIN_KEY,
+      body: { role: "moderator" },
+    });
+
+    // Moderator creates new member Nova
+    const created = await h.request("POST", "/v1/moderation/members", {
+      token: TOKEN_LIN,
+      body: { handle: "NovaPilot", display_name: "Nova", rank: "Recrue" },
+    });
+    expect(created.status).toBe(201);
+    expect(created.json.member.handle).toBe("NovaPilot");
+    expect(created.json.member.display_name).toBe("Nova");
+    expect(created.json.member.rank).toBe("Recrue");
+    expect(created.json.member.role).toBe("member");
+    expect(created.json.token).toMatch(/^[a-f0-9]{64}$/);
+
+    // Generated token authenticates immediately on /v1/me
+    const novaMe = await h.request("GET", "/v1/me", { token: created.json.token });
+    expect(novaMe.status).toBe(200);
+    expect(novaMe.json.id).toBe(created.json.member.id);
+    expect(novaMe.json.display_name).toBe("Nova");
+    expect(novaMe.json.role).toBe("member");
+
+    // Duplicate handle with active token is rejected with 409
+    expect(
+      (
+        await h.request("POST", "/v1/moderation/members", {
+          token: TOKEN_LIN,
+          body: { handle: "novapilot" },
+        })
+      ).status
+    ).toBe(409);
+
+    // Cannot create a token for an existing admin even if their token were revoked
+    h.runner.exec("DELETE FROM member_tokens WHERE lower(trim(handle)) = 'ada'");
+    expect(
+      (
+        await h.request("POST", "/v1/moderation/members", {
+          token: TOKEN_LIN,
+          body: { handle: "Ada" },
+        })
+      ).status
+    ).toBe(403);
+  });
 });

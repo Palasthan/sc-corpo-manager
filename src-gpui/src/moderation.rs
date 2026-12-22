@@ -15,7 +15,8 @@ use uuid::Uuid;
 
 use crate::{
     backend::{
-        ApiError, Authenticated, Member, MemberRole, ModerationNotifyRequest, NotificationEvent,
+        ApiError, Authenticated, CreatedMemberResponse, Member, MemberRole,
+        ModerationNotifyRequest, NotificationEvent,
     },
     connection::Connection,
     corporation::Corporation,
@@ -78,6 +79,12 @@ pub struct Moderation {
     body_input: Entity<InputState>,
     color_hex_input: Entity<InputState>,
     icon_search_input: Entity<InputState>,
+    new_member_handle_input: Entity<InputState>,
+    new_member_display_input: Entity<InputState>,
+    new_member_rank_input: Entity<InputState>,
+    creating_member: bool,
+    created_member: Option<CreatedMemberResponse>,
+    create_member_feedback: Option<(String, bool)>,
     member_search_input: Entity<InputState>,
     selected_color: Option<String>,
     selected_icon: Option<String>,
@@ -111,6 +118,13 @@ impl Moderation {
             InputState::new(window, cx)
                 .placeholder("Rechercher une icône Lucide (ex. megaphone, bell, rocket, alert)…")
         });
+        let new_member_handle_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Ex. NovaPilot (sans espaces)"));
+        let new_member_display_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Nom affiché (optionnel, défaut = handle)")
+        });
+        let new_member_rank_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Ex. Recrue, Pilote (optionnel)"));
         let member_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filtrer un membre…"));
 
@@ -127,6 +141,22 @@ impl Moderation {
                     cx.notify();
                 }
             }));
+        }
+        for input in [
+            &new_member_handle_input,
+            &new_member_display_input,
+            &new_member_rank_input,
+        ] {
+            subscriptions.push(
+                cx.subscribe_in(input, window, |this, _, event, window, cx| match event {
+                    InputEvent::Change => {
+                        this.create_member_feedback = None;
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => this.create_member(window, cx),
+                    _ => {}
+                }),
+            );
         }
         subscriptions.push(cx.subscribe(&color_hex_input, |this, input, event, cx| {
             if matches!(event, InputEvent::Change) {
@@ -149,6 +179,12 @@ impl Moderation {
             body_input,
             color_hex_input,
             icon_search_input,
+            new_member_handle_input,
+            new_member_display_input,
+            new_member_rank_input,
+            creating_member: false,
+            created_member: None,
+            create_member_feedback: None,
             member_search_input,
             selected_color: None,
             selected_icon: Some("megaphone".into()),
@@ -353,6 +389,94 @@ impl Moderation {
                     }
                     Err(error) => {
                         this.notify_feedback = Some((error.message(), true));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn create_member(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.creating_member {
+            return;
+        }
+        let handle = self
+            .new_member_handle_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        if handle.is_empty() {
+            self.create_member_feedback = Some((
+                "Saisis le handle Star Citizen du nouveau membre.".into(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        if handle.chars().any(char::is_whitespace) {
+            self.create_member_feedback =
+                Some(("Le handle ne doit pas contenir d’espaces.".into(), true));
+            cx.notify();
+            return;
+        }
+        let display_name = self
+            .new_member_display_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let rank = self
+            .new_member_rank_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+
+        self.creating_member = true;
+        self.create_member_feedback = None;
+        let api = self.api.clone();
+        let task = cx.background_spawn(async move {
+            api.create_member(
+                &handle,
+                (!display_name.is_empty()).then_some(display_name.as_str()),
+                (!rank.is_empty()).then_some(rank.as_str()),
+            )
+        });
+        let window_handle = window.window_handle();
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |this, cx| {
+                this.creating_member = false;
+                match result {
+                    Ok(created) => {
+                        let summary = format!(
+                            "Membre {} (@{}) créé. Copie son jeton maintenant pour le lui transmettre.",
+                            created.member.display_name, created.member.handle
+                        );
+                        this.data.update(cx, |data, cx| {
+                            data.apply_member_role(created.member.clone(), cx)
+                        });
+                        this.created_member = Some(created);
+                        this.create_member_feedback = Some((summary, false));
+                        let _ = window_handle.update(cx, |_, window, cx| {
+                            this.new_member_handle_input
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                            this.new_member_display_input
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                            this.new_member_rank_input
+                                .update(cx, |input, cx| input.set_value("", window, cx));
+                        });
+                    }
+                    Err(ApiError::InvalidToken) => {
+                        if let Some(account) = this.account.upgrade() {
+                            account.update(cx, |account, cx| account.reject_token(&this.api, cx));
+                        }
+                    }
+                    Err(error) => {
+                        this.create_member_feedback = Some((error.message(), true));
                     }
                 }
                 cx.notify();
@@ -859,6 +983,194 @@ impl Moderation {
             )
     }
 
+    fn render_member_creator(&self, cx: &mut Context<Self>) -> Div {
+        let endpoint = self
+            .account
+            .upgrade()
+            .map(|a| a.read(cx).endpoint().to_owned())
+            .unwrap_or_default();
+
+        card()
+            .child(heading("Créer un membre"))
+            .child(muted(
+                "Ajoute un nouveau membre à la corporation et génère son jeton personnel de connexion.",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(200.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(rgb(HEADING))
+                                    .child("Handle Star Citizen"),
+                            )
+                            .child(
+                                Input::new(&self.new_member_handle_input)
+                                    .disabled(self.creating_member),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(200.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_sm().text_color(rgb(HEADING)).child("Nom affiché"))
+                            .child(
+                                Input::new(&self.new_member_display_input)
+                                    .disabled(self.creating_member),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(180.))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_sm().text_color(rgb(HEADING)).child("Rang affiché"))
+                            .child(
+                                Input::new(&self.new_member_rank_input)
+                                    .disabled(self.creating_member),
+                            ),
+                    ),
+            )
+            .child(
+                div().flex().child(
+                    Button::new("mod-create-member")
+                        .primary()
+                        .label(if self.creating_member {
+                            "Création en cours…"
+                        } else {
+                            "Créer le membre et générer son jeton"
+                        })
+                        .disabled(self.creating_member)
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.create_member(window, cx);
+                        })),
+                ),
+            )
+            .children(self.create_member_feedback.iter().map(|(msg, is_error)| {
+                status_banner("mod-create-member-feedback", msg, *is_error)
+            }))
+            .when_some(self.created_member.clone(), |card, created| {
+                let token_only = created.token.clone();
+                let invite_bundle = if endpoint.is_empty() {
+                    created.token.clone()
+                } else {
+                    format!(
+                        "Serveur Corpo Manager : {endpoint}\nJeton membre ({}) : {}",
+                        created.member.handle, created.token
+                    )
+                };
+                card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_3()
+                        .rounded(px(10.))
+                        .bg(rgb(0x0d1520))
+                        .border_1()
+                        .border_color(rgb(0x3ddc97))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(HEADING))
+                                        .child(format!(
+                                            "Jeton généré pour {} (@{})",
+                                            created.member.display_name, created.member.handle
+                                        )),
+                                )
+                                .child(
+                                    Button::new("mod-clear-created-token")
+                                        .ghost()
+                                        .small()
+                                        .label("Masquer")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.created_member = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(8.))
+                                .bg(rgb(0x090f18))
+                                .border_1()
+                                .border_color(rgba(BORDER))
+                                .font_family("Consolas")
+                                .text_xs()
+                                .text_color(rgb(0x9ef0d1))
+                                .child(created.token),
+                        )
+                        .child(muted(
+                            "Par sécurité, ce jeton n’est affiché qu’une seule fois et n’est pas conservé en clair sur le serveur.",
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    Button::new("mod-copy-token")
+                                        .primary()
+                                        .small()
+                                        .label("Copier le jeton")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                token_only.clone(),
+                                            ));
+                                            this.create_member_feedback = Some((
+                                                "Jeton copié dans le presse-papiers.".into(),
+                                                false,
+                                            ));
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(!endpoint.is_empty(), |row| {
+                                    row.child(
+                                        Button::new("mod-copy-invite")
+                                            .ghost()
+                                            .small()
+                                            .label("Copier URL + jeton")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    invite_bundle.clone(),
+                                                ));
+                                                this.create_member_feedback = Some((
+                                                    "URL du serveur et jeton copiés dans le presse-papiers."
+                                                        .into(),
+                                                    false,
+                                                ));
+                                                cx.notify();
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+            })
+    }
+
     fn render_role_manager(&self, members: &[Member], cx: &mut Context<Self>) -> Div {
         let query = self
             .member_search_input
@@ -1047,6 +1359,7 @@ impl Render for Moderation {
             .gap_3()
             .overflow_y_scroll()
             .child(self.render_notification_composer(author, &members, cx))
+            .child(self.render_member_creator(cx))
             .when(role.is_admin(), |col| {
                 col.child(self.render_role_manager(&members, cx))
             })

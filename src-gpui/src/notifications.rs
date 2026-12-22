@@ -222,6 +222,12 @@ pub fn default_notification_types() -> Vec<NotificationTypeDef> {
             default_enabled: true,
         },
         NotificationTypeDef {
+            id: "tricount_settlement".into(),
+            label: "Tricount (règlements reçus)".into(),
+            description: "Quand un membre confirme avoir reçu ton règlement Tricount.".into(),
+            default_enabled: true,
+        },
+        NotificationTypeDef {
             id: "blueprint_acquired".into(),
             label: "Acquisition d’un blueprint".into(),
             description: "Quand tu acquiers un nouveau blueprint détecté en jeu.".into(),
@@ -398,6 +404,14 @@ pub(crate) enum ServerPush {
     Hello {
         #[serde(default)]
         types: Vec<NotificationTypeDef>,
+    },
+    Invalidate {
+        #[serde(default)]
+        resources: Vec<String>,
+        #[serde(default)]
+        actor_id: Option<String>,
+        #[serde(default)]
+        operation_id: Option<String>,
     },
     Notification(NotificationEvent),
     #[serde(other)]
@@ -2172,5 +2186,25 @@ mod tests {
             .await
             .unwrap();
         });
+    }
+
+    #[test]
+    fn websocket_decodes_invalidation_push_frames() {
+        let parsed: ServerPush = serde_json::from_str(
+            r#"{"type":"invalidate","resources":["operation_messages","expenses"],"actor_id":"m_1","operation_id":"op_42"}"#,
+        )
+        .unwrap();
+        match parsed {
+            ServerPush::Invalidate {
+                resources,
+                actor_id,
+                operation_id,
+            } => {
+                assert_eq!(resources, vec!["operation_messages", "expenses"]);
+                assert_eq!(actor_id.as_deref(), Some("m_1"));
+                assert_eq!(operation_id.as_deref(), Some("op_42"));
+            }
+            _ => panic!("expected ServerPush::Invalidate"),
+        }
     }
 }

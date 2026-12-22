@@ -3,7 +3,11 @@ import { createCorpoApp, type AppOptions } from "../src/app";
 import { memberTokenHash } from "../src/auth";
 import type { SqlCursor, SqlRow, SqlRunner, SqlValue } from "../src/db/helpers";
 import { applyMigrations } from "../src/db/schema";
-import type { NotificationEvent, NotificationTargets } from "../src/domain/notifications";
+import type {
+  NotificationEvent,
+  NotificationTargets,
+  SyncInvalidation,
+} from "../src/domain/notifications";
 
 export const ADMIN_KEY = "test-admin-key-0123456789abcdef0123456789abcdef";
 export const TOKEN_ADA = "ada-member-token-0123456789abcdef0123456789abcdef";
@@ -65,6 +69,7 @@ export interface TestHarness {
   runner: SqlRunner;
   app: ReturnType<typeof createCorpoApp>;
   notifications: EmittedNotification[];
+  invalidations: SyncInvalidation[];
   request: (
     method: string,
     path: string,
@@ -76,12 +81,16 @@ export interface TestHarness {
 export function createTestHarness(appOptions: Partial<AppOptions> = {}): TestHarness {
   const { db, runner } = createSqliteRunner();
   const notifications: EmittedNotification[] = [];
+  const invalidations: SyncInvalidation[] = [];
   let ticketCounter = 0;
   const app = createCorpoApp(runner, {
     adminApiKey: ADMIN_KEY,
     notify: (targets, event) => {
       notifications.push({ targets, event });
       return Array.isArray(targets) ? targets.length : 1;
+    },
+    onInvalidate: (event) => {
+      invalidations.push(event);
     },
     issueWsTicket: (memberId) => `ticket_${++ticketCounter}_${memberId}`,
     ...appOptions,
@@ -125,5 +134,5 @@ export function createTestHarness(appOptions: Partial<AppOptions> = {}): TestHar
     return { status: res.status, json, headers: res.headers };
   };
 
-  return { db, runner, app, notifications, request, seedTokens };
+  return { db, runner, app, notifications, invalidations, request, seedTokens };
 }

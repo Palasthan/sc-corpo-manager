@@ -1,6 +1,6 @@
 import type { PublicMember } from "./members";
 import type { DbContext } from "../db/helpers";
-import { notFound, unprocessable } from "../errors";
+import { forbidden, notFound, unprocessable } from "../errors";
 import { isGenericId } from "./text";
 
 export type RefineryStatus = "running" | "done";
@@ -58,6 +58,13 @@ function rowToJob(row: RefineryRow): RefineryJob {
   return job;
 }
 
+function canManageRefineryJob(member: PublicMember, row: RefineryRow): boolean {
+  if (member.role === "admin" || member.role === "moderator") {
+    return true;
+  }
+  return row.owner_id !== null && row.owner_id === member.id;
+}
+
 export function listRefineryJobs(db: DbContext): RefineryJob[] {
   return db.all<RefineryRow>(`SELECT r.*, m.handle AS current_owner FROM refinery_jobs r
     LEFT JOIN members m ON m.id = r.owner_id`).map(rowToJob);
@@ -76,6 +83,9 @@ export function createRefineryJob(
   return db.transaction(() => {
     const existing = db.one<RefineryRow>("SELECT * FROM refinery_jobs WHERE id = ?", id);
     if (existing) {
+      if (existing.owner_id !== member.id) {
+        throw forbidden("Cet identifiant de dépôt appartient à un autre membre.");
+      }
       return { created: false, job: rowToJob(existing) };
     }
 
@@ -125,6 +135,7 @@ export function createRefineryJob(
 
 export function updateRefineryStatus(
   db: DbContext,
+  member: PublicMember,
   id: string,
   status: unknown
 ): RefineryJob {
@@ -137,14 +148,24 @@ export function updateRefineryStatus(
     if (!existing) {
       throw notFound("Dépôt de fonderie introuvable.");
     }
+    if (!canManageRefineryJob(member, existing)) {
+      throw forbidden("Seul le propriétaire de ce dépôt ou un modérateur peut modifier son statut.");
+    }
     db.run("UPDATE refinery_jobs SET status = ? WHERE id = ?", status, id);
     return rowToJob({ ...existing, status });
   });
 }
 
-export function deleteRefineryJob(db: DbContext, id: string): void {
+export function deleteRefineryJob(db: DbContext, member: PublicMember, id: string): void {
   if (!isGenericId(id)) {
     throw unprocessable("Identifiant invalide.");
   }
-  db.run("DELETE FROM refinery_jobs WHERE id = ?", id);
+  db.transaction(() => {
+    const existing = db.one<RefineryRow>("SELECT * FROM refinery_jobs WHERE id = ?", id);
+    if (!existing) return;
+    if (!canManageRefineryJob(member, existing)) {
+      throw forbidden("Seul le propriétaire de ce dépôt ou un modérateur peut supprimer ce dépôt.");
+    }
+    db.run("DELETE FROM refinery_jobs WHERE id = ?", id);
+  });
 }

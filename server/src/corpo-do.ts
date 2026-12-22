@@ -1,6 +1,10 @@
 import { RECEIPT_TTL_MS } from "./domain/player-alerts";
 import { DurableObject } from "cloudflare:workers";
-import { PresenceSockets, type SocketIdentity } from "./domain/presence-sockets";
+import {
+  PresenceSockets,
+  WsTicketStore,
+  canReceive,
+} from "./domain/presence-sockets";
 import { DbContext } from "./db/helpers";
 import { createCorpoApp } from "./app";
 import type { SqlCursor, SqlRow, SqlRunner, SqlValue } from "./db/helpers";
@@ -13,12 +17,11 @@ import {
 } from "./domain/notifications";
 import type { Env } from "./index";
 
-const WS_TICKET_TTL_MS = 30_000;
-
 export class CorpoDatabase extends DurableObject<Env> {
+  private readonly db: DbContext;
   private readonly app: ReturnType<typeof createCorpoApp>;
   private readonly presence: PresenceSockets;
-  private readonly wsTickets = new Map<string, SocketIdentity & { expiresAt: number }>();
+  private readonly wsTickets = new WsTicketStore();
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -32,8 +35,9 @@ export class CorpoDatabase extends DurableObject<Env> {
     });
     // Handle keepalive pings without waking the hibernated Durable Object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+    this.db = new DbContext(runner);
     this.presence = new PresenceSockets(
-      new DbContext(runner), () => ctx.getWebSockets("presence-v2"),
+      this.db, () => ctx.getWebSockets("presence-v2"),
       (targets, event) => this.broadcastNotification(targets, event)
     );
     this.app = createCorpoApp(runner, {
@@ -41,7 +45,7 @@ export class CorpoDatabase extends DurableObject<Env> {
       notify: (targets, event) => this.broadcastNotification(targets, event),
       issueWsTicket: (memberId, tokenHash) => this.issueWsTicket(memberId, tokenHash),
       onPosition: position => this.presence.publish(position),
-      onDirectoryChange: () => this.presence.directoryChanged(),
+      onDirectoryChange: () => this.handleDirectoryChange(),
       onInvalidate: (event) => this.broadcastInvalidation(event),
     });
   }
@@ -75,15 +79,12 @@ export class CorpoDatabase extends DurableObject<Env> {
   }
 
   private issueWsTicket(memberId: string, tokenHash: string): string {
-    const now = Date.now();
-    for (const [key, entry] of this.wsTickets) {
-      if (entry.expiresAt <= now) this.wsTickets.delete(key);
-    }
-    const bytes = new Uint8Array(24);
-    crypto.getRandomValues(bytes);
-    const ticket = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
-    this.wsTickets.set(ticket, { memberId, tokenHash, expiresAt: now + WS_TICKET_TTL_MS });
-    return ticket;
+    return this.wsTickets.issue(memberId, tokenHash);
+  }
+
+  private handleDirectoryChange(): void {
+    this.wsTickets.pruneRevoked(this.db);
+    this.presence.directoryChanged(this.ctx.getWebSockets());
   }
 
   private handleWebSocketUpgrade(request: Request, url: URL): Response {
@@ -97,9 +98,8 @@ export class CorpoDatabase extends DurableObject<Env> {
     }
 
     const ticket = url.searchParams.get("ticket") ?? "";
-    const entry = this.wsTickets.get(ticket);
-    if (!entry || entry.expiresAt <= Date.now()) {
-      this.wsTickets.delete(ticket);
+    const entry = this.wsTickets.consumeValid(this.db, ticket);
+    if (!entry) {
       return new Response(
         JSON.stringify({
           error: { code: "invalid_token", message: "Ticket WebSocket invalide ou expiré." },
@@ -107,7 +107,6 @@ export class CorpoDatabase extends DurableObject<Env> {
         { status: 401, headers: { "Content-Type": "application/json" } }
       );
     }
-    this.wsTickets.delete(ticket);
 
     const pair = new WebSocketPair();
     const [client, server] = Object.values(pair);
@@ -120,7 +119,7 @@ export class CorpoDatabase extends DurableObject<Env> {
     } catch {
       // Ignore immediate disconnect.
     }
-    if (presence) this.presence.connect(server, { memberId: entry.memberId, tokenHash: entry.tokenHash });
+    this.presence.connect(server, entry, presence);
     return new Response(null, { status: 101, webSocket: client });
   }
 
@@ -157,6 +156,7 @@ export class CorpoDatabase extends DurableObject<Env> {
     const payload = JSON.stringify(event);
     let delivered = 0;
     for (const ws of sockets) {
+      if (!canReceive(ws)) continue;
       try {
         ws.send(payload);
         delivered++;
@@ -172,6 +172,7 @@ export class CorpoDatabase extends DurableObject<Env> {
     if (!sockets.length) return;
     const payload = JSON.stringify({ type: "invalidate", ...event });
     for (const ws of sockets) {
+      if (!canReceive(ws)) continue;
       try {
         ws.send(payload);
       } catch {

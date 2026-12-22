@@ -677,13 +677,13 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
   app.patch("/v1/refinery/:id/status", async (c) => {
     const body = await readJsonObject(c);
     const actor = c.get("member");
-    const updated = updateRefineryStatus(c.get("db"), c.req.param("id"), body.status);
+    const updated = updateRefineryStatus(c.get("db"), actor, c.req.param("id"), body.status);
     invalidate(["refinery"], actor.id);
     return c.json(updated);
   });
   app.delete("/v1/refinery/:id", (c) => {
     const actor = c.get("member");
-    deleteRefineryJob(c.get("db"), c.req.param("id"));
+    deleteRefineryJob(c.get("db"), actor, c.req.param("id"));
     invalidate(["refinery"], actor.id);
     return c.body(null, 204);
   });
@@ -801,7 +801,7 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
   });
   app.delete("/v1/salvage/:id", (c) => {
     const actor = c.get("member");
-    deleteSalvageSession(c.get("db"), c.req.param("id"));
+    deleteSalvageSession(c.get("db"), actor, c.req.param("id"));
     invalidate(["salvage"], actor.id);
     return c.body(null, 204);
   });

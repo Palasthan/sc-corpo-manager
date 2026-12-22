@@ -1,10 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { createTestHarness, TOKEN_ADA, TOKEN_LIN, TOKEN_SOL } from "./helpers";
+import { ADMIN_KEY, createTestHarness, TOKEN_ADA, TOKEN_LIN, TOKEN_SOL } from "./helpers";
 
 describe("Salvage & refinery", () => {
-  it("refinery creation is idempotent and status update cannot recreate a deleted job", async () => {
+  it("refinery creation is idempotent, enforces ownership and moderator access, and status update cannot recreate a deleted job", async () => {
     const h = createTestHarness();
-    h.seedTokens([{ token: TOKEN_ADA, handle: "Ada" }]);
+    h.seedTokens([
+      { token: TOKEN_ADA, handle: "Ada" },
+      { token: TOKEN_LIN, handle: "Lin" },
+      { token: TOKEN_SOL, handle: "Sol" },
+    ]);
+    await h.request("PATCH", "/v1/admin/members/Sol/role", {
+      token: ADMIN_KEY,
+      body: { role: "moderator" },
+    });
 
     const job = {
       id: "ref_1",
@@ -29,12 +37,36 @@ describe("Salvage & refinery", () => {
     expect(c2.status).toBe(200);
     expect(c2.json.scu).toBe(12.5);
 
-    const done = await h.request("PATCH", "/v1/refinery/ref_1/status", {
-      token: TOKEN_ADA,
+    // Another regular member (Lin) cannot hijack ID, toggle status, or delete Ada's job
+    expect((await h.request("POST", "/v1/refinery", { token: TOKEN_LIN, body: job })).status).toBe(
+      403
+    );
+    expect(
+      (
+        await h.request("PATCH", "/v1/refinery/ref_1/status", {
+          token: TOKEN_LIN,
+          body: { status: "done" },
+        })
+      ).status
+    ).toBe(403);
+    expect((await h.request("DELETE", "/v1/refinery/ref_1", { token: TOKEN_LIN })).status).toBe(
+      403
+    );
+
+    // Moderator (Sol) can manage status of Ada's job
+    const modDone = await h.request("PATCH", "/v1/refinery/ref_1/status", {
+      token: TOKEN_SOL,
       body: { status: "done" },
     });
+    expect(modDone.status).toBe(200);
+    expect(modDone.json.status).toBe("done");
+
+    const done = await h.request("PATCH", "/v1/refinery/ref_1/status", {
+      token: TOKEN_ADA,
+      body: { status: "running" },
+    });
     expect(done.status).toBe(200);
-    expect(done.json.status).toBe("done");
+    expect(done.json.status).toBe("running");
     expect(done.json.scu).toBe(12.5);
 
     expect((await h.request("DELETE", "/v1/refinery/ref_1", { token: TOKEN_ADA })).status).toBe(204);
@@ -46,6 +78,53 @@ describe("Salvage & refinery", () => {
         })
       ).status
     ).toBe(404);
+
+    // Moderator can also delete another member's job
+    const c3 = await h.request("POST", "/v1/refinery", {
+      token: TOKEN_ADA,
+      body: { ...job, id: "ref_2" },
+    });
+    expect(c3.status).toBe(201);
+    expect((await h.request("DELETE", "/v1/refinery/ref_2", { token: TOKEN_SOL })).status).toBe(204);
+  });
+
+  it("keeps historical deposits without an owner ID under moderation even for a namesake", async () => {
+    const h = createTestHarness();
+    h.seedTokens([{ token: TOKEN_ADA, handle: "Ada" }, { token: TOKEN_LIN, handle: "Lin" }]);
+    h.db.exec(`INSERT INTO refinery_jobs
+      (id, ore_uuid, ore_name, refined_name, scu, deposited_at, min_per_scu, yield_pct, status, owner)
+      VALUES ('old_job','gold','Gold','Gold',1,'2026-01-01',5,80,'running','Ada')`);
+    const path = "/v1/refinery/old_job";
+    expect((await h.request("DELETE", path, { token: TOKEN_ADA })).status).toBe(403);
+    await h.request("PATCH", "/v1/admin/members/Lin/role", { token: ADMIN_KEY, body: { role: "admin" } });
+    const update = await h.request("PATCH", path + "/status", { token: TOKEN_LIN, body: { status: "done" } });
+    expect(update.status).toBe(200);
+    expect(update.json).toMatchObject({ status: "done", owner_id: null });
+    expect((await h.request("DELETE", path, { token: TOKEN_LIN })).status).toBe(204);
+    expect((await h.request("DELETE", path, { token: TOKEN_LIN })).status).toBe(204);
+  });
+
+  it("allows moderation to close without joining the crew or changing its gain", async () => {
+    const h = createTestHarness();
+    h.seedTokens([{ token: TOKEN_ADA, handle: "Ada" }, { token: TOKEN_LIN, handle: "Lin" }]);
+    await h.request("PATCH", "/v1/admin/members/Lin/role", { token: ADMIN_KEY, body: { role: "moderator" } });
+    const ada = (await h.request("GET", "/v1/me", {token:TOKEN_ADA})).json;
+    const lin = (await h.request("GET", "/v1/me", {token:TOKEN_LIN})).json;
+    const created = await h.request("POST", "/v1/salvage", {
+      token: TOKEN_ADA, body: { id: "sv_mod", crew: ["Ada"], rmc_scu: 2, price_rmc: 250 }
+    });
+    const close = (sellerId: string) => h.request("POST", "/v1/salvage/sv_mod/close", {
+      token: TOKEN_LIN, body: { revision: created.json.revision, sellerId }
+    });
+    expect((await close(lin.id)).status).toBe(422);
+    const count = h.notifications.length;
+    expect((await close(ada.id)).json).toMatchObject({ closed_by: lin.id, seller: "Ada" });
+    expect((await close(ada.id)).status).toBe(200);
+    expect(h.notifications.slice(count).map(n => n.targets)).toEqual([[ada.id]]);
+    const ledger = await h.request("GET", "/v1/expenses", { token: TOKEN_ADA });
+    expect(ledger.json.entries).toEqual([
+      expect.objectContaining({ amount: 500, payer_id: ada.id, participant_ids: [ada.id] })
+    ]);
   });
 
   it("salvage retains created_at, enforces crew restrictions, and closes atomically into Tricount", async () => {
@@ -78,7 +157,7 @@ describe("Salvage & refinery", () => {
     expect(create.json.status).toBe("En vol");
     expect(create.json.revision).toMatch(/^[a-f0-9]{64}$/);
 
-    // Non-crew Sol cannot change crew or status
+    // Non-crew Sol cannot change crew, status, cargo/prices, close, or delete the session
     expect(
       (
         await h.request("PATCH", "/v1/salvage/sv_1", {
@@ -87,6 +166,47 @@ describe("Salvage & refinery", () => {
         })
       ).status
     ).toBe(403);
+    expect(
+      (
+        await h.request("PATCH", "/v1/salvage/sv_1", {
+          token: TOKEN_SOL,
+          body: { rmc_scu: 999, costs: 0 },
+        })
+      ).status
+    ).toBe(403);
+    expect(
+      (
+        await h.request("POST", "/v1/salvage/sv_1/close", {
+          token: TOKEN_SOL,
+          body: { revision: create.json.revision, sellerId: ada.id },
+        })
+      ).status
+    ).toBe(403);
+    expect((await h.request("DELETE", "/v1/salvage/sv_1", { token: TOKEN_SOL })).status).toBe(403);
+
+    // Promote Lin to moderator: Lin can edit and delete another crew's open session
+    await h.request("PATCH", "/v1/admin/members/Lin/role", {
+      token: ADMIN_KEY,
+      body: { role: "moderator" },
+    });
+    const modPatch = await h.request("PATCH", "/v1/salvage/sv_1", {
+      token: TOKEN_LIN,
+      body: { costs: 200 },
+    });
+    expect(modPatch.status).toBe(200);
+
+    const openForDelete = await h.request("POST", "/v1/salvage", {
+      token: TOKEN_ADA,
+      body: {
+        id: "sv_del",
+        date: "2026-12-11",
+        crew: ["Ada"],
+        crew_ids: { Ada: ada.id },
+      },
+    });
+    expect(openForDelete.status).toBe(201);
+    expect((await h.request("DELETE", "/v1/salvage/sv_del", { token: TOKEN_SOL })).status).toBe(403);
+    expect((await h.request("DELETE", "/v1/salvage/sv_del", { token: TOKEN_LIN })).status).toBe(204);
 
     // Ada updates status & attempts changing created_at -> created_at is preserved
     const updated = await h.request("PATCH", "/v1/salvage/sv_1", {

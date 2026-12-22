@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::{
-    backend::{ApiError, Authenticated},
+    backend::{ApiError, Authenticated, Member},
     corporation::{french_collator, parse_time},
     expense_queue::PendingEntry,
     wiki,
@@ -46,6 +46,15 @@ impl PendingEntry for RefineryJob {
 }
 
 impl RefineryJob {
+    pub fn confirmed_in(&self, jobs: &[Self], member_id: &str) -> bool {
+        jobs.iter()
+            .any(|job| job.id == self.id && job.owner_id.as_deref() == Some(member_id))
+    }
+
+    pub fn can_manage(&self, actor: &Member) -> bool {
+        actor.role.can_moderate() || self.owner_id.as_deref() == Some(&actor.id)
+    }
+
     pub fn deposit(&self) -> Option<Timestamp> {
         parse_time(&self.deposited_at)
     }
@@ -182,14 +191,38 @@ mod tests {
     use super::*;
     use crate::backend::tests::{MockResponse, fixture};
 
-    #[test]
-    fn refinery_keeps_the_original_deposit_and_retries_creation_with_the_same_id() {
-        let record = json!({
+    fn deposit_record() -> serde_json::Value {
+        json!({
             "id": "ref_gold", "ore_uuid": "gold", "ore_name": "Gold (Ore)", "refined_name": "Gold",
             "scu": 12.5, "deposited_at": "2026-11-30T10:00:00Z", "min_per_scu": 5.0,
             "yield_pct": 80.0, "location": "ARC-L1", "status": "running",
             "created_at": "2026-11-30T10:00:00Z"
-        });
+        })
+    }
+
+    #[test]
+    fn refinery_moderation_does_not_confirm_a_draft_with_another_owner() {
+        let draft: RefineryJob = serde_json::from_value(deposit_record()).unwrap();
+        let mut job = draft.clone();
+        let mut actor: Member = serde_json::from_value(json!({
+            "id": "pilot", "handle": "Ada", "display_name": "Ada"
+        }))
+        .unwrap();
+        assert!(!job.can_manage(&actor));
+        job.owner_id = Some("other".into());
+        assert!(!job.can_manage(&actor));
+        actor.role = crate::backend::MemberRole::Moderator;
+        assert!(job.can_manage(&actor));
+        assert!(!draft.confirmed_in(std::slice::from_ref(&job), &actor.id));
+        actor.role = crate::backend::MemberRole::Member;
+        job.owner_id = Some(actor.id.clone());
+        assert!(job.can_manage(&actor));
+        assert!(draft.confirmed_in(&[job], &actor.id));
+    }
+
+    #[test]
+    fn refinery_keeps_the_original_deposit_and_retries_creation_with_the_same_id() {
+        let record = deposit_record();
         let job: RefineryJob = serde_json::from_value(record.clone()).unwrap();
         assert_eq!(job.end().unwrap().to_string(), "2026-11-30T11:02:30Z");
         assert_eq!(job.output(), 10.0);

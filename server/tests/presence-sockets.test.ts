@@ -4,7 +4,12 @@ import { expect, it } from "vitest";
 import { memberTokenHash } from "../src/auth";
 import { DbContext } from "../src/db/helpers";
 import { resolveMemberByHandle } from "../src/domain/members";
-import { PresenceSockets } from "../src/domain/presence-sockets";
+import {
+  PresenceSockets,
+  WsTicketStore,
+  canReceive,
+  revokeUnauthorizedSockets,
+} from "../src/domain/presence-sockets";
 import { createTestHarness, TOKEN_ADA, TOKEN_LIN } from "./helpers";
 
 class Peer {
@@ -214,4 +219,80 @@ it("broadcasts both consecutive events and ignores retries made after a wake", (
     }));
   }
   expect(h.notifications.map(n => n.event.category)).toEqual(["member_incapacitated", "member_dead"]);
+});
+
+it("keeps notification-only sockets read-only after hibernation", () => {
+  const { h, wake, hub, ada, lin } = setup();
+  const peer = new Peer();
+  hub.connect(peer, { memberId: ada.id, tokenHash: memberTokenHash(TOKEN_ADA) }, false);
+  expect(canReceive(peer)).toBe(true);
+  const resumed = wake();
+  resumed.message(peer, JSON.stringify({
+    type: "presence", request_id: "1", location_name: "Orison",
+  }));
+  resumed.message(peer, JSON.stringify({
+    type: "death", request_id: "2", occurred_at: new Date().toISOString(), telemetry: true,
+  }));
+  expect(peer.inbox).toEqual([]);
+  expect(lin.peer.inbox).toHaveLength(1);
+  expect(h.notifications).toEqual([]);
+  expect(h.db.prepare("SELECT COUNT(*) AS n FROM member_presence_v2").get()?.n).toBe(0);
+});
+
+it("reconnects notification sockets from before identities were attached", () => {
+  const peer = new Peer();
+  expect(canReceive(peer)).toBe(false);
+  expect(peer.readyState).toBe(3);
+});
+
+it("rejects expired, reused and mismatched tickets", () => {
+  const { h, ada, lin } = setup();
+  const db = new DbContext(h.runner);
+  const tickets = new WsTicketStore(100);
+  const hash = memberTokenHash(TOKEN_ADA);
+  const expired = tickets.issue(ada.id, hash, 0);
+  expect(tickets.consumeValid(db, expired, 100)).toBeNull();
+  expect(tickets.consumeValid(db, tickets.issue(lin.id, hash, 100), 101)).toBeNull();
+  const valid = tickets.issue(ada.id, hash, 200);
+  expect(tickets.consumeValid(db, valid, 201)?.memberId).toBe(ada.id);
+  expect(tickets.consumeValid(db, valid, 202)).toBeNull();
+});
+
+it("rejects revoked WS tickets before upgrade and disconnects non-presence sockets on revocation", () => {
+  const { h, ada, lin } = setup();
+  const db = new DbContext(h.runner);
+  const tickets = new WsTicketStore();
+
+  const adaTicket = tickets.issue(ada.id, memberTokenHash(TOKEN_ADA));
+  const linTicket = tickets.issue(lin.id, memberTokenHash(TOKEN_LIN));
+
+  // Non-presence notification socket (not tagged presence-v2) still carries SocketIdentity attachment
+  const adaNotifyOnly = new Peer();
+  adaNotifyOnly.serializeAttachment({ memberId: ada.id, tokenHash: memberTokenHash(TOKEN_ADA) });
+  const linNotifyOnly = new Peer();
+  linNotifyOnly.serializeAttachment({ memberId: lin.id, tokenHash: memberTokenHash(TOKEN_LIN) });
+
+  // Revoke Ada's token
+  h.runner.exec(
+    "UPDATE member_tokens SET revoked_at = 'revoked' WHERE member_id = ?",
+    ada.id
+  );
+
+  // Consuming Ada's previously issued ticket fails before any WebSocket upgrade
+  expect(tickets.consumeValid(db, adaTicket)).toBeNull();
+
+  // Re-issue a ticket to verify pruneRevoked removes revoked tickets while keeping valid ones
+  const adaTicket2 = tickets.issue(ada.id, memberTokenHash(TOKEN_ADA));
+  tickets.pruneRevoked(db);
+  expect(tickets.consumeValid(db, adaTicket2)).toBeNull();
+  expect(tickets.consumeValid(db, linTicket)).toEqual({
+    memberId: lin.id,
+    tokenHash: memberTokenHash(TOKEN_LIN),
+  });
+
+  // Revoking unauthorized sockets closes non-presence sockets too and clears their attachment
+  expect(revokeUnauthorizedSockets(db, [adaNotifyOnly, linNotifyOnly])).toBe(1);
+  expect(adaNotifyOnly.readyState).toBe(3);
+  expect(adaNotifyOnly.deserializeAttachment()).toBeNull();
+  expect(linNotifyOnly.readyState).toBe(1);
 });

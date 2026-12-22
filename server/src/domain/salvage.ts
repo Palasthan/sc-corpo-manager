@@ -186,6 +186,14 @@ function validateCrewIdsMapping(
   return Object.fromEntries(result);
 }
 
+function canManageSalvage(member: PublicMember, crew: ResolvedCrewMember[]): boolean {
+  return (
+    member.role === "admin" ||
+    member.role === "moderator" ||
+    crew.some((person) => person.member && person.id === member.id)
+  );
+}
+
 export function listSalvageSessions(db: DbContext): SalvageSession[] {
   return db.all<SalvageRow>("SELECT * FROM salvage_sessions").map(rowToSession);
 }
@@ -304,25 +312,13 @@ export function patchSalvageSession(
     }
 
     const members = listMembers(db);
-    const sortEntries = (value: Record<string, string>) =>
-      JSON.stringify(Object.entries(value).sort());
-    const nextCrewIds = validateCrewIdsMapping(nextCrew, body.crew_ids, oldCrewIds, members);
-
-    const crewChanged =
-      JSON.stringify(nextCrew) !== JSON.stringify(oldCrew) ||
-      sortEntries(nextCrewIds) !== sortEntries(oldCrewIds);
-    const statusChanged = nextStatus !== normalizeSalvageStatus(previous.status);
-
-    if (
-      (crewChanged || statusChanged) &&
-      !resolveCrew(oldCrew, oldCrewIds, members).some(
-        (person) => person.member && person.id === member.id
-      )
-    ) {
+    if (!canManageSalvage(member, resolveCrew(oldCrew, oldCrewIds, members))) {
       throw forbidden(
-        "Seul un membre de cet équipage peut modifier sa composition ou son statut."
+        "Seul un membre de cet équipage ou un modérateur peut modifier cette session."
       );
     }
+
+    const nextCrewIds = validateCrewIdsMapping(nextCrew, body.crew_ids, oldCrewIds, members);
 
     const updated: SalvageRow = {
       ...previous,
@@ -391,8 +387,10 @@ export function closeSalvageSession(
     const participants = resolveCrew(oldCrew, oldCrewIds, members);
     const crew = [...new Map(participants.map((p) => [p.id, p])).values()];
 
-    if (!crew.some((person) => person.member && person.id === member.id)) {
-      throw forbidden("Seul un membre de cet équipage peut clôturer la session.");
+    if (!canManageSalvage(member, crew)) {
+      throw forbidden(
+        "Seul un membre de cet équipage ou un modérateur peut clôturer la session."
+      );
     }
 
     if (previous.status === SALVAGE_CLOSED) {
@@ -510,7 +508,7 @@ export function closeSalvageSession(
   });
 }
 
-export function deleteSalvageSession(db: DbContext, id: string): void {
+export function deleteSalvageSession(db: DbContext, member: PublicMember, id: string): void {
   if (!isGenericId(id)) {
     throw unprocessable("Identifiant invalide.");
   }
@@ -520,6 +518,13 @@ export function deleteSalvageSession(db: DbContext, id: string): void {
     if (!previous) return;
     if (previous.status === SALVAGE_CLOSED) {
       throw conflict("salvage_closed", "Cette session de salvage est clôturée.");
+    }
+    const oldCrew = JSON.parse(previous.crew_json || "[]") as string[];
+    const oldCrewIds = JSON.parse(previous.crew_ids_json || "{}") as Record<string, string>;
+    if (!canManageSalvage(member, resolveCrew(oldCrew, oldCrewIds, listMembers(db)))) {
+      throw forbidden(
+        "Seul un membre de cet équipage ou un modérateur peut supprimer cette session."
+      );
     }
     db.run("DELETE FROM salvage_sessions WHERE id = ?", id);
   });

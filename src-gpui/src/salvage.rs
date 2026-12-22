@@ -43,6 +43,40 @@ pub struct Salvage {
     _subscription: Subscription,
 }
 
+fn can_manage_salvage(session: &SalvageSession, member_id: &str, members: &[Member]) -> bool {
+    members.iter().any(|member| {
+        member.id == member_id
+            && (member.role.can_moderate()
+                || crew_handle(&session.crew, &session.crew_ids, member).is_some())
+    })
+}
+
+#[cfg(test)]
+#[::core::prelude::v1::test]
+fn salvage_permissions_follow_crew_ids_and_current_roles() {
+    let session: SalvageSession = serde_json::from_value(serde_json::json!({
+        "id":"sv_1", "date":"2026-12-01", "crew":["Ada","Lin"],
+        "crew_ids":{"Ada":"pilot","Lin":"guest:lin"},
+        "rmc_scu":1,"cm_scu":0,"price_rmc":1,"price_cm":0,"costs":0,
+        "status":"En vol","created_at":"2026-12-01T10:00:00Z"
+    }))
+    .unwrap();
+    let members: Vec<Member> = serde_json::from_value(serde_json::json!([
+        {"id":"pilot","handle":"NewName","display_name":"Pilot"},
+        {"id":"other","handle":"Ada","display_name":"Ada"},
+        {"id":"guest-name","handle":"Lin","display_name":"Lin"},
+        {"id":"mod","handle":"Mod","display_name":"Mod","role":"moderator"},
+        {"id":"admin","handle":"Admin","display_name":"Admin","role":"admin"}
+    ]))
+    .unwrap();
+    for id in ["pilot", "mod", "admin"] {
+        assert!(can_manage_salvage(&session, id, &members));
+    }
+    for id in ["other", "guest-name", "unknown"] {
+        assert!(!can_manage_salvage(&session, id, &members));
+    }
+}
+
 impl Salvage {
     pub fn new(
         data: Entity<Corporation>,
@@ -227,6 +261,7 @@ impl Salvage {
         &self,
         session: &SalvageSession,
         draft: Option<&PendingSession>,
+        members: &[Member],
         busy: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
@@ -234,6 +269,7 @@ impl Salvage {
         let session_edit = session.clone();
         let remove_id = id.clone();
         let cm_type = session.cm_type;
+        let can_manage = can_manage_salvage(session, &self.member_id, members);
         let actions = match draft {
             Some(draft) => match &draft.error {
                 Some(error) => {
@@ -253,7 +289,7 @@ impl Salvage {
                 }
                 None => div().child(muted("Sauvegarde…")),
             },
-            None if session.status == SalvageStatus::Closed => div(),
+            None if session.status == SalvageStatus::Closed || !can_manage => div(),
             None => div()
                 .flex()
                 .gap_1()
@@ -322,6 +358,10 @@ impl Salvage {
 impl Render for Salvage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let data = self.data.read(cx);
+        let members = data
+            .members
+            .as_ref()
+            .map_or(&[][..], |snapshot| snapshot.rows.as_slice());
         let sessions = data
             .salvage
             .as_ref()
@@ -511,7 +551,7 @@ impl Render for Salvage {
                     )
                     .children(
                         rows.iter()
-                            .map(|(session, draft)| self.row(session, *draft, busy, cx)),
+                            .map(|(session, draft)| self.row(session, *draft, members, busy, cx)),
                     )
                     .when(rows.is_empty(), |table| {
                         table.child(
@@ -644,13 +684,19 @@ impl SalvageEditor {
         crew_handle(&self.crew, &self.crew_ids, member)
     }
 
-    fn can_edit_crew(&self, cx: &App) -> bool {
-        self.original.as_ref().is_none_or(|session| {
-            self.members(cx).iter().any(|member| {
-                member.id == self.member_id
-                    && crew_handle(&session.crew, &session.crew_ids, member).is_some()
+    fn can_edit(&self, cx: &App) -> bool {
+        let Some(original) = &self.original else {
+            return true;
+        };
+        self.data
+            .read(cx)
+            .salvage
+            .as_ref()
+            .and_then(|snapshot| snapshot.rows.iter().find(|row| row.id == original.id))
+            .is_some_and(|session| {
+                session.status != SalvageStatus::Closed
+                    && can_manage_salvage(session, &self.member_id, self.members(cx))
             })
-        })
     }
 
     fn add_participant(&mut self, handle: &str, id: String) {
@@ -701,7 +747,7 @@ impl SalvageEditor {
     }
 
     fn add_external(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.data.read(cx).reading || self.data.read(cx).saving || !self.can_edit_crew(cx) {
+        if self.data.read(cx).reading || self.data.read(cx).saving || !self.can_edit(cx) {
             return;
         }
         let value = self.external_participant.read(cx).value();
@@ -777,13 +823,11 @@ impl SalvageEditor {
             parse_nonnegative(&value).ok_or_else(|| format!("Valeur invalide pour {field}."))
         };
         let mut crew_ids = self.crew_ids.clone();
-        if self.can_edit_crew(cx) {
-            for member in self.members(cx) {
-                if let Some(handle) = self.selected_handle(member) {
-                    crew_ids
-                        .entry(handle.to_owned())
-                        .or_insert_with(|| member.id.clone());
-                }
+        for member in self.members(cx) {
+            if let Some(handle) = self.selected_handle(member) {
+                crew_ids
+                    .entry(handle.to_owned())
+                    .or_insert_with(|| member.id.clone());
             }
         }
         let session = SalvageSession {
@@ -820,7 +864,7 @@ impl SalvageEditor {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.data.read(cx).reading || self.data.read(cx).saving {
+        if self.data.read(cx).reading || self.data.read(cx).saving || !self.can_edit(cx) {
             return;
         }
         let session = match self.read_form(cx) {
@@ -1005,7 +1049,8 @@ impl SalvageEditor {
 impl Render for SalvageEditor {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let data = self.data.read(cx);
-        let busy = data.reading || data.saving;
+        let can_edit = self.can_edit(cx);
+        let busy = data.reading || data.saving || !can_edit;
         let view = cx.weak_entity();
         div()
             .id("salvage-editor")
@@ -1014,6 +1059,9 @@ impl Render for SalvageEditor {
             .gap_3()
             .min_h_0()
             .overflow_y_scroll()
+            .when(!can_edit, |panel| {
+                panel.child(muted("Cette session ne peut plus être modifiée."))
+            })
             .children(
                 self.error
                     .as_ref()
@@ -1024,7 +1072,7 @@ impl Render for SalvageEditor {
                     .child(muted("Date"))
                     .child(DatePicker::new(&self.date).w_full().disabled(busy)),
             )
-            .child(self.crew_picker(busy || !self.can_edit_crew(cx), cx))
+            .child(self.crew_picker(busy, cx))
             .child(
                 div()
                     .flex()
@@ -1213,10 +1261,7 @@ impl Render for SalvageDetail {
         let busy = data.reading || data.saving;
         let can_change = session.status != SalvageStatus::Closed
             && data.members.as_ref().is_some_and(|snapshot| {
-                snapshot.rows.iter().any(|member| {
-                    member.id == self.member_id
-                        && crew_handle(&session.crew, &session.crew_ids, member).is_some()
-                })
+                can_manage_salvage(session, &self.member_id, &snapshot.rows)
             });
         div()
             .id("salvage-detail")

@@ -753,18 +753,9 @@ impl Shell {
             let account = self.account.read(cx);
             let endpoint = account.endpoint().to_owned();
             let accent = account.accent().color();
-            let (member_id, owner) = (member.id.clone(), member.handle.clone());
-            let refinery = cx.new(|cx| {
-                Refinery::new(
-                    data.clone(),
-                    &endpoint,
-                    &member_id,
-                    owner,
-                    accent,
-                    window,
-                    cx,
-                )
-            });
+            let member = member.clone();
+            let refinery =
+                cx.new(|cx| Refinery::new(data.clone(), &endpoint, member, accent, window, cx));
             refinery.update(cx, |refinery, cx| refinery.load_catalog(cx));
             Some(refinery)
         } else {

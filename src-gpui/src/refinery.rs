@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::table_sort::{self, Key, Table};
 use crate::{
+    backend::Member,
     corporation::{Corporation, local_date},
     dashboard::{data_error, muted},
     expense_queue::PendingQueue,
@@ -56,8 +57,7 @@ struct PendingJob {
 
 pub struct Refinery {
     data: Entity<Corporation>,
-    owner: String,
-    owner_id: String,
+    member: Member,
     accent: u32,
     queue: Result<PendingQueue<RefineryJob>, String>,
     drafts: Vec<PendingJob>,
@@ -80,8 +80,7 @@ impl Refinery {
     pub fn new(
         data: Entity<Corporation>,
         endpoint: &str,
-        member_id: &str,
-        owner: String,
+        member: Member,
         accent: u32,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -93,7 +92,7 @@ impl Refinery {
             .copied()
             .flatten()
             .unwrap_or_default();
-        let queue = PendingQueue::open(endpoint, member_id).map_err(|error| error.to_string());
+        let queue = PendingQueue::open(endpoint, &member.id).map_err(|error| error.to_string());
         let (drafts, queue_error) = match queue.as_ref().map_err(Clone::clone).and_then(
             |queue: &PendingQueue<RefineryJob>| queue.load().map_err(|error| error.to_string()),
         ) {
@@ -149,7 +148,7 @@ impl Refinery {
                 let confirmed: Vec<_> = this
                     .drafts
                     .iter()
-                    .filter(|draft| snapshot.rows.iter().any(|job| job.id == draft.job.id))
+                    .filter(|draft| draft.job.confirmed_in(&snapshot.rows, &this.member.id))
                     .map(|draft| draft.job.id.clone())
                     .collect();
                 for id in confirmed {
@@ -170,8 +169,7 @@ impl Refinery {
         });
         Self {
             data,
-            owner,
-            owner_id: member_id.to_owned(),
+            member,
             accent,
             queue,
             drafts,
@@ -271,8 +269,8 @@ impl Refinery {
             yield_pct: defaults.yield_pct,
             location: self.location.read(cx).value().trim().to_owned(),
             status: RefineryStatus::Running,
-            owner: Some(self.owner.clone()),
-            owner_id: Some(self.owner_id.clone()),
+            owner: Some(self.member.handle.clone()),
+            owner_id: Some(self.member.id.clone()),
             created_at: Timestamp::now().to_string(),
         };
         let saved = if job.end().is_none() || !job.output().is_finite() {
@@ -315,7 +313,7 @@ impl Refinery {
     fn change(&mut self, change: RefineryChange, cx: &mut Context<Self>) {
         let id = change.id().to_owned();
         let creating = matches!(&change, RefineryChange::Create(_));
-        if let Some(draft) = self.drafts.iter_mut().find(|draft| draft.job.id == id) {
+        if creating && let Some(draft) = self.drafts.iter_mut().find(|draft| draft.job.id == id) {
             draft.error = None;
         }
         self.error = None;
@@ -330,8 +328,9 @@ impl Refinery {
                                 Ok(()) if creating => this.confirm(&id),
                                 Ok(()) => {}
                                 Err(error) => {
-                                    if let Some(draft) =
-                                        this.drafts.iter_mut().find(|draft| draft.job.id == id)
+                                    if creating
+                                        && let Some(draft) =
+                                            this.drafts.iter_mut().find(|draft| draft.job.id == id)
                                     {
                                         draft.error = Some(error);
                                     } else {
@@ -425,6 +424,16 @@ impl Refinery {
                     )
                 }
             };
+        }
+        let actor = self
+            .data
+            .read(cx)
+            .members
+            .as_ref()
+            .and_then(|snapshot| snapshot.rows.iter().find(|row| row.id == self.member.id))
+            .unwrap_or(&self.member);
+        if !job.can_manage(actor) {
+            return div();
         }
         let (status, label) = match job.status {
             RefineryStatus::Running => (RefineryStatus::Done, "Marquer récupéré"),
@@ -529,7 +538,7 @@ impl Render for Refinery {
         let drafts = self
             .drafts
             .iter()
-            .filter(|draft| !jobs.iter().any(|job| job.id == draft.job.id));
+            .filter(|draft| !draft.job.confirmed_in(jobs, &self.member.id));
         let mut running: Vec<_> = jobs
             .iter()
             .filter(|job| job.status == RefineryStatus::Running)

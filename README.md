@@ -163,7 +163,7 @@ Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
   est introuvable, l’application propose ce réglage après la connexion. **Plus tard** permet
   de continuer et reporte le rappel au prochain lancement.
   Une fois le dossier configuré, le client connecté lit automatiquement `Game.log`, même si
-  la détection des blueprints est désactivée. En l’absence de position télémétrique exploitable,
+  la détection des blueprints est désactivée. En l’absence de flux télémétrique actif,
   il partage avec la corporation la shard,
   les noms des lieux et l’heure du dernier changement, y compris au démarrage si le journal
   contient une présence plus récente. Les journaux restent sur le poste.
@@ -174,8 +174,9 @@ Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
   La case est cochée par défaut et grisée tant que le flux n’est pas confirmé.
   Une fois la case décochée, seule une vérification manuelle ouvre brièvement le flux.
   Pour retrouver la shard dans le flux, active aussi **Game Telemetry Debug Info**.
-  Si l’option est cochée et que le flux fournit un lieu, l’application privilégie ce lieu
-  sur ton PC et le partage avec la corporation. La position et les alertes sont associées
+  Quand le flux est actif et la case cochée, l’application cesse d’analyser les positions
+  de `Game.log`. Si une trame ne contient aucun lieu, la dernière position connue reste
+  affichée. La position et les alertes sont associées
   au compte connecté à Corpo Manager.
   Pour la position, elle transmet les trois niveaux de lieu, la shard si disponible, l’heure du
   changement et la source. La passphrase et les trames brutes restent sur ton PC.
@@ -262,21 +263,30 @@ Chaque table conserve une seule position par membre. Les anciens libellés reste
   `global.ini` et les ressources embarquées. Le catalogue du Wiki complète la
   hiérarchie. Les trois colonnes contiennent par exemple `Stanton`, `Crusader`
   et `Orison`. Tous les lecteurs voient « Orison · Crusader · Stanton ».
+  Pour une destination quantique numérique, le client cherche le nom indiqué par
+  `InitializeSlotMetadata_Success` dans la même session. Seule l’arrivée confirmée
+  déclenche le changement de lieu. Sans nom connu, le client conserve le lieu précédent.
   Un système seul efface les niveaux plus précis. Un changement de shard seul
   conserve la position précédente.
 
-### Identifiants des membres et migration 7
+### Identifiants des membres et migrations 7 à 9
 
 Déploie le Worker avant le client. Sauvegarde la base avant le déploiement.
-Le Durable Object applique la migration au démarrage dans une transaction SQLite.
+Le Durable Object applique chaque migration au démarrage dans une transaction SQLite.
 Un conflit d’identifiants annule la migration. Les jetons existants restent valides
 et les jetons révoqués restent révoqués.
 
 - `members.id` est permanent. Les nouveaux comptes reçoivent un UUID aléatoire.
-- Pour chaque ancien compte, la migration conserve en priorité l’ID de `members`,
-  puis celui de `legacy_users`. Pour les comptes créés uniquement par jeton, elle
-  enregistre l’ID que l’ancien serveur calculait à partir du handle normalisé.
-  L’import d’un ancien classeur applique la même règle.
+- La migration 7 conserve en priorité l’ID de `members`, puis l’ancien ID utilisateur.
+  Pour les comptes créés uniquement par jeton, elle enregistre l’ID que l’ancien
+  serveur calculait à partir du handle normalisé.
+- La migration 8 supprime `legacy_users`. Les anciens classeurs restent compatibles.
+  L’import intègre les lignes `users` directement dans `members` selon le même ordre
+  de priorité. Le compteur `counts.members` inclut tous les comptes ainsi créés.
+- La migration 9 supprime définitivement les colonnes `rank`, `joined_at`, `notes` et
+  `created_at` de `members`. Les anciens clients peuvent encore envoyer un rang ou
+  des notes, mais le serveur les ignore. Les rôles et les dates de création des
+  jetons restent inchangés.
 - `member_tokens.member_id` référence `members.id`. Les profils historiques auparavant
   visibles uniquement avec un jeton actif conservent cette règle de visibilité.
 - Les possessions et les équipages historiques sont rattachés aux ID connus.

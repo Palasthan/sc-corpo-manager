@@ -1,4 +1,4 @@
-import { migrateMemberIds } from "./member-ids";
+import { migrateMemberIds, type HistoricalUser } from "./member-ids";
 import { DbContext, type SqlRunner } from "./helpers";
 
 const MIGRATION_V1_STATEMENTS: string[] = [
@@ -15,13 +15,6 @@ const MIGRATION_V1_STATEMENTS: string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_member_tokens_active
     ON member_tokens (handle) WHERE revoked_at IS NULL`,
-
-  `CREATE TABLE IF NOT EXISTS legacy_users (
-    id TEXT PRIMARY KEY,
-    handle_key TEXT NOT NULL UNIQUE,
-    username TEXT NOT NULL,
-    display_name TEXT NOT NULL DEFAULT ''
-  )`,
 
   `CREATE TABLE IF NOT EXISTS members (
     id TEXT PRIMARY KEY,
@@ -269,11 +262,25 @@ export function applyMigrations(runner: SqlRunner, through = Infinity): void {
       `ALTER TABLE members ADD COLUMN role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('member', 'moderator', 'admin'))`,
     ]],
     [7, []],
+    [8, ["DROP TABLE IF EXISTS legacy_users"]],
+    [9, [
+      "ALTER TABLE members DROP COLUMN rank",
+      "ALTER TABLE members DROP COLUMN joined_at",
+      "ALTER TABLE members DROP COLUMN notes",
+      "ALTER TABLE members DROP COLUMN created_at",
+    ]],
   ] as const) {
     if (version > through) break;
     if (applied.some((row) => row.version === version)) continue;
     runner.transactionSync(() => {
-      if (version === 7) migrateMemberIds(new DbContext(runner));
+      if (version === 7) {
+        const db = new DbContext(runner);
+        // Only pre-V7 databases may still need to recover IDs from the old table.
+        const users = applied.length > 0 && db.one("PRAGMA table_info(legacy_users)")
+          ? db.all<HistoricalUser>("SELECT id, username, display_name FROM legacy_users")
+          : [];
+        migrateMemberIds(db, users);
+      }
       for (const stmt of statements) {
         if (
           version === 6 &&

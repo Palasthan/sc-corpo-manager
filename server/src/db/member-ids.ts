@@ -3,10 +3,11 @@ import { normalizeKey } from "../domain/text";
 import type { DbContext } from "./helpers";
 
 type OldToken = { token_hash: string; handle: string; created_at: string; revoked_at: string | null };
+export type HistoricalUser = { id: string; username: string; display_name: string };
 
 // Only V6 upgrades and historical sheet imports reproduce the old IDs.
-// Priority: saved profile, legacy user, then token-only identity.
-export function importIdentities(db: DbContext, tokens: OldToken[]) {
+// Priority: saved profile, historical user, then token-only identity.
+export function importIdentities(db: DbContext, tokens: OldToken[], users: Iterable<HistoricalUser>) {
   const ids = new Map(db.all<{ id: string; handle_key: string }>("SELECT id, handle_key FROM members")
     .map(row => [row.handle_key, row.id]));
   function add(id: string, handle: string, display: string) {
@@ -16,9 +17,7 @@ export function importIdentities(db: DbContext, tokens: OldToken[]) {
             VALUES (?, ?, ?, ?, 1)`, id, handle.trim(), key, display || handle.trim());
     ids.set(key, id);
   }
-  for (const row of db.all<{ id: string; username: string; display_name: string }>(
-    "SELECT id, username, display_name FROM legacy_users"
-  )) {
+  for (const row of users) {
     add(row.id, row.username, row.display_name);
   }
   for (const token of tokens) {
@@ -75,7 +74,7 @@ export function linkHistoricalData(db: DbContext, ids: Map<string, string>) {
   }
 }
 
-export function migrateMemberIds(db: DbContext) {
+export function migrateMemberIds(db: DbContext, users: HistoricalUser[]) {
   db.run("ALTER TABLE members ADD COLUMN directory_requires_token INTEGER NOT NULL DEFAULT 0");
   db.run("ALTER TABLE member_tokens RENAME TO old_member_tokens");
   db.run(`CREATE TABLE member_tokens (
@@ -87,7 +86,7 @@ export function migrateMemberIds(db: DbContext) {
   db.run("CREATE INDEX idx_member_tokens_member ON member_tokens(member_id, revoked_at)");
   const ids = importIdentities(db, db.all<OldToken>(
     "SELECT * FROM old_member_tokens ORDER BY revoked_at IS NOT NULL, created_at"
-  ));
+  ), users);
   db.run("DROP TABLE old_member_tokens");
   db.run("ALTER TABLE refinery_jobs ADD COLUMN owner_id TEXT REFERENCES members(id)");
   db.run("ALTER TABLE blueprint_holders RENAME TO old_blueprint_holders");

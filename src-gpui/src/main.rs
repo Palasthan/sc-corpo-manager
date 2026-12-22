@@ -637,7 +637,7 @@ impl Shell {
                 self.notifications = Some((client, push_task));
             }
             let session = self.account.read(cx);
-            let telemetry = session.local_telemetry().cloned();
+            let telemetry = session.active_telemetry().cloned();
             let folder = session.game_folder();
             let detection = session.blueprint_detection();
             let notif_settings = session.notifications().clone();
@@ -647,8 +647,8 @@ impl Shell {
             }
             if let Some(live) = &self.live_blueprints {
                 live.update(cx, |live, cx| {
-                    live.watch(folder, detection, cx);
                     live.sync_telemetry(telemetry.as_ref(), cx);
+                    live.watch(folder, detection, cx);
                 });
             }
             self.sync_telemetry_prompt(window, cx);

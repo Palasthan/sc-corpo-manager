@@ -48,12 +48,32 @@ pub enum Event {
     },
 }
 
+// Odd generations pause log positions. A generation change invalidates pending
+// jumps even if telemetry connected and disconnected between two log lines.
+#[derive(Default)]
+struct LogPositions(AtomicU64);
+
+impl LogPositions {
+    fn generation(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    fn set_enabled(&self, enabled: bool) {
+        if self.generation().is_multiple_of(2) != enabled {
+            self.0.fetch_add(1, Ordering::Release);
+        }
+    }
+}
+
 /// Dropping the session stops both the file listener and recipe identification.
-pub struct Monitor(Arc<AtomicBool>);
+pub struct Monitor {
+    stop: Arc<AtomicBool>,
+    positions: Arc<LogPositions>,
+}
 
 impl Drop for Monitor {
     fn drop(&mut self) {
-        self.0.store(true, Ordering::Release);
+        self.stop.store(true, Ordering::Release);
     }
 }
 
@@ -61,19 +81,27 @@ impl Monitor {
     pub fn start(
         folder: String,
         detection: Detection,
+        track_positions: bool,
         emit: impl Fn(Event) + Send + Sync + 'static,
     ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
+        let positions = Arc::new(LogPositions::default());
+        positions.set_enabled(track_positions);
+        let mode = positions.clone();
         std::thread::spawn(move || {
             let result = storage::app_data_dir()
                 .map_err(|e| e.to_string())
-                .and_then(|root| run(Path::new(&folder), &root, detection, &stopped, &emit));
+                .and_then(|root| run(Path::new(&folder), &root, detection, &stopped, &mode, &emit));
             if let Err(message) = result {
                 emit(Event::Status(message));
             }
         });
-        Self(stop)
+        Self { stop, positions }
+    }
+
+    pub fn set_log_positions(&mut self, enabled: bool) {
+        self.positions.set_enabled(enabled);
     }
 }
 
@@ -82,6 +110,7 @@ fn run(
     root: &Path,
     detection: Detection,
     stopped: &AtomicBool,
+    positions: &LogPositions,
     emit: &(impl Fn(Event) + Sync),
 ) -> Result<(), String> {
     let dir = inventory::find_live(folder)?;
@@ -114,6 +143,7 @@ fn run(
         // Tail fixes the initial EOF before the first callback. Loading the Wiki
         // earlier would classify acquisitions during the download as old ones.
         let mut presence: Option<PresenceTracker> = None;
+        let mut generation = positions.generation();
         let mut startup = None;
         let mut last_error = None;
         while !stopped.load(Ordering::Acquire) {
@@ -125,7 +155,16 @@ fn run(
                     return;
                 };
                 let text = String::from_utf8_lossy(line);
-                if let Some(event) = PresenceTracker::event(&text) {
+                let current = positions.generation();
+                if current != generation {
+                    generation = current;
+                    startup = None;
+                    if let Some(tracker) = &mut presence {
+                        tracker.reset_position();
+                    }
+                }
+                let track = generation.is_multiple_of(2);
+                if let Some(event) = PresenceTracker::event(&text, track) {
                     let tracker = presence.get_or_insert_with(|| PresenceTracker::new(&dir, root));
                     if let Some(kind) = tracker.player_alert(event) {
                         emit(Event::PlayerAlert {
@@ -134,7 +173,10 @@ fn run(
                             historical: initial,
                         });
                     }
-                    if let Some(snapshot) = tracker.apply(event) {
+                    if track
+                        && let Some(snapshot) = tracker.apply(event)
+                        && generation == positions.generation()
+                    {
                         if initial {
                             startup = Some(snapshot)
                         } else {
@@ -155,7 +197,9 @@ fn run(
                     if initial || last_error.take().is_some() {
                         emit(Event::Status("Surveillance du journal active.".into()));
                     }
-                    if let Some(snapshot) = startup.take() {
+                    if let Some(snapshot) = startup.take()
+                        && generation == positions.generation()
+                    {
                         emit(Event::Presence(snapshot))
                     }
                     initial = false;
@@ -553,9 +597,16 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| {
-                run(&live, root.path(), Detection::WithHistory, &stopped, &|e| {
-                    let _ = tx.send(e);
-                })
+                run(
+                    &live,
+                    root.path(),
+                    Detection::WithHistory,
+                    &stopped,
+                    &LogPositions::default(),
+                    &|e| {
+                        let _ = tx.send(e);
+                    },
+                )
             });
             let recv = || {
                 std::iter::from_fn(|| rx.recv_timeout(Duration::from_secs(5)).ok())
@@ -606,9 +657,16 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         std::thread::scope(|scope| {
             let worker = scope.spawn(|| {
-                run(&live, root.path(), Detection::LiveOnly, &stopped, &|e| {
-                    let _ = tx.send(e);
-                })
+                run(
+                    &live,
+                    root.path(),
+                    Detection::LiveOnly,
+                    &stopped,
+                    &LogPositions::default(),
+                    &|e| {
+                        let _ = tx.send(e);
+                    },
+                )
             });
             let ready = rx.recv_timeout(Duration::from_secs(5));
             append(&log, notice("New").as_bytes());
@@ -716,9 +774,14 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                run(&live, root.path(), Detection::Off, &stop, &|e| {
-                    tx.send(e).unwrap()
-                })
+                run(
+                    &live,
+                    root.path(),
+                    Detection::Off,
+                    &stop,
+                    &LogPositions::default(),
+                    &|e| tx.send(e).unwrap(),
+                )
                 .unwrap()
             });
             let recv = || rx.recv_timeout(Duration::from_secs(5));
@@ -754,6 +817,59 @@ mod tests {
     }
 
     #[test]
+    fn telemetry_pauses_only_log_positions_and_resumes_without_replaying() {
+        let root = tempdir().unwrap();
+        let live = root.path().join("LIVE");
+        fs::create_dir(&live).unwrap();
+        seed_locations(root.path());
+        let log = live.join("Game.log");
+        let inventory = "<2026-12-13T21:00:05Z> [Notice] <RequestLocationInventory> Location[Stanton2_Orison]\n";
+        let death = "<2026-12-13T21:00:04Z> [Notice] <[ActorState] Dead> Actor 'Ada' [42]\n";
+        fs::write(&log, format!(concat!(
+            "<2026-12-13T21:00:00Z> [Notice] <AccountLoginCharacterStatus_Character> Character: createdAt 1 - name Ada - state STATE_CURRENT\n",
+            "<2026-12-13T21:00:01Z> [Notice] <ContextEstablisherTaskFinished> gamerules=\"SC_Default\"\n",
+            "<2026-12-13T21:00:02Z> [Notice] <Join PU> shard[old]\n",
+            "{}"
+        ), inventory)).unwrap();
+        let stop = AtomicBool::new(false);
+        let positions = LogPositions::default();
+        positions.set_enabled(false);
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                run(
+                    &live,
+                    root.path(),
+                    Detection::Off,
+                    &stop,
+                    &positions,
+                    &|e| tx.send(e).unwrap(),
+                )
+                .unwrap()
+            });
+            let recv = || rx.recv_timeout(Duration::from_secs(5));
+            let ready = recv();
+            append(&log, format!("{inventory}{death}").as_bytes());
+            let alert = recv();
+            positions.set_enabled(true);
+            append(&log, inventory.as_bytes());
+            let resumed = recv();
+            stop.store(true, Ordering::Release);
+            assert!(matches!(ready, Ok(Event::Status(_))));
+            assert!(matches!(
+                alert,
+                Ok(Event::PlayerAlert {
+                    kind: PlayerAlert::Death,
+                    ..
+                })
+            ));
+            assert!(
+                matches!(resumed, Ok(Event::Presence(s)) if s.shard.is_empty() && s.position.location_name == "Orison")
+            );
+        });
+    }
+
+    #[test]
     fn startup_and_live_presence_without_blueprint_detection() {
         let root = tempdir().unwrap();
         let live = root.path().join("LIVE");
@@ -770,9 +886,14 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                run(&live, root.path(), Detection::Off, &stop, &|e| {
-                    tx.send(e).unwrap()
-                })
+                run(
+                    &live,
+                    root.path(),
+                    Detection::Off,
+                    &stop,
+                    &LogPositions::default(),
+                    &|e| tx.send(e).unwrap(),
+                )
                 .unwrap()
             });
             let first = rx.recv_timeout(Duration::from_secs(5));
@@ -819,9 +940,16 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         std::thread::scope(|s| {
             let worker = s.spawn(|| {
-                run(&live, root.path(), Detection::WithHistory, &stop, &|e| {
-                    let _ = tx.send(e);
-                })
+                run(
+                    &live,
+                    root.path(),
+                    Detection::WithHistory,
+                    &stop,
+                    &LogPositions::default(),
+                    &|e| {
+                        let _ = tx.send(e);
+                    },
+                )
             });
             // Stop even on assertion failure before joining the scoped worker.
             struct Stop<'a>(&'a AtomicBool);

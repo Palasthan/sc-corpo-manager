@@ -207,7 +207,8 @@ describe("Corporation roles & moderation", () => {
     expect(created.status).toBe(201);
     expect(created.json.member.handle).toBe("NovaPilot");
     expect(created.json.member.display_name).toBe("Nova");
-    expect(created.json.member.rank).toBe("Recrue");
+    // Older clients can still submit rank, but it no longer belongs to a member.
+    expect(created.json.member).not.toHaveProperty("rank");
     expect(created.json.member.role).toBe("member");
     expect(created.json.token).toMatch(/^[a-f0-9]{64}$/);
 

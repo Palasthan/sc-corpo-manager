@@ -1,4 +1,4 @@
-import { importIdentities, linkHistoricalData } from "../db/member-ids";
+import { importIdentities, linkHistoricalData, type HistoricalUser } from "../db/member-ids";
 import { ensureMember, memberById } from "./members";
 import { MEMBER_HASH_FORMAT } from "../auth";
 import type { DbContext } from "../db/helpers";
@@ -99,7 +99,6 @@ export function exportDatabase(db: DbContext): Record<string, unknown> {
     exportedAt: new Date().toISOString(),
     tables: {
       member_tokens: db.all("SELECT t.*, m.handle FROM member_tokens t JOIN members m ON m.id = t.member_id"),
-      legacy_users: db.all("SELECT * FROM legacy_users"),
       members: db.all("SELECT * FROM members"),
       member_presence: db.all("SELECT * FROM member_presence"),
       member_presence_v2: db.all("SELECT * FROM member_presence_v2"),
@@ -189,7 +188,6 @@ export function importFromSheetSnapshot(
         "player_alert_receipts",
         "member_tokens",
         "members",
-        "legacy_users",
         "sequences",
       ];
       for (const table of clearOrder) {
@@ -200,7 +198,6 @@ export function importFromSheetSnapshot(
     const now = new Date().toISOString();
     const counts: Record<string, number> = {
       tokens: 0,
-      legacy_users: 0,
       members: 0,
       presence: 0,
       ships: 0,
@@ -233,6 +230,7 @@ export function importFromSheetSnapshot(
     }
 
     const corpoRows = Array.isArray(snapshot.corpoRows) ? snapshot.corpoRows : [];
+    const users = new Map<string, HistoricalUser>();
 
     // Pass 1: users, members, operations (so foreign keys exist for participants & messages)
     for (const row of corpoRows) {
@@ -241,14 +239,7 @@ export function importFromSheetSnapshot(
         const username = String(data.username ?? "");
         const key = normalizeKey(username);
         if (!key) continue;
-        db.run(
-          "INSERT OR REPLACE INTO legacy_users (id, handle_key, username, display_name) VALUES (?, ?, ?, ?)",
-          row.id,
-          key,
-          username,
-          String(data.display_name ?? "")
-        );
-        counts.legacy_users++;
+        users.set(key, { id: row.id, username, display_name: String(data.display_name ?? "") });
       } else if (row.table === "members") {
         const handle = String(data.handle ?? "");
         const key = normalizeKey(handle);
@@ -257,19 +248,14 @@ export function importFromSheetSnapshot(
           ? String(data.status)
           : "active";
         db.run(
-          `INSERT OR REPLACE INTO members (id, handle, handle_key, display_name, rank, status, joined_at, notes, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT OR REPLACE INTO members (id, handle, handle_key, display_name, status)
+           VALUES (?, ?, ?, ?, ?)`,
           row.id,
           handle,
           key,
           String(data.display_name || handle),
-          String(data.rank ?? ""),
-          status,
-          String(data.joined_at ?? ""),
-          String(data.notes ?? ""),
-          String(data.created_at ?? "")
+          status
         );
-        counts.members++;
       } else if (row.table === "operations") {
         const status = ["planned", "ongoing", "done", "cancelled"].includes(String(data.status))
           ? String(data.status)
@@ -290,7 +276,8 @@ export function importFromSheetSnapshot(
       }
     }
 
-    const ids = importIdentities(db, tokens);
+    const ids = importIdentities(db, tokens, users.values());
+    counts.members = ids.size;
     const opIds = new Set(
       db.all<{ id: string }>("SELECT id FROM operations").map((r) => r.id)
     );

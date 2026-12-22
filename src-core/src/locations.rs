@@ -33,7 +33,11 @@ impl Position {
         let mut parts: Vec<&str> = Vec::new();
         for part in [&self.location_name, &self.parent_name, &self.system_name] {
             let part = part.trim();
-            if usable(part) && !parts.iter().any(|p| normalized(p) == normalized(part)) {
+            // Older clients sometimes published a numeric quantum target as a name.
+            if usable(part)
+                && !part.bytes().all(|b| b.is_ascii_digit())
+                && !parts.iter().any(|p| normalized(p) == normalized(part))
+            {
                 parts.push(part);
             }
         }
@@ -187,6 +191,19 @@ impl Locations {
                 .unwrap_or_else(|| value(system)),
         }
     }
+}
+
+#[test]
+fn labels_hide_old_entity_numbers_but_keep_the_known_hierarchy() {
+    let mut position = Position {
+        location_name: "123456789012".into(),
+        ..Default::default()
+    };
+    assert!(position.label().is_empty());
+    position.system_name = "Nyx".into();
+    assert_eq!(position.label(), "Nyx");
+    position.location_name = "Shubin Hub MGB-229".into();
+    assert_eq!(position.label(), "Shubin Hub MGB-229 · Nyx");
 }
 
 #[test]

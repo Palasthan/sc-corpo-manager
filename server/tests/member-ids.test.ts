@@ -6,9 +6,55 @@ import { ADMIN_KEY, createTestHarness, TOKEN_ADA, TOKEN_LIN, TOKEN_SOL } from ".
 
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 
+// Reproduce a database created by the original schema, before migration 8.
+function historicalDatabase(version: 6 | 7) {
+  const h = createTestHarness({}, version);
+  h.db.exec(`CREATE TABLE legacy_users (
+    id TEXT PRIMARY KEY, handle_key TEXT NOT NULL UNIQUE,
+    username TEXT NOT NULL, display_name TEXT NOT NULL DEFAULT ''
+  )`);
+  return h;
+}
+
 describe("Permanent member IDs", () => {
+  it("removes unused V8 profile fields without changing identity, permissions or token history", async () => {
+    const h = createTestHarness({}, 8);
+    h.seedTokens([{ token: TOKEN_ADA, handle: "Ada" }]);
+    h.db.exec(`UPDATE members SET rank='Pilot', joined_at='2025-01-01', notes='old', created_at='2024-12-01',
+               display_name='Captain', role='moderator', status='away'`);
+    const tokens = () => h.db.prepare("SELECT * FROM member_tokens").all();
+    const before = tokens();
+    applyMigrations(h.runner);
+    applyMigrations(h.runner);
+    expect(tokens()).toEqual(before);
+    const me = await h.request("GET", "/v1/me", {token:TOKEN_ADA});
+    expect(me.json).toMatchObject({
+      id: before[0].member_id, handle: "Ada", display_name: "Captain", role: "moderator", status: "away"
+    });
+    const columns = h.db.prepare("PRAGMA table_info(members)").all().map(row => row.name);
+    for (const field of ["rank", "joined_at", "notes", "created_at"]) {
+      expect(columns).not.toContain(field);
+      expect(me.json).not.toHaveProperty(field);
+    }
+    expect(h.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+  });
+
+  it("drops the obsolete table on V7 upgrades without changing accounts or tokens", async () => {
+    const h = historicalDatabase(7);
+    h.seedTokens([{ token: TOKEN_ADA, handle: "Ada" }]);
+    const me = () => h.request("GET", "/v1/me", { token: TOKEN_ADA });
+    const before = await me();
+    expect(before.status).toBe(200);
+    applyMigrations(h.runner);
+    applyMigrations(h.runner);
+    expect(h.db.prepare("PRAGMA table_info(legacy_users)").all()).toEqual([]);
+    expect(h.db.prepare("SELECT version FROM schema_migrations WHERE version = 8").all()).toHaveLength(1);
+    expect((await me()).json).toEqual(before.json);
+    expect(h.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
+  });
+
   it("preserves V6 IDs, roles, duplicate tokens, revocations and historical ownership", async () => {
-    const h = createTestHarness({}, 6);
+    const h = historicalDatabase(6);
     h.seedTokens([
       { token: TOKEN_ADA, handle: "Ada" },
       { token: TOKEN_LIN, handle: "Lin" },
@@ -40,6 +86,7 @@ describe("Permanent member IDs", () => {
       sol, JSON.stringify([sol, "old-lin"]));
     applyMigrations(h.runner);
     applyMigrations(h.runner);
+    expect(h.db.prepare("PRAGMA table_info(legacy_users)").all()).toEqual([]);
     const me = async (token: string) => (await h.request("GET", "/v1/me", {token})).json;
     expect(await me(TOKEN_ADA)).toMatchObject({id: "fixed", role: "moderator", display_name: "Captain"});
     expect(await me(TOKEN_LIN)).toMatchObject({id: "old-lin", display_name: "Pilot"});
@@ -111,7 +158,7 @@ describe("Permanent member IDs", () => {
   });
 
   it("rolls the whole upgrade back if a historical identity cannot be linked", () => {
-    const h = createTestHarness({}, 6);
+    const h = historicalDatabase(6);
     h.seedTokens([{token:TOKEN_ADA, handle:"Ada"}]);
     h.db.exec("INSERT INTO members(id, handle, handle_key, display_name) VALUES ('existing','Lin','lin','Lin')");
     h.db.exec("INSERT INTO legacy_users VALUES ('existing','ada','Ada','Ada')");

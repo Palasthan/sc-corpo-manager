@@ -17,7 +17,9 @@ describe("Admin endpoints & Google Sheets migration import/export", () => {
         [memberTokenHash(TOKEN_LIN)]: "Lin",
       },
       corpoRows: [
-        { table: "users", id: "legacy-ada", data: { username: "Ada", display_name: "Ada Prime" } },
+        { table: "users", id: "legacy-ada", data: { username: "Ada", display_name: "Ada Prime", role: "admin" } },
+        { table: "users", id: "old-lin", data: { username: "LIN", display_name: "Old" } },
+        { table: "members", id: "profile-lin", data: { handle: "Lin", display_name: "Pilot" } },
         {
           table: "ships",
           id: "ship_old",
@@ -117,7 +119,8 @@ describe("Admin endpoints & Google Sheets migration import/export", () => {
     expect(imp.status).toBe(200);
     expect(imp.json.ok).toBe(true);
     expect(imp.json.counts.tokens).toBe(2);
-    expect(imp.json.counts.legacy_users).toBe(1);
+    expect(imp.json.counts).not.toHaveProperty("legacy_users");
+    expect(imp.json.counts.members).toBe(2);
     expect(imp.json.counts.stock).toBe(1);
     expect(imp.json.counts.stock_receipts).toBe(2);
     expect(imp.json.counts.operation_messages).toBe(1);
@@ -131,7 +134,9 @@ describe("Admin endpoints & Google Sheets migration import/export", () => {
     // Verify migrated member authenticates with legacy ID & presence
     const me = await h.request("GET", "/v1/me", { token: TOKEN_ADA });
     expect(me.status).toBe(200);
-    expect(me.json.id).toBe("legacy-ada");
+    expect(me.json).toMatchObject({ id: "legacy-ada", display_name: "Ada Prime", role: "member" });
+    const lin = await h.request("GET", "/v1/me", { token: TOKEN_LIN });
+    expect(lin.json).toMatchObject({ id: "profile-lin", display_name: "Pilot" });
 
     // Verify deleted stock receipt still prevents duplicate deposit on retry
     const retryDeleted = await h.request("POST", "/v1/stock/deposits", {
@@ -156,6 +161,8 @@ describe("Admin endpoints & Google Sheets migration import/export", () => {
     const exp = await h.request("GET", "/v1/admin/export", { token: ADMIN_KEY });
     expect(exp.status).toBe(200);
     expect(exp.json.schemaVersion).toBe(1);
+    expect(exp.json.tables).not.toHaveProperty("legacy_users");
+    expect(h.db.prepare("PRAGMA table_info(legacy_users)").all()).toEqual([]);
     expect(exp.json.tables.stock_lots).toHaveLength(1);
     expect(exp.json.tables.blueprints).toHaveLength(1);
     expect(exp.json.tables.members).toHaveLength(2);

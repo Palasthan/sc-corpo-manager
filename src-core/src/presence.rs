@@ -349,6 +349,7 @@ pub(crate) struct PresenceTracker {
     root: PathBuf,
     snapshot: PresenceSnapshot,
     pending: Option<String>,
+    host_names: HashMap<u64, String>,
     last_jurisdiction: String,
     precise: bool,
 }
@@ -363,6 +364,7 @@ impl PresenceTracker {
             root: root.into(),
             snapshot: Default::default(),
             pending: None,
+            host_names: HashMap::new(),
             last_jurisdiction: String::new(),
             precise: false,
         }
@@ -371,8 +373,33 @@ impl PresenceTracker {
     pub(crate) fn on_file_reset(&mut self) {
         self.character = None;
         self.persistent_universe = false;
+        self.clear_session_locations();
+    }
+
+    fn clear_session_locations(&mut self) {
         self.pending = None;
+        self.host_names.clear();
         self.last_jurisdiction.clear();
+    }
+
+    pub(crate) fn reset_position(&mut self) {
+        self.clear_session_locations();
+        self.snapshot = PresenceSnapshot::default();
+        self.precise = false;
+    }
+
+    // The host can load well before the jump. Loading it is not evidence of arrival.
+    fn host_name(details: &str) -> Option<(u64, &str)> {
+        let (_, host) = details.split_once("Harvestable Slot Host [")?;
+        let (label, suffix) = host.split_once("][")?;
+        let id = suffix.split_once(']')?.0.parse::<u64>().ok()?;
+        let name = label.split_once(" (")?.1.strip_suffix(')')?.trim();
+        (id != 0
+            && !name.is_empty()
+            && !name.bytes().all(|b| b.is_ascii_digit())
+            && name.encode_utf16().count() <= 140
+            && !name.chars().any(char::is_control))
+        .then_some((id, name))
     }
 
     // Reading session identity or an incapacity hint must not initiate a network lookup.
@@ -384,8 +411,21 @@ impl PresenceTracker {
         if !valid_id(id, 140) {
             return None;
         }
-        // Wiki lookup uses the canonical name. Keep the sender's localized name separately.
-        let (name, system) = self.dict.place(id, false);
+        let raw = id.strip_prefix("LOC_").unwrap_or(id);
+        let raw = raw
+            .strip_suffix("_LOC")
+            .or_else(|| raw.strip_suffix("_OC"))
+            .unwrap_or(raw);
+        // Never publish an opaque entity number, even when the wiki has no match.
+        let numeric = raw.bytes().all(|b| b.is_ascii_digit());
+        let (name, system) = if numeric {
+            (
+                self.host_names.get(&raw.parse::<u64>().ok()?)?.clone(),
+                String::new(),
+            )
+        } else {
+            self.dict.place(id, false)
+        };
         let mut position = self.wiki().resolve(&name, &system);
         let inferred = self.dict.canonical.values().find(|j| {
             [&position.location_name, &position.parent_name]
@@ -394,9 +434,11 @@ impl PresenceTracker {
         });
         self.last_jurisdiction = inferred.cloned().unwrap_or_default();
         self.precise = true;
-        let (local, _) = self.dict.place(id, true);
-        if local != name {
-            position.location_name = local;
+        if !numeric {
+            let (local, _) = self.dict.place(id, true);
+            if local != name {
+                position.location_name = local;
+            }
         }
         Some(position)
     }
@@ -431,7 +473,7 @@ impl PresenceTracker {
         Some(position)
     }
 
-    pub(crate) fn event(line: &str) -> Option<(&str, &str, &str)> {
+    pub(crate) fn event(line: &str, track_position: bool) -> Option<(&str, &str, &str)> {
         static TIME: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$").unwrap());
         let (time, body) = line
@@ -440,21 +482,23 @@ impl PresenceTracker {
             .split_once('>')?;
         let (_, event) = body.split_once('<')?;
         let (marker, details) = event.split_once('>')?;
-        if !matches!(
-            marker,
+        match marker {
             "AccountLoginCharacterStatus_Character"
-                | "ContextEstablisherTaskFinished"
-                | "Channel Disconnected"
-                | "[ActorState] Dead"
-                | "Join PU"
-                | "Update Shard Id"
-                | "RequestLocationInventory"
-                | "Show Location Inventory"
-                | "Player Selected Quantum Target - Local"
-                | "Quantum Drive Arrived - Arrived at Final Destination"
-                | "SHUDEvent_OnNotification"
-        ) || !TIME.is_match(time)
-        {
+            | "ContextEstablisherTaskFinished"
+            | "Channel Disconnected"
+            | "[ActorState] Dead"
+            | "SHUDEvent_OnNotification" => {}
+            "Join PU"
+            | "Update Shard Id"
+            | "InitializeSlotMetadata_Success"
+            | "RequestLocationInventory"
+            | "Show Location Inventory"
+            | "Player Selected Quantum Target - Local"
+            | "Quantum Drive Arrived - Arrived at Final Destination"
+                if track_position => {}
+            _ => return None,
+        }
+        if !TIME.is_match(time) {
             return None;
         }
         Some((time, marker, details))
@@ -513,10 +557,20 @@ impl PresenceTracker {
         (time, marker, details): (&str, &str, &str),
     ) -> Option<PresenceSnapshot> {
         match marker {
+            "InitializeSlotMetadata_Success" => {
+                let (id, name) = Self::host_name(details)?;
+                self.host_names.insert(id, name.to_owned());
+                return None;
+            }
             "AccountLoginCharacterStatus_Character"
             | "ContextEstablisherTaskFinished"
-            | "Channel Disconnected"
             | "[ActorState] Dead" => return None,
+            "Channel Disconnected" => {
+                if details.contains("SC_Default") {
+                    self.clear_session_locations();
+                }
+                return None;
+            }
             "Join PU" | "Update Shard Id" => {
                 let shard = if marker == "Join PU" {
                     details.split_once("shard[")?.1.split_once(']')?.0
@@ -537,6 +591,9 @@ impl PresenceTracker {
                         .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
                 {
                     return None;
+                }
+                if !self.snapshot.shard.is_empty() {
+                    self.reset_position();
                 }
                 self.snapshot.shard = shard.into();
             }
@@ -637,7 +694,7 @@ mod tests {
         let hint = r#"SHUDEvent_OnNotification> Added notification "Titel: Hilfe anfordern!" [4] to queue."#;
         let detect = |t: &mut PresenceTracker, event: &str| {
             let line = format!("<2026-12-13T21:00:09.508Z> [Notice] <{event}");
-            t.player_alert(PresenceTracker::event(&line)?)
+            t.player_alert(PresenceTracker::event(&line, true)?)
         };
         assert_eq!(detect(&mut t, pu), None);
         assert_eq!(detect(&mut t, hint), None);
@@ -669,7 +726,7 @@ mod tests {
 
     fn send(t: &mut PresenceTracker, event: &str) -> Option<PresenceSnapshot> {
         let line = format!("<2026-12-13T21:00:09.508Z> [Notice] <{event}");
-        t.apply(PresenceTracker::event(&line)?)
+        t.apply(PresenceTracker::event(&line, true)?)
     }
 
     #[test]
@@ -761,6 +818,68 @@ mod tests {
         ] {
             assert_eq!(t.position(id).unwrap().label(), label, "{id}");
         }
+    }
+
+    #[test]
+    fn numeric_destinations_require_a_named_host_in_the_same_session() {
+        let mut t = tracker();
+        let host = "InitializeSlotMetadata_Success> Harvestable Slot Host [location_test (Shubin Hub MGB-229)][123456789012] has successfully found metadata";
+        let select = "Player Selected Quantum Target - Local> Player has selected point 123456789012 as their destination";
+        let arrived = "Quantum Drive Arrived - Arrived at Final Destination>";
+        let start = send(
+            &mut t,
+            "RequestLocationInventory> Location[Stanton2_Orison]",
+        )
+        .unwrap();
+        assert!(send(&mut t, select).is_none());
+        assert!(send(&mut t, arrived).is_none());
+        assert_eq!(t.snapshot, start);
+        assert!(send(&mut t, host).is_none());
+        assert!(send(&mut t, arrived).is_none());
+        assert_eq!(t.snapshot, start);
+        assert!(send(&mut t, select).is_none());
+        let hub = send(&mut t, arrived).unwrap();
+        assert_eq!(hub.position.label(), "Shubin Hub MGB-229");
+        for id in ["123456789013", "LOC_123456789013", "123456789013_OC"] {
+            assert!(send(&mut t, &format!("RequestLocationInventory> Location[{id}]")).is_none());
+        }
+        assert_eq!(t.snapshot, hub);
+        t.on_file_reset();
+        assert!(send(&mut t, select).is_none());
+        assert!(send(&mut t, arrived).is_none());
+        send(&mut t, "Join PU> shard[a]");
+        send(&mut t, host);
+        send(&mut t, "Update Shard Id> New Shard Id: b.");
+        assert!(send(&mut t, select).is_none());
+        assert!(send(&mut t, arrived).is_none());
+    }
+
+    #[test]
+    fn metadata_must_contain_a_human_readable_name() {
+        let mut t = tracker();
+        let lookup = "RequestLocationInventory> Location[123456789012]";
+        for label in [
+            "location_test",
+            "test ()",
+            "test (123456789012)",
+            "test (incomplete",
+        ] {
+            send(
+                &mut t,
+                &format!(
+                    "InitializeSlotMetadata_Success> Harvestable Slot Host [{label}][123456789012]"
+                ),
+            );
+            assert!(send(&mut t, lookup).is_none());
+        }
+        send(
+            &mut t,
+            "InitializeSlotMetadata_Success> Harvestable Slot Host [test (Seraphim Station)][123456789012]",
+        );
+        assert_eq!(
+            send(&mut t, lookup).unwrap().position.label(),
+            "Seraphim Station · Crusader · Stanton"
+        );
     }
 
     #[test]

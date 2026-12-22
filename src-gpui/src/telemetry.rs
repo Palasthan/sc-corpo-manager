@@ -152,13 +152,13 @@ impl Reading {
                 // Outermost first. Keep intermediate levels together for deeper hierarchies.
                 let places = location.hierarchy;
                 if let Some((system, rest)) = places.split_first() {
-                    reading.position.system_name.clone_from(&system.name);
+                    reading.position.system_name = system.name.trim().to_owned();
                     if let Some((leaf, parents)) = rest.split_last() {
-                        reading.position.location_name.clone_from(&leaf.name);
+                        reading.position.location_name = leaf.name.trim().to_owned();
                         reading.position.parent_name = parents
                             .iter()
                             .rev()
-                            .map(|p| p.name.as_str())
+                            .map(|p| p.name.trim())
                             .filter(|s| !s.is_empty())
                             .collect::<Vec<_>>()
                             .join(" · ");
@@ -444,6 +444,20 @@ pub(crate) mod tests {
         ]
         .into_iter()
         .filter_map(move |frame| progress.update(frame, true))
+    }
+
+    #[test]
+    fn non_medical_event_at_the_same_place_does_not_refresh_presence() {
+        let mut progress = Progress::new(Some(99));
+        assert!(progress.update(pu_frame(100, &[]), true).is_some());
+        assert!(progress.update(pu_frame(101, &[1]), true).is_none());
+        let mut frame = pu_frame(102, &[]);
+        let state = frame.actor.as_mut().unwrap().state.as_mut().unwrap();
+        for place in &mut state.location.as_mut().unwrap().hierarchy {
+            place.name.push(' ');
+        }
+        assert!(progress.update(frame, true).is_none());
+        assert!(progress.update(pu_frame(103, &[]), true).is_none());
     }
 
     #[test]

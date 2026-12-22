@@ -10,12 +10,8 @@ export interface PublicMember {
   id: string;
   handle: string;
   display_name: string;
-  rank: string;
   role: MemberRole;
   status: MemberStatus;
-  joined_at: string;
-  notes: string;
-  created_at: string;
   shard?: string;
   location?: string;
   system_name?: string;
@@ -39,12 +35,8 @@ interface MemberRow {
   handle: string;
   handle_key: string;
   display_name: string;
-  rank: string;
   role: string;
   status: string;
-  joined_at: string;
-  notes: string;
-  created_at: string;
 }
 
 interface PresenceRow {
@@ -84,12 +76,8 @@ function toPublicMember(row: MemberRow): PublicMember {
     id: row.id,
     handle: row.handle,
     display_name: row.display_name || row.handle,
-    rank: row.rank,
     role: sanitizeRole(row.role),
     status: sanitizeStatus(row.status),
-    joined_at: row.joined_at,
-    notes: row.notes,
-    created_at: row.created_at,
   };
 }
 
@@ -116,8 +104,8 @@ export function ensureMember(db: DbContext, handle: string): PublicMember {
   const existing = resolveMemberByHandle(db, handle);
   if (existing) return existing;
   const id = crypto.randomUUID();
-  db.run(`INSERT INTO members (id, handle, handle_key, display_name, created_at, directory_requires_token)
-          VALUES (?, ?, ?, ?, ?, 1)`, id, handle, normalizeKey(handle), handle, new Date().toISOString());
+  db.run(`INSERT INTO members (id, handle, handle_key, display_name, directory_requires_token)
+          VALUES (?, ?, ?, ?, 1)`, id, handle, normalizeKey(handle), handle);
   return memberById(db, id)!;
 }
 
@@ -182,16 +170,14 @@ export function updateOwnMemberProfile(
       : member.display_name;
   const status =
     patch.status !== undefined ? sanitizeStatus(patch.status) : member.status;
-  const notes = typeof patch.notes === "string" ? patch.notes : member.notes;
 
   const updated: PublicMember = {
     ...member,
     display_name: displayName,
     status,
-    notes,
   };
-  db.run(`UPDATE members SET display_name = ?, status = ?, notes = ?, directory_requires_token = 0 WHERE id = ?`,
-    updated.display_name, updated.status, updated.notes, updated.id);
+  db.run(`UPDATE members SET display_name = ?, status = ?, directory_requires_token = 0 WHERE id = ?`,
+    updated.display_name, updated.status, updated.id);
   return updated;
 }
 
@@ -230,7 +216,6 @@ export function createMemberWithToken(
     throw unprocessable("Le handle ne doit pas contenir d’espaces.");
   }
   const displayName = cleanText(body.display_name ?? "", 100, false) || handle;
-  const rank = cleanText(body.rank ?? "", 80, false);
   const key = normalizeKey(handle);
 
   const saved = resolveMemberByHandle(db, handle);
@@ -248,24 +233,19 @@ export function createMemberWithToken(
   const hash = memberTokenHash(token);
 
   const now = new Date().toISOString();
-  const today = now.slice(0, 10);
   const createdMember: PublicMember = {
     id,
     handle,
     display_name: displayName,
-    rank,
     role: "member",
     status: "active",
-    joined_at: today,
-    notes: "",
-    created_at: now,
   };
 
   db.transaction(() => {
     db.run(
-      `INSERT INTO members (id, handle, handle_key, display_name, rank, joined_at, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      id, handle, key, displayName, rank, today, now
+      `INSERT INTO members (id, handle, handle_key, display_name)
+       VALUES (?, ?, ?, ?)`,
+      id, handle, key, displayName
     );
     db.run(
       `INSERT INTO member_tokens (token_hash, member_id, created_at) VALUES (?, ?, ?)`,

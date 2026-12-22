@@ -215,7 +215,7 @@ impl Shell {
                             .children(members.unwrap_or_default().iter().take(5).map(|member| {
                                 summary_line(
                                     member.display_name.clone(),
-                                    format!("@{} · {}", member.handle, member.rank),
+                                    format!("@{}", member.handle),
                                     Some(presence_color(&member.presence_at, now)),
                                 )
                             }))

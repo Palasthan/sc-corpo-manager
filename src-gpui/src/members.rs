@@ -55,6 +55,29 @@ fn since(value: &str, now: Timestamp) -> String {
     }
 }
 
+fn preview_telemetry(
+    member: &Member,
+    reading: &crate::telemetry::Reading,
+    now: Timestamp,
+) -> Option<Member> {
+    let shard_changed = !reading.shard.is_empty() && reading.shard != member.shard;
+    // Keep the server timestamp once the local position has been acknowledged.
+    if reading.position.is_empty()
+        || (member.telemetry && !shard_changed && member.position == reading.position)
+    {
+        return None;
+    }
+    let mut row = member.clone();
+    row.position.clone_from(&reading.position);
+    row.location = reading.position.label();
+    row.telemetry = true;
+    if shard_changed {
+        row.shard.clone_from(&reading.shard);
+    }
+    row.presence_at = now.to_string();
+    Some(row)
+}
+
 impl Shell {
     pub(super) fn members(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(corporation) = self.corporation.as_ref() else {
@@ -71,18 +94,8 @@ impl Shell {
         let account = self.account.read(cx);
         let shared = members.unwrap_or_default();
         let local = account.local_telemetry().and_then(|reading| {
-            if reading.position.is_empty() {
-                return None;
-            }
             let id = &account.member()?.id;
-            let mut row = shared.iter().find(|m| &m.id == id)?.clone();
-            row.location = reading.position.label();
-            row.telemetry = true;
-            if !reading.shard.is_empty() {
-                row.shard.clone_from(&reading.shard);
-            }
-            row.presence_at = now.to_string();
-            Some(row)
+            preview_telemetry(shared.iter().find(|m| &m.id == id)?, reading, now)
         });
         let rows: Vec<_> = shared
             .iter()
@@ -290,11 +303,13 @@ fn member_row(member: &Member, now: Timestamp, telemetry: Option<u32>, shared: b
                 })
                 .child(format_shard(&member.shard)),
         )
-        .child(name_cell(if member.location.is_empty() {
-            "—".to_string()
-        } else {
-            member.location.clone()
-        }))
+        .child(name_cell(
+            if member.location.trim().bytes().all(|b| b.is_ascii_digit()) {
+                "—".to_string()
+            } else {
+                member.location.clone()
+            },
+        ))
         .child(date_cell().child(muted(date)))
 }
 
@@ -325,6 +340,34 @@ fn date_cell() -> Div {
 #[cfg(test)]
 mod presence_tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn stationary_telemetry_keeps_the_shared_timestamp() {
+        let now = "2026-12-13T12:00:00Z".parse().unwrap();
+        let member: Member = serde_json::from_value(serde_json::json!({
+            "id":"1","handle":"Ada","display_name":"Ada","shard":"a",
+            "telemetry":true,"location_name":"Orison","presence_at":"2026-12-13T11:48:00Z"
+        }))
+        .unwrap();
+        let mut reading = crate::telemetry::Reading {
+            state: 3,
+            position: member.position.clone(),
+            ..Default::default()
+        };
+        assert!(preview_telemetry(&member, &reading, now).is_none());
+        reading.shard = "a".into();
+        assert!(preview_telemetry(&member, &reading, now).is_none());
+        reading.shard = "b".into();
+        let preview = preview_telemetry(&member, &reading, now).unwrap();
+        assert_eq!(preview.shard, "b");
+        assert_eq!(preview.presence_at, now.to_string());
+        reading.shard.clear();
+        reading.position.location_name = "Daymar".into();
+        let preview = preview_telemetry(&member, &reading, now).unwrap();
+        assert_eq!(preview.location, "Daymar");
+        assert_eq!(preview.shard, "a");
+    }
+
     #[::core::prelude::v1::test]
     fn exact_presence_thresholds_and_durations() {
         let now = "2026-12-13T12:00:00Z".parse().unwrap();

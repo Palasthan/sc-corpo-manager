@@ -688,15 +688,11 @@ impl Authenticated {
         &self,
         handle: &str,
         display_name: Option<&str>,
-        rank: Option<&str>,
     ) -> Result<CreatedMemberResponse, ApiError> {
         let mut body = serde_json::Map::new();
         body.insert("handle".into(), json!(handle));
         if let Some(name) = display_name.map(str::trim).filter(|s| !s.is_empty()) {
             body.insert("display_name".into(), json!(name));
-        }
-        if let Some(rank) = rank.map(str::trim).filter(|s| !s.is_empty()) {
-            body.insert("rank".into(), json!(rank));
         }
         self.request_json(
             Method::POST,
@@ -1048,8 +1044,6 @@ pub struct Member {
     pub id: String,
     pub handle: String,
     pub display_name: String,
-    #[serde(default)]
-    pub rank: String,
     #[serde(default)]
     pub role: MemberRole,
     #[serde(default)]

@@ -81,7 +81,6 @@ pub struct Moderation {
     icon_search_input: Entity<InputState>,
     new_member_handle_input: Entity<InputState>,
     new_member_display_input: Entity<InputState>,
-    new_member_rank_input: Entity<InputState>,
     creating_member: bool,
     created_member: Option<CreatedMemberResponse>,
     create_member_feedback: Option<(String, bool)>,
@@ -122,8 +121,6 @@ impl Moderation {
             cx.new(|cx| InputState::new(window, cx).placeholder("Ex. NovaPilot (sans espaces)"));
         let new_member_display_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Par défaut, le handle"));
-        let new_member_rank_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Ex. Recrue, Pilote (optionnel)"));
         let member_search_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filtrer un membre…"));
 
@@ -141,11 +138,7 @@ impl Moderation {
                 }
             }));
         }
-        for input in [
-            &new_member_handle_input,
-            &new_member_display_input,
-            &new_member_rank_input,
-        ] {
+        for input in [&new_member_handle_input, &new_member_display_input] {
             subscriptions.push(
                 cx.subscribe_in(input, window, |this, _, event, window, cx| match event {
                     InputEvent::Change => {
@@ -180,7 +173,6 @@ impl Moderation {
             icon_search_input,
             new_member_handle_input,
             new_member_display_input,
-            new_member_rank_input,
             creating_member: false,
             created_member: None,
             create_member_feedback: None,
@@ -427,12 +419,6 @@ impl Moderation {
             .value()
             .trim()
             .to_owned();
-        let rank = self
-            .new_member_rank_input
-            .read(cx)
-            .value()
-            .trim()
-            .to_owned();
 
         self.creating_member = true;
         self.create_member_feedback = None;
@@ -441,7 +427,6 @@ impl Moderation {
             api.create_member(
                 &handle,
                 (!display_name.is_empty()).then_some(display_name.as_str()),
-                (!rank.is_empty()).then_some(rank.as_str()),
             )
         });
         let window_handle = window.window_handle();
@@ -464,8 +449,6 @@ impl Moderation {
                             this.new_member_handle_input
                                 .update(cx, |input, cx| input.set_value("", window, cx));
                             this.new_member_display_input
-                                .update(cx, |input, cx| input.set_value("", window, cx));
-                            this.new_member_rank_input
                                 .update(cx, |input, cx| input.set_value("", window, cx));
                         });
                     }
@@ -1027,19 +1010,6 @@ impl Moderation {
                             .child(div().text_sm().text_color(rgb(HEADING)).child("Nom affiché"))
                             .child(
                                 Input::new(&self.new_member_display_input)
-                                    .disabled(self.creating_member),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(180.))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().text_sm().text_color(rgb(HEADING)).child("Rang affiché"))
-                            .child(
-                                Input::new(&self.new_member_rank_input)
                                     .disabled(self.creating_member),
                             ),
                     ),

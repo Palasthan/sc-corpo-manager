@@ -41,17 +41,16 @@ describe("Auth, members & presence", () => {
     expect((await h.request("GET", "/v1/me", { token: TOKEN_ADA })).status).toBe(401);
   });
 
-  it("reuses legacy_users ID without granting legacy roles and survives token rotation", async () => {
-    const h = createTestHarness({}, 6);
+  it("keeps the existing member profile and role through token rotation", async () => {
+    const h = createTestHarness();
     h.runner.exec(
-      "INSERT INTO legacy_users (id, handle_key, username, display_name) VALUES (?, ?, ?, ?)",
+      "INSERT INTO members (id, handle_key, handle, display_name) VALUES (?, ?, ?, ?)",
       "legacy-ada-42",
       "ada",
       "Ada",
       "Commandant Ada"
     );
     h.seedTokens([{ token: TOKEN_ADA, handle: "Ada" }]);
-    applyMigrations(h.runner);
 
     const me1 = await h.request("GET", "/v1/me", { token: TOKEN_ADA });
     expect(me1.status).toBe(200);
@@ -91,6 +90,7 @@ describe("Auth, members & presence", () => {
     });
     expect(patched.status).toBe(200);
     expect(patched.json.status).toBe("away");
+    expect(patched.json).not.toHaveProperty("notes");
 
     const shipBody = {
       id: "ship_1",
@@ -137,16 +137,9 @@ describe("Auth, members & presence", () => {
   });
 
   it("presence uses authenticated member only, merges partial fields, and protects timestamps", async () => {
-    const h = createTestHarness({}, 6);
-    h.runner.exec(
-      "INSERT INTO legacy_users (id, handle_key, username, display_name) VALUES (?, ?, ?, ?)",
-      "legacy-ada",
-      "ada",
-      "Ada",
-      "Ada"
-    );
+    const h = createTestHarness();
     h.seedTokens([{ token: TOKEN_ADA, handle: "Ada" }]);
-    applyMigrations(h.runner);
+    const ada = await h.request("GET", "/v1/me", { token: TOKEN_ADA });
 
     const t1 = "2026-12-10T10:00:00.000Z";
     const t2 = "2026-12-10T11:00:00.000Z";
@@ -158,7 +151,7 @@ describe("Auth, members & presence", () => {
       body: { shard: "pub_eu_1", location: "Orison", presence_at: t1 },
     });
     expect(p1.status).toBe(200);
-    expect(p1.json.id).toBe("legacy-ada");
+    expect(p1.json.id).toBe(ada.json.id);
     expect(p1.json.shard).toBe("pub_eu_1");
 
     // Partial update merges shard

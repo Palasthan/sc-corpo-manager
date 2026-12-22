@@ -80,14 +80,15 @@ impl PresenceQueue {
         now: Instant,
         realtime: bool,
     ) {
-        let reading = reading.filter(|r| !r.position.is_empty());
         if self.live.as_ref() == reading {
             return;
         }
-        self.live = reading.cloned();
         // Cancel delayed updates from the previous source.
-        self.pending = None;
-        if let Some(reading) = reading {
+        if self.live.is_some() != reading.is_some() {
+            self.pending = None;
+        }
+        self.live = reading.cloned();
+        if let Some(reading) = reading.filter(|r| !r.position.is_empty()) {
             self.push(
                 PresenceSnapshot {
                     telemetry: true,
@@ -117,22 +118,22 @@ impl PresenceQueue {
     }
 
     fn redundant(&self, next: &PresenceSnapshot, server: Option<&crate::backend::Member>) -> bool {
-        if server.is_none()
-            && self.last_sent.as_ref().is_some_and(|last| {
-                last.telemetry == next.telemetry
-                    && last.shard == next.shard
-                    && last.position == next.position
-            })
-        {
-            return true;
-        }
-        server.is_some_and(|m| {
+        let (shard, position, telemetry) = if let Some(m) = server {
             let time = |s: &str| s.parse::<jiff::Timestamp>().ok();
-            time(&m.presence_at) > time(&next.updated_at)
-                || (m.telemetry == next.telemetry
-                    && (next.shard.is_empty() || next.shard == m.shard)
-                    && (next.position.is_empty() || next.position == m.position))
-        })
+            if time(&m.presence_at) > time(&next.updated_at) {
+                return true;
+            }
+            (&m.shard, &m.position, m.telemetry)
+        } else if let Some(last) = &self.last_sent {
+            (&last.shard, &last.position, last.telemetry)
+        } else {
+            return false;
+        };
+        // As in updateMemberPresenceV2, omitted fields are retained and a
+        // shard-only update keeps the source of the last known position.
+        (next.shard.is_empty() || &next.shard == shard)
+            && (next.position.is_empty()
+                || (next.telemetry == telemetry && &next.position == position))
     }
 
     fn failed(&mut self, error: &ApiError, snapshot: PresenceSnapshot, now: Instant) {
@@ -247,9 +248,14 @@ impl LiveBlueprints {
         self.folder = folder.clone();
         let Some(folder) = folder else { return };
         let (tx, rx) = async_channel::unbounded();
-        let monitor = Monitor::start(folder, detection, move |event| {
-            let _ = tx.try_send(event);
-        });
+        let monitor = Monitor::start(
+            folder,
+            detection,
+            self.presence.live.is_none(),
+            move |event| {
+                let _ = tx.try_send(event);
+            },
+        );
         let task = cx.spawn(async move |view, cx| {
             while let Ok(event) = rx.recv().await {
                 if view
@@ -270,6 +276,9 @@ impl LiveBlueprints {
         reading: Option<&crate::telemetry::Reading>,
         cx: &mut Context<Self>,
     ) {
+        if let Some((monitor, _)) = &mut self.listener {
+            monitor.set_log_positions(reading.is_none());
+        }
         self.presence.sync_telemetry(
             reading,
             Instant::now(),
@@ -1105,11 +1114,6 @@ mod tests {
                     });
                     data.update(cx, |d, cx| d.visit(Some(View::Members), cx));
                     live.update(cx, |v, cx| {
-                        v.watch(
-                            Some(folder.to_string_lossy().into_owned()),
-                            Detection::Off,
-                            cx,
-                        );
                         if telemetry {
                             v.sync_telemetry(
                                 Some(&crate::telemetry::Reading {
@@ -1124,6 +1128,11 @@ mod tests {
                                 cx,
                             );
                         }
+                        v.watch(
+                            Some(folder.to_string_lossy().into_owned()),
+                            Detection::Off,
+                            cx,
+                        );
                     });
                     entities = Some((account, data));
                     live
@@ -1440,6 +1449,85 @@ mod tests {
 #[cfg(test)]
 mod presence_tests {
     use super::{ApiError, Duration, Instant, PresenceQueue, PresenceSnapshot};
+
+    #[test]
+    fn a_live_stream_without_a_location_still_blocks_log_positions() {
+        let mut q = PresenceQueue::default();
+        let now = Instant::now();
+        let log = PresenceSnapshot {
+            shard: "a".into(),
+            ..Default::default()
+        };
+        q.push(log.clone(), now, true);
+        assert!(q.pending.is_some());
+        for state in [3, 2, 1] {
+            let reading = crate::telemetry::Reading {
+                state,
+                ..Default::default()
+            };
+            q.sync_telemetry(Some(&reading), now, true);
+            q.push(log.clone(), now, true);
+            q.failed(&ApiError::Backend("busy".into()), log.clone(), now);
+            assert!(q.pending.is_none());
+        }
+        q.sync_telemetry(None, now, true);
+        q.push(log.clone(), now, true);
+        assert_eq!(q.pending.unwrap().0, log);
+    }
+
+    #[test]
+    fn stationary_player_events_do_not_queue_another_position() {
+        let mut q = PresenceQueue::default();
+        let now = Instant::now();
+        let mut uploads = 0;
+        let mut alerts = 0;
+        for (status, events) in crate::telemetry::tests::stationary_player_updates() {
+            let crate::telemetry::Status::Live(reading) = status else {
+                panic!("expected live telemetry");
+            };
+            alerts += events.len();
+            q.sync_telemetry(Some(&reading), now, true);
+            if q.pending.take().is_some() {
+                uploads += 1;
+            }
+        }
+        assert_eq!(uploads, 1);
+        assert_eq!(alerts, 2);
+    }
+
+    #[test]
+    fn partial_updates_do_not_resend_the_same_presence() {
+        let member: crate::backend::Member = serde_json::from_value(serde_json::json!({
+            "id":"1","handle":"Ada","display_name":"Ada","shard":"a",
+            "location_name":"Orison","telemetry":true
+        }))
+        .unwrap();
+        let mut q = PresenceQueue::default();
+        let mut shard_only = PresenceSnapshot {
+            shard: "a".into(),
+            ..Default::default()
+        };
+        assert!(q.redundant(&shard_only, Some(&member)));
+        shard_only.shard = "b".into();
+        assert!(!q.redundant(&shard_only, Some(&member)));
+
+        let mut position_only = PresenceSnapshot {
+            telemetry: true,
+            position: member.position.clone(),
+            ..Default::default()
+        };
+        q.last_sent = Some(PresenceSnapshot {
+            shard: "a".into(),
+            ..position_only.clone()
+        });
+        assert!(q.redundant(&position_only, None));
+        position_only.telemetry = false;
+        assert!(!q.redundant(&position_only, None));
+        position_only.position.location_name = "Daymar".into();
+        position_only.telemetry = true;
+        assert!(!q.redundant(&position_only, None));
+    }
+
     #[test]
     fn telemetry_supersedes_logs_and_source_changes_are_not_duplicates() {
         let now = Instant::now();
@@ -1460,6 +1548,12 @@ mod presence_tests {
         q.sync_telemetry(Some(&reading), now, true);
         q.push(log.clone(), now, true);
         q.sync_telemetry(Some(&reading), now + Duration::from_secs(1), true);
+        q.sync_telemetry(
+            Some(&crate::telemetry::Reading::default()),
+            now + Duration::from_secs(1),
+            true,
+        );
+        q.push(log.clone(), now + Duration::from_secs(1), true);
         let (snapshot, due) = q.pending.take().unwrap();
         assert_eq!(snapshot.position, reading.position);
         assert!(snapshot.telemetry);

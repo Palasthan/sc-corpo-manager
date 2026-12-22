@@ -339,12 +339,15 @@ impl Connection {
         cx.notify();
     }
 
-    pub(crate) fn local_telemetry(&self) -> Option<&Reading> {
+    pub(crate) fn active_telemetry(&self) -> Option<&Reading> {
         let Status::Live(reading) = &self.telemetry.status else {
             return None;
         };
-        (self.preferences.use_telemetry && reading.state == 3 && self.member().is_some())
-            .then_some(reading)
+        (self.preferences.use_telemetry && self.member().is_some()).then_some(reading)
+    }
+
+    pub(crate) fn local_telemetry(&self) -> Option<&Reading> {
+        self.active_telemetry().filter(|reading| reading.state == 3)
     }
 
     fn forget_telemetry(&mut self, window: &mut Window, cx: &mut Context<Self>) {

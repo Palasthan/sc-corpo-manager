@@ -143,16 +143,16 @@ mod tests {
         }"#,
         )
         .unwrap();
-        open("https://example.test/exec", "pilot1")
+        open("https://example.test", "pilot1")
             .save(&expense)
             .unwrap();
-        let other_member = open("https://example.test/exec", "pilot2");
-        let other_endpoint = open("https://other.test/exec", "pilot1");
+        let other_member = open("https://example.test", "pilot2");
+        let other_endpoint = open("https://other.test", "pilot1");
         assert!(other_member.load().unwrap().0.is_empty());
         assert!(other_endpoint.load().unwrap().0.is_empty());
         other_member.remove(&expense.id).unwrap();
         other_endpoint.remove(&expense.id).unwrap();
-        let restarted = open("https://example.test/exec", "pilot1");
+        let restarted = open("https://example.test", "pilot1");
         std::fs::write(
             directory
                 .path()

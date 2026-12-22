@@ -189,7 +189,7 @@ impl BlueprintImport {
         };
         self.busy = true;
         self.error = None;
-        self.progress = Some("Envoi de la sélection au classeur…".into());
+        self.progress = Some("Envoi de la sélection au serveur…".into());
         let api = self.api.clone();
         #[cfg(windows)]
         let pending_write = crate::updates::PendingWrite::new();

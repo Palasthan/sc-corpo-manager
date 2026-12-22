@@ -5,7 +5,7 @@ import type { DbContext } from "./helpers";
 type OldToken = { token_hash: string; handle: string; created_at: string; revoked_at: string | null };
 export type HistoricalUser = { id: string; username: string; display_name: string };
 
-// Only V6 upgrades and historical sheet imports reproduce the old IDs.
+// Only V6 upgrades and historical snapshot imports reproduce the old IDs.
 // Priority: saved profile, historical user, then token-only identity.
 export function importIdentities(db: DbContext, tokens: OldToken[], users: Iterable<HistoricalUser>) {
   const ids = new Map(db.all<{ id: string; handle_key: string }>("SELECT id, handle_key FROM members")

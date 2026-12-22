@@ -290,7 +290,7 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
     return c.json({ ticket });
   });
 
-  // Bootstrap (grouped read replacing list_many)
+  // Bootstrap (lecture groupée de ressources)
   app.get("/v1/bootstrap", (c) => {
     const raw = c.req.query("resources") ?? "";
     const names = [...new Set(raw.split(",").map((s) => s.trim()).filter(Boolean))];

@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import { memberTokenHash } from "../src/auth";
 import { ADMIN_KEY, createTestHarness, TOKEN_ADA, TOKEN_LIN } from "./helpers";
 
-describe("Admin endpoints & Google Sheets migration import/export", () => {
-  it("protects /v1/admin/* with ADMIN_API_KEY and imports a complete Sheet snapshot cleanly", async () => {
+describe("Admin endpoints & snapshot import/export", () => {
+  it("protects /v1/admin/* with ADMIN_API_KEY and imports a complete snapshot cleanly", async () => {
     const h = createTestHarness();
 
     expect((await h.request("GET", "/v1/admin/tokens")).status).toBe(403);

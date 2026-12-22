@@ -778,7 +778,7 @@ impl Render for Tricount {
                                 )
                             }))
                             .when(!busy && data.error.is_none() && snapshot.is_some() && revision.is_none(), |panel| {
-                                panel.child(muted("Mets à jour le déploiement Apps Script pour confirmer les règlements."))
+                                panel.child(muted("Mets à jour le serveur backend pour confirmer les règlements."))
                             }),
                     ),
             )

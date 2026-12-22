@@ -16,7 +16,7 @@ Le backend est une API REST **Cloudflare Workers + Durable Object (SQLite)** (gr
 
 ### 1. Déployer le backend Cloudflare (`server/`)
 
-Le guide détaillé de mise en place, migration depuis Google Sheets et administration quotidienne se trouve dans [`audit/specs`](audit/specs/creation-backend.md) (et la spécification technique complète dans [`audit/specs`](audit/specs/migration-backend.md)).
+Le backend est hébergé sur Cloudflare Workers avec un Durable Object SQLite (`server/`).
 
 En résumé depuis `server/` (Node.js LTS requis) :
 
@@ -36,7 +36,7 @@ npm --prefix server test
 npm --prefix server run dev
 ```
 
-Pour migrer un ancien classeur Google Sheets, utilise [`server/scripts/export-apps-script.gs`](server/scripts/export-apps-script.gs) puis importe le JSON via `POST /v1/admin/import`. Les anciens scripts Apps Script restent archivés dans [`google-sheet/`](google-sheet/) le temps de la bascule.
+Pour sauvegarder ou restaurer les données, utilise les routes d’administration `GET /v1/admin/export` et `POST /v1/admin/import` avec l’en-tête `X-Admin-Key`.
 
 #### Créer un membre
 
@@ -96,7 +96,7 @@ pour la même URL peut être restauré.
 Sur Windows x64, télécharge et lance le fichier `CorpoManager-…-windows-x64-setup.exe`
 depuis [GitHub Releases](https://github.com/Palasthan/sc-corpo-manager/releases/latest).
 L’application s’installe pour ton compte Windows et apparaît dans le menu Démarrer.
-Au premier lancement, configure l’URL Apps Script communiquée au groupe et saisis ton jeton membre.
+Au premier lancement, configure l’URL du serveur backend communiquée au groupe et saisis ton jeton membre.
 
 Quand **Mettre à jour** apparaît, clique dessus. Corpo Manager télécharge et vérifie
 l’installateur, termine les écritures en cours, puis se ferme pour appliquer la mise à jour.
@@ -106,7 +106,7 @@ fenêtres 3D RSI, et relance l’installateur de la dernière release.
 
 ## Utilisation
 
-Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
+Le dock donne accès aux onglets principaux (ainsi qu’à **Modération** pour les modérateurs et administrateurs ; **Fonderie** est actuellement masquée dans l’interface). **F11** bascule le plein écran.
 
 - **Mon hangar** rassemble la flotte, les opérations, le suivi du raffinage, les blueprints et
   le solde Tricount d’un membre. **Tableau de bord** affiche les compteurs de la corporation
@@ -129,8 +129,7 @@ Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
   Les anciennes inscriptions **Inscrit** apparaissent comme **Invité**, et **Réserve** devient **Peut-être**.
   La bulle sur chaque événement indique son nombre de messages. Tous les membres peuvent lire et écrire
   dans la discussion de la fiche. Les auteurs peuvent corriger ou supprimer leurs messages et l’organisateur
-  peut modérer le fil. La discussion ouverte s’actualise toutes les 30 secondes lorsque la fenêtre est active.
-  Le premier envoi crée la feuille `operation_messages` dans le classeur du déploiement.
+  peut modérer le fil. La discussion ouverte se met à jour en temps réel par WebSocket et s’actualise toutes les 30 secondes lorsque la fenêtre est active.
 - **Tricount** partage les dépenses et gains en aUEC entiers. Le payeur ou destinataire du gain
   est coché par défaut. Ajoute les participants externes un par un avec **+**.
   Seul le déclarant peut supprimer sa ligne. Une ligne ancienne dont l’auteur est inconnu
@@ -138,7 +137,7 @@ Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
   Un bénéficiaire membre confirme la réception. Pour un virement vers un joueur externe,
   le membre qui l’a envoyé confirme. Tout membre connecté peut valider un virement entre deux
   joueurs externes. L’historique se déploie sous **Règlements reçus**.
-- **Fonderie** suit les dépôts, l’heure de fin, la quantité estimée et la récupération du produit.
+- **Fonderie** *(actuellement désactivée dans le dock)* suit les dépôts, l’heure de fin, la quantité estimée et la récupération du produit.
 - **Stockage → Minerais** gère les dépôts du membre connecté, les lots par lieu et le déplacement
   de plusieurs lots filtrés. Les quantités de lots identiques s’additionnent au millième.
   Dans **Ajouter des lots → Capturer avec l’OCR**, survole une infobulle en jeu et appuie sur
@@ -151,8 +150,7 @@ Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
   le lieu enregistré quand tu modifies un lot existant.
 - **Stockage → Composants** permet de consulter les composants de la corporation, de les filtrer
   et de les trier. Dans **+ Ajouter des lots**, sélectionne le composant et le lieu pour chaque
-  exemplaire. Tu peux modifier ou supprimer tes propres dépôts. Publie la
-  version Apps Script qui prend en charge les composants avant de distribuer le client.
+  exemplaire. Tu peux modifier ou supprimer tes propres dépôts.
 - **Salvage** suit les sessions, l’équipage, les volumes, la vente, le partage et les estimations UEX.
 - **News** filtre les Comm-links par canal et ouvre la traduction française lorsqu’elle est disponible.
 - Dans **Paramètres → Apparence**, les vidéos d’intro sont désactivées par défaut.
@@ -204,18 +202,26 @@ Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
   Dans **Importer depuis le jeu**,
   analyse les journaux du dossier enregistré dans les paramètres, associe les recettes à identifier,
   puis partage ta sélection. L’application réutilise le dossier et les associations
-  d’OrgaBlueprint stockés dans `%LOCALAPPDATA%\OrgaBlueprint`. Pour fusionner les anciens noms de
-  recettes, utilise **Corpo Manager → Normaliser les noms depuis le Wiki** dans le classeur.
+  d’OrgaBlueprint stockés dans `%LOCALAPPDATA%\OrgaBlueprint`. Pour fusionner et normaliser
+  d’anciens noms de recettes depuis le Wiki, utilise la route d’administration
+  `POST /v1/admin/blueprints/normalize`.
+- **Modération** *(réservé aux modérateurs et administrateurs)* permet d’envoyer des annonces
+  en temps réel personnalisées (titre, texte, couleur, icône Lucide, son et destinataires),
+  de créer un membre avec génération immédiate de son jeton, et — pour les administrateurs —
+  d’attribuer ou révoquer le rôle de modérateur.
 
 Les déclarations en attente dans Tricount, Fonderie, Stockage et Salvage peuvent être réessayées
-avec le même compte et le même déploiement après redémarrage.
+avec le même compte et le même serveur après redémarrage.
 
 ## Structure des données
 
-Dans le classeur partagé, l’onglet `corpo` contient une ligne par enregistrement et les
-colonnes `table`, `id` et `json`. Les tables couvrent les membres, la flotte, les opérations,
-les inscriptions, le Tricount, la fonderie, le stockage et le salvage. Le catalogue des
-possessions est dans l’onglet `Blueprints`.
+Les données sont stockées dans le Durable Object SQLite du Worker (`server/src/db/schema.ts`).
+Les tables couvrent notamment les comptes et jetons (`members`, `member_tokens`), la présence
+(`member_presence`, `member_presence_v2`), la flotte (`ships`), le planning (`operations`,
+`participants`, `operation_messages`), le Tricount (`expenses`, `expense_receipts`), la fonderie
+(`refinery_jobs`), les stocks (`stock_lots`, `stock_deposit_receipts`, `component_stock`), le
+salvage (`salvage_sessions`), les blueprints (`blueprints`, `blueprint_holders`,
+`blueprint_wishlist`) et la déduplication des alertes (`player_alert_receipts`).
 
 ### Alertes d’incapacité et de mort
 
@@ -280,7 +286,7 @@ et les jetons révoqués restent révoqués.
 - La migration 7 conserve en priorité l’ID de `members`, puis l’ancien ID utilisateur.
   Pour les comptes créés uniquement par jeton, elle enregistre l’ID que l’ancien
   serveur calculait à partir du handle normalisé.
-- La migration 8 supprime `legacy_users`. Les anciens classeurs restent compatibles.
+- La migration 8 supprime `legacy_users`. Les anciens snapshots d’import restent compatibles.
   L’import intègre les lignes `users` directement dans `members` selon le même ordre
   de priorité. Le compteur `counts.members` inclut tous les comptes ainsi créés.
 - La migration 9 supprime définitivement les colonnes `rank`, `joined_at`, `notes` et
@@ -302,7 +308,8 @@ et les jetons révoqués restent révoqués.
 | `src-gpui/` | Application de bureau, interface GPUI et exécutable Windows |
 | `src-core/` | Stockage, jetons et analyse des journaux du jeu, avec ressources embarquées |
 | `server/` | Backend REST v4 Cloudflare Workers (Hono + TypeScript + Durable Object SQLite) |
-| `google-sheet/` | Ancien backend Apps Script conservé le temps de la bascule |
+| `minerai-ocr/` | Compagnon Python OCR pour la capture des infobulles de minerais |
+| `packaging/` | Scripts de génération et de signature de l’installateur Windows (Inno Setup) |
 
 ### Vérifications locales
 

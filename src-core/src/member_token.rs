@@ -229,12 +229,12 @@ mod tests {
         let directory = tempfile::tempdir().map_err(|error| error.to_string())?;
         let path = directory.path().join("corpo-member-token.dat");
         let saved = CorpoToken {
-            endpoint: "https://example.test/exec".into(),
+            endpoint: "https://example.test".into(),
             token: "token-from-another-session".into(),
         };
         let contents = serde_json::to_string(&saved).map_err(|error| error.to_string())?;
         save_member_token(&path, &contents).map_err(|error| error.to_string())?;
-        forget_corpo_token_at(&path, "https://unrelated.test/exec", Some(&saved.token))?;
+        forget_corpo_token_at(&path, "https://unrelated.test", Some(&saved.token))?;
         forget_corpo_token_at(&path, &saved.endpoint, Some("previous-token"))?;
         assert!(load_corpo_token(&path)?.is_some());
         forget_corpo_token_at(&path, &saved.endpoint, Some(&saved.token))?;

@@ -1120,8 +1120,10 @@ impl SalvageDetail {
             return;
         };
         let Some(revision) = session.revision.clone() else {
-            self.error =
-                Some("Publie Code.gs à jour et actualise les sessions avant de clôturer.".into());
+            self.error = Some(
+                "Mets à jour le serveur backend et actualise les sessions avant de clôturer."
+                    .into(),
+            );
             cx.notify();
             return;
         };

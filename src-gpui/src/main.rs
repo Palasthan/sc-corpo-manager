@@ -53,6 +53,7 @@ mod vehicles;
 mod wiki;
 
 use gpui_kit::{
+    base::Disableable,
     component::{
         WindowExt,
         button::{Button, ButtonVariants},
@@ -132,8 +133,16 @@ enum InvitationDialog {
     Finished,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TelemetryPromptDialog {
+    Pending,
+    Open,
+    Finished,
+}
+
 struct Shell {
     invitations: InvitationDialog,
+    telemetry_prompt: TelemetryPromptDialog,
     #[cfg(windows)]
     checking_release_notes: bool,
     #[cfg(windows)]
@@ -202,6 +211,7 @@ impl Shell {
             #[cfg(windows)]
             intro: None,
             invitations: InvitationDialog::Pending,
+            telemetry_prompt: TelemetryPromptDialog::Pending,
             #[cfg(windows)]
             checking_release_notes: false,
             #[cfg(windows)]
@@ -271,6 +281,7 @@ impl Shell {
         }
         self.show_release_notes(window, cx);
         self.sync_invitations(window, cx);
+        self.sync_telemetry_prompt(window, cx);
     }
 
     fn reset_invitations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -278,6 +289,99 @@ impl Shell {
             window.close_dialog(cx);
         }
         self.invitations = InvitationDialog::Pending;
+    }
+
+    fn reset_telemetry_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.telemetry_prompt == TelemetryPromptDialog::Open {
+            window.close_dialog(cx);
+        }
+        self.telemetry_prompt = TelemetryPromptDialog::Pending;
+    }
+
+    fn sync_telemetry_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.telemetry_prompt == TelemetryPromptDialog::Finished {
+            return;
+        }
+        #[cfg(windows)]
+        if self.intro.is_some()
+            || self.startup_update != updates::StartupGate::Open
+            || self.checking_release_notes
+            || matches!(self.release_notes, updates::ReleaseNotesState::Pending(_))
+        {
+            return;
+        }
+        if self.invitations != InvitationDialog::Finished {
+            return;
+        }
+        if self.telemetry_prompt == TelemetryPromptDialog::Open {
+            if self.account.read(cx).watching_telemetry() {
+                window.close_dialog(cx);
+                self.telemetry_prompt = TelemetryPromptDialog::Finished;
+            } else {
+                window.refresh();
+            }
+            return;
+        }
+        if !self.account.read(cx).needs_telemetry_passphrase() || window.has_active_dialog(cx) {
+            return;
+        }
+        self.telemetry_prompt = TelemetryPromptDialog::Open;
+        let account = self.account.clone();
+        let shell = cx.weak_entity();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let close_shell = shell.clone();
+            let close_account = account.clone();
+            let later_shell = shell.clone();
+            let later_account = account.clone();
+            let submit_account = account.clone();
+            let busy = account.read(cx).telemetry_prompt_busy();
+            let can_submit = account.read(cx).telemetry_prompt_can_submit(cx);
+            dialog
+                .title(heading("Télémétrie Star Citizen"))
+                .width(px(520.))
+                .child(account.read(cx).telemetry_prompt_body())
+                .on_close(move |_, _, cx| {
+                    close_account.update(cx, |account, cx| account.dismiss_telemetry_prompt(cx));
+                    let _ = close_shell.update(cx, |shell, _| {
+                        shell.telemetry_prompt = TelemetryPromptDialog::Finished;
+                    });
+                })
+                .footer(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("telemetry-prompt-later")
+                                .ghost()
+                                .label("Plus tard")
+                                .disabled(busy)
+                                .on_click(move |_, window, cx| {
+                                    later_account.update(cx, |account, cx| {
+                                        account.dismiss_telemetry_prompt(cx);
+                                    });
+                                    let _ = later_shell.update(cx, |shell, _| {
+                                        shell.telemetry_prompt = TelemetryPromptDialog::Finished;
+                                    });
+                                    window.close_dialog(cx);
+                                }),
+                        )
+                        .child(
+                            Button::new("telemetry-prompt-submit")
+                                .primary()
+                                .label(if busy { "Vérification…" } else { "Valider" })
+                                .disabled(!can_submit)
+                                .on_click(move |_, window, cx| {
+                                    submit_account.update(cx, |account, cx| {
+                                        account.submit_telemetry_prompt(window, cx);
+                                    });
+                                }),
+                        ),
+                )
+        });
+        self.account.update(cx, |account, cx| {
+            account.focus_telemetry_input(window, cx);
+        });
     }
 
     fn sync_invitations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -314,6 +418,7 @@ impl Shell {
                 window.close_dialog(cx);
             }
             self.invitations = InvitationDialog::Finished;
+            self.sync_telemetry_prompt(window, cx);
             return;
         }
         if self.invitations == InvitationDialog::Open {
@@ -338,15 +443,17 @@ impl Shell {
                     account.read(cx).accent().color(),
                     cx,
                 ))
-                .on_close(move |_, _, cx| {
-                    let _ = close.update(cx, |shell, _| {
-                        shell.invitations = InvitationDialog::Finished
+                .on_close(move |_, window, cx| {
+                    let _ = close.update(cx, |shell, cx| {
+                        shell.invitations = InvitationDialog::Finished;
+                        cx.defer_in(window, Shell::sync_telemetry_prompt);
                     });
                 })
                 .footer(Button::new("dismiss-invitations").label("Fermer").on_click(
                     move |_, window, cx| {
-                        let _ = dismiss.update(cx, |shell, _| {
-                            shell.invitations = InvitationDialog::Finished
+                        let _ = dismiss.update(cx, |shell, cx| {
+                            shell.invitations = InvitationDialog::Finished;
+                            cx.defer_in(window, Shell::sync_telemetry_prompt);
                         });
                         window.close_dialog(cx);
                     },
@@ -370,6 +477,7 @@ impl Shell {
                     window.close_sheet(cx);
                 }
                 self.reset_invitations(window, cx);
+                self.reset_telemetry_prompt(window, cx);
                 table_sort::reset(cx);
                 self.members_timer = None;
                 self.page = Page::Dashboard;
@@ -543,11 +651,13 @@ impl Shell {
                     live.sync_telemetry(telemetry.as_ref(), cx);
                 });
             }
+            self.sync_telemetry_prompt(window, cx);
         } else {
             if self.page.has_sheet() && self.corporation.is_some() {
                 window.close_sheet(cx);
             }
             self.reset_invitations(window, cx);
+            self.reset_telemetry_prompt(window, cx);
             self.corporation = None;
             self.fleet = None;
             self.news = None;

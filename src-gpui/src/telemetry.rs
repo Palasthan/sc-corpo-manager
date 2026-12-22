@@ -178,8 +178,9 @@ fn grpc_error(status: tonic::Status) -> Status {
     }
 }
 
-async fn connect(key: &str) -> Result<tonic::Streaming<Frame>, Status> {
-    let channel = Endpoint::from_static(ADDRESS)
+async fn connect_at(address: &str, key: Option<&str>) -> Result<tonic::Streaming<Frame>, Status> {
+    let channel = Endpoint::from_shared(address.to_owned())
+        .map_err(|_| Status::Unavailable)?
         .connect_timeout(Duration::from_secs(2))
         .connect()
         .await
@@ -187,11 +188,13 @@ async fn connect(key: &str) -> Result<tonic::Streaming<Frame>, Status> {
     let mut client = Grpc::new(channel).max_decoding_message_size(1024 * 1024);
     client.ready().await.map_err(|_| Status::Unavailable)?;
     let mut request = Request::new(Empty {});
-    let mut auth = format!("Bearer {key}")
-        .parse::<tonic::metadata::AsciiMetadataValue>()
-        .map_err(|_| Status::Rejected)?;
-    auth.set_sensitive(true);
-    request.metadata_mut().insert("authorization", auth);
+    if let Some(key) = key {
+        let mut auth = format!("Bearer {key}")
+            .parse::<tonic::metadata::AsciiMetadataValue>()
+            .map_err(|_| Status::Rejected)?;
+        auth.set_sensitive(true);
+        request.metadata_mut().insert("authorization", auth);
+    }
     client
         .server_streaming(
             request,
@@ -201,6 +204,37 @@ async fn connect(key: &str) -> Result<tonic::Streaming<Frame>, Status> {
         .await
         .map(|response| response.into_inner())
         .map_err(grpc_error)
+}
+
+async fn connect(key: &str) -> Result<tonic::Streaming<Frame>, Status> {
+    connect_at(ADDRESS, Some(key)).await
+}
+
+fn probe_status_requires_passphrase(
+    result: Result<Result<(), Status>, tokio::time::error::Elapsed>,
+) -> bool {
+    matches!(result, Ok(Err(Status::Rejected)))
+}
+
+async fn probe_at(address: &str) -> bool {
+    let outcome = timeout(Duration::from_millis(1500), async {
+        connect_at(address, None).await.map(|_| ())
+    })
+    .await;
+    probe_status_requires_passphrase(outcome)
+}
+
+pub(crate) fn probe_requires_passphrase() -> async_channel::Receiver<bool> {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let active = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map(|rt| rt.block_on(probe_at(ADDRESS)))
+            .unwrap_or(false);
+        let _ = tx.send_blocking(active);
+    });
+    rx
 }
 
 // A listening socket and even a successful RPC do not imply that frames are flowing.
@@ -356,6 +390,28 @@ mod tests {
             grpc_error(tonic::Status::unauthenticated("")),
             Status::Rejected
         ));
+    }
+
+    #[test]
+    fn probe_only_flags_unauthenticated_telemetry_servers() {
+        assert!(probe_status_requires_passphrase(Ok(Err(Status::Rejected))));
+        assert!(!probe_status_requires_passphrase(Ok(Err(
+            Status::Unreachable
+        ))));
+        assert!(!probe_status_requires_passphrase(Ok(Err(
+            Status::Unavailable
+        ))));
+        assert!(!probe_status_requires_passphrase(Ok(Err(Status::Inactive))));
+        assert!(!probe_status_requires_passphrase(Ok(Ok(()))));
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        assert!(!rt.block_on(probe_at(&format!("http://{addr}"))));
     }
 
     #[test]

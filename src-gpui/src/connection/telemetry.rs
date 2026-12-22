@@ -23,6 +23,9 @@ pub(super) struct Telemetry {
     input: Entity<InputState>,
     status: Status,
     task: Option<Task<()>>,
+    probe_task: Option<Task<()>>,
+    prompt_needed: bool,
+    prompt_dismissed: bool,
     key: Option<String>,
     pending_save: bool,
     storage_error: Option<&'static str>,
@@ -47,6 +50,9 @@ impl Telemetry {
             input,
             status: Status::Missing,
             task: None,
+            probe_task: None,
+            prompt_needed: false,
+            prompt_dismissed: false,
             key: None,
             pending_save: false,
             storage_error: None,
@@ -55,6 +61,9 @@ impl Telemetry {
 
     pub(super) fn stop(&mut self) {
         self.task = None;
+        self.probe_task = None;
+        self.prompt_needed = false;
+        self.prompt_dismissed = false;
         self.status = Status::Missing;
         self.key = None;
         self.pending_save = false;
@@ -106,8 +115,136 @@ impl Connection {
             Err(_) => {
                 self.telemetry.storage_error = Some("Impossible de lire la passphrase protégée.")
             }
-            Ok(None) => {}
+            Ok(None) => {
+                if self.preferences.use_telemetry {
+                    self.start_telemetry_probe(cx);
+                }
+            }
         }
+    }
+
+    fn start_telemetry_probe(&mut self, cx: &mut Context<Self>) {
+        if self.signed_out()
+            || !self.preferences.use_telemetry
+            || self.telemetry.key.is_some()
+            || self.telemetry.prompt_dismissed
+            || self.telemetry.prompt_needed
+        {
+            return;
+        }
+        self.telemetry.probe_task = None;
+        let executor = cx.background_executor().clone();
+        self.telemetry.probe_task = Some(cx.spawn(async move |account, cx| {
+            loop {
+                let detected = telemetry::probe_requires_passphrase()
+                    .recv()
+                    .await
+                    .unwrap_or(false);
+                if detected {
+                    let _ = account.update(cx, |this, cx| {
+                        this.telemetry.probe_task = None;
+                        if this.preferences.use_telemetry
+                            && this.telemetry.key.is_none()
+                            && !this.telemetry.prompt_dismissed
+                        {
+                            this.telemetry.prompt_needed = true;
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+                executor.timer(Duration::from_secs(15)).await;
+                let keep_probing = account
+                    .read_with(cx, |this, _| {
+                        !this.signed_out()
+                            && this.preferences.use_telemetry
+                            && this.telemetry.key.is_none()
+                            && !this.telemetry.prompt_dismissed
+                            && !this.telemetry.prompt_needed
+                    })
+                    .unwrap_or(false);
+                if !keep_probing {
+                    return;
+                }
+            }
+        }));
+    }
+
+    pub(crate) fn needs_telemetry_passphrase(&self) -> bool {
+        !self.signed_out()
+            && !self.needs_game_setup()
+            && self.preferences.use_telemetry
+            && !self.telemetry.prompt_dismissed
+            && self.telemetry.prompt_needed
+            && (self.telemetry.key.is_none() || matches!(self.telemetry.status, Status::Rejected))
+    }
+
+    pub(crate) fn telemetry_prompt_busy(&self) -> bool {
+        matches!(self.telemetry.status, Status::Checking)
+    }
+
+    pub(crate) fn telemetry_prompt_can_submit(&self, cx: &App) -> bool {
+        !self.telemetry_prompt_busy() && !self.telemetry.input.read(cx).value().trim().is_empty()
+    }
+
+    pub(crate) fn submit_telemetry_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.verify_telemetry(window, cx);
+    }
+
+    pub(crate) fn dismiss_telemetry_prompt(&mut self, cx: &mut Context<Self>) {
+        self.telemetry.prompt_dismissed = true;
+        self.telemetry.prompt_needed = false;
+        self.telemetry.probe_task = None;
+        if self.telemetry.pending_save {
+            self.telemetry.task = None;
+            self.telemetry.key = None;
+            self.telemetry.pending_save = false;
+            self.telemetry.status = Status::Missing;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn focus_telemetry_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.telemetry
+            .input
+            .read(cx)
+            .focus_handle(cx)
+            .focus(window, cx);
+    }
+
+    pub(crate) fn telemetry_prompt_body(&self) -> Div {
+        let state = &self.telemetry;
+        let busy = matches!(state.status, Status::Checking);
+        let rejected = matches!(state.status, Status::Rejected);
+        let show_status = !matches!(state.status, Status::Missing);
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(muted(if rejected && !state.pending_save {
+                "La télémétrie Star Citizen est active, mais la passphrase enregistrée a été refusée par le jeu. Copie la passphrase actuelle depuis les options de Star Citizen."
+            } else {
+                "La télémétrie Star Citizen est active sur ce PC, mais aucune passphrase n’est encore configurée dans Corpo Manager. Copie Game Telemetry Passphrase dans les options du jeu (Comms, FOIP, VR & Head Tracking) pour activer le suivi."
+            }))
+            .child(
+                Input::new(&state.input)
+                    .accessibility_id("dialog.telemetry-passphrase")
+                    .w_full()
+                    .disabled(busy),
+            )
+            .when(show_status, |panel| {
+                panel.child(notice(
+                    "telemetry-prompt-status",
+                    state.description(),
+                    rejected || matches!(state.status, Status::Unreachable | Status::Inactive | Status::Unavailable),
+                ))
+            })
+            .when_some(state.storage_error, |panel, error| {
+                panel.child(notice("telemetry-prompt-storage", error, true))
+            })
+            .child(muted(
+                "La passphrase vérifiée est chiffrée localement par Windows et ne quitte jamais ton PC.",
+            ))
     }
 
     fn verify_telemetry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -129,14 +266,20 @@ impl Connection {
 
     fn accept_status(&mut self, status: Status, cx: &mut Context<Self>) {
         let state = &mut self.telemetry;
-        if status.active()
-            && state.pending_save
-            && let Some(key) = &state.key
-        {
-            state.storage_error = remember_telemetry_key(key)
-                .err()
-                .map(|_| "Passphrase utilisable pour cette session seulement.");
-            state.pending_save = false;
+        if status.active() {
+            state.prompt_needed = false;
+            state.probe_task = None;
+            if state.pending_save
+                && let Some(key) = &state.key
+            {
+                state.storage_error = remember_telemetry_key(key)
+                    .err()
+                    .map(|_| "Passphrase utilisable pour cette session seulement.");
+                state.pending_save = false;
+            }
+        } else if matches!(status, Status::Rejected) && !state.prompt_dismissed {
+            state.prompt_needed = true;
+            state.probe_task = None;
         }
         state.status = status;
         cx.notify();
@@ -210,6 +353,7 @@ impl Connection {
 
     fn forget_telemetry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.telemetry.stop();
+        self.telemetry.prompt_dismissed = true;
         self.telemetry
             .input
             .update(cx, |input, cx| input.set_value("", window, cx));
@@ -316,6 +460,13 @@ mod tests {
                         assert!(a.telemetry.key.is_some() && a.telemetry.task.is_none());
                         a.forget_telemetry(window, cx);
                         assert!(read_telemetry_key().unwrap().is_none());
+                        assert!(!a.needs_telemetry_passphrase());
+                        // Simulate a new session detecting an active telemetry server without a passphrase.
+                        a.telemetry.prompt_dismissed = false;
+                        a.telemetry.prompt_needed = true;
+                        assert!(a.needs_telemetry_passphrase());
+                        a.dismiss_telemetry_prompt(cx);
+                        assert!(!a.needs_telemetry_passphrase());
                     });
                     account
                 })

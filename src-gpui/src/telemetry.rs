@@ -237,60 +237,90 @@ pub(crate) fn probe_requires_passphrase() -> async_channel::Receiver<bool> {
     rx
 }
 
-// A listening socket and even a successful RPC do not imply that frames are flowing.
-#[derive(Default)]
-struct Progress {
-    last: Option<u64>,
-}
-
-impl Progress {
-    fn advanced(&mut self, frame: &Frame) -> bool {
-        let Some(header) = &frame.header else {
-            return false;
-        };
-        if frame.game.is_none() {
-            return false;
-        }
-        self.last
-            .replace(header.sequence)
-            .is_some_and(|last| header.sequence > last)
-    }
-}
-
 // Events are transient even when the position stays unchanged.
 type Update = (Status, Vec<Alert>);
 
-async fn receive(key: &str, watch: bool, tx: &async_channel::Sender<Update>) -> Result<(), Status> {
+struct Progress {
+    sequence: Option<u64>,
+    first_alerts: Vec<Alert>,
+    reading: Option<Reading>,
+    deadline: Instant,
+}
+
+impl Progress {
+    fn new(previous_sequence: Option<u64>) -> Self {
+        Self {
+            sequence: previous_sequence,
+            first_alerts: Vec::new(),
+            reading: None,
+            deadline: Instant::now() + STALL,
+        }
+    }
+
+    fn update(&mut self, frame: Frame, watch: bool) -> Option<Update> {
+        let sequence = frame.header.as_ref()?.sequence;
+        frame.game.as_ref()?;
+        if self.sequence == Some(sequence) {
+            return None;
+        }
+        let previous = self.sequence.replace(sequence);
+        if previous.is_none_or(|last| sequence < last) {
+            // On startup or a counter reset, wait for proof the stream is live.
+            // Keep transient events with their original reception time.
+            self.reading = None;
+            self.first_alerts = if watch { frame.alerts() } else { Vec::new() };
+            return None;
+        }
+        self.deadline = Instant::now() + STALL;
+        if !watch {
+            return Some((Status::Available, vec![]));
+        }
+
+        let alerts = if self.first_alerts.is_empty() {
+            frame.alerts()
+        } else {
+            let mut alerts = std::mem::take(&mut self.first_alerts);
+            alerts.extend(frame.alerts());
+            alerts
+        };
+        let reading = Reading::from_frame(frame);
+        if alerts.is_empty() && self.reading.as_ref() == Some(&reading) {
+            return None;
+        }
+        self.reading = Some(reading.clone());
+        Some((Status::Live(reading), alerts))
+    }
+}
+
+async fn receive(
+    key: &str,
+    watch: bool,
+    tx: &async_channel::Sender<Update>,
+    previous_sequence: &mut Option<u64>,
+) -> Result<(), Status> {
     let mut stream = timeout(STALL, connect(key))
         .await
         .map_err(|_| Status::Inactive)??;
-    let mut progress = Progress::default();
-    let mut deadline = Instant::now() + STALL;
-    let mut last: Option<Reading> = None;
+    let mut progress = Progress::new(*previous_sequence);
     while !tx.is_closed() {
-        let frame = timeout_at(deadline, stream.message())
+        if Instant::now() >= progress.deadline {
+            return Err(Status::Inactive);
+        }
+        let frame = timeout_at(progress.deadline, stream.message())
             .await
             .map_err(|_| Status::Inactive)?
             .map_err(grpc_error)?
             .ok_or(Status::Inactive)?;
-        if !progress.advanced(&frame) {
-            if Instant::now() >= deadline {
-                return Err(Status::Inactive);
-            }
-            continue;
+        let update = progress.update(frame, watch);
+        // Only carry confirmed sequences across retries. A replay of the last
+        // frame cannot trigger a second alert, even after the 10s retry delay.
+        if progress.reading.is_some() {
+            *previous_sequence = progress.sequence;
         }
-        deadline = Instant::now() + STALL;
-        if !watch {
-            let _ = tx.send((Status::Available, vec![])).await;
+        if let Some(update) = update
+            && (tx.send(update).await.is_err() || !watch)
+        {
             break;
-        }
-        let alerts = frame.alerts();
-        let reading = Reading::from_frame(frame);
-        if !alerts.is_empty() || last.as_ref() != Some(&reading) {
-            last = Some(reading.clone());
-            if tx.send((Status::Live(reading), alerts)).await.is_err() {
-                break;
-            }
         }
     }
     Ok(())
@@ -299,20 +329,31 @@ async fn receive(key: &str, watch: bool, tx: &async_channel::Sender<Update>) -> 
 pub(crate) fn start(key: String, watch: bool) -> async_channel::Receiver<Update> {
     let (tx, rx) = async_channel::bounded(2);
     std::thread::spawn(move || {
-        let result = tokio::runtime::Builder::new_current_thread()
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
-            .map_err(|_| Status::Unavailable)
-            .and_then(|rt| rt.block_on(receive(&key, watch, &tx)));
-        if let Err(status) = result {
-            let _ = tx.send_blocking((status, vec![]));
-        }
+        else {
+            let _ = tx.send_blocking((Status::Unavailable, vec![]));
+            return;
+        };
+        runtime.block_on(async {
+            let mut previous_sequence = None;
+            while let Err(status) = receive(&key, watch, &tx, &mut previous_sequence).await {
+                let retry = watch && !matches!(status, Status::Rejected);
+                if tx.send((status, vec![])).await.is_err() || !retry {
+                    break;
+                }
+                if timeout(Duration::from_secs(10), tx.closed()).await.is_ok() {
+                    break;
+                }
+            }
+        });
     });
     rx
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -346,24 +387,27 @@ mod tests {
 
     #[test]
     fn requires_advancing_frames_even_in_menus() {
-        let mut progress = Progress::default();
+        let mut progress = Progress::new(None);
         let mut frame = Frame::default();
-        assert!(!progress.advanced(&frame));
+        assert!(progress.update(frame.clone(), true).is_none());
         frame.game = Some(Game {
             state: 1,
             ..Default::default()
         });
         frame.header = Some(Header { sequence: 12 });
-        assert!(!progress.advanced(&frame));
-        assert!(!progress.advanced(&frame));
+        assert!(progress.update(frame.clone(), true).is_none());
+        assert!(progress.update(frame.clone(), true).is_none());
         frame.header = Some(Header { sequence: 13 });
-        assert!(progress.advanced(&frame));
-        assert!(Reading::from_frame(frame).position.is_empty());
+        let Some((Status::Live(reading), alerts)) = progress.update(frame, true) else {
+            panic!("expected live telemetry");
+        };
+        assert!(alerts.is_empty());
+        assert!(reading.position.is_empty());
     }
 
-    #[test]
-    fn resolves_the_position_without_a_player_handle() {
+    fn pu_frame(sequence: u64, kinds: &[i32]) -> Frame {
         let frame = Frame {
+            header: Some(Header { sequence }),
             actor: Some(Actor {
                 state: Some(ActorState {
                     location: Some(Location {
@@ -380,8 +424,83 @@ mod tests {
                     shard: "pub_a".into(),
                 }),
             }),
-            ..Default::default()
+            events: Some(EventsFrame {
+                events: kinds.iter().map(|&kind| GameEvent { kind }).collect(),
+            }),
         };
+        Frame::decode(frame.encode_to_vec().as_slice()).unwrap()
+    }
+
+    // Exercise the same decode and update path in the desktop delivery test.
+    pub(crate) fn stationary_player_updates() -> impl Iterator<Item = Update> {
+        let mut progress = Progress::new(None);
+        [
+            pu_frame(1, &[]),
+            pu_frame(2, &[]),
+            pu_frame(3, &[6]),
+            pu_frame(3, &[6]),
+            pu_frame(4, &[]),
+            pu_frame(5, &[2]),
+        ]
+        .into_iter()
+        .filter_map(move |frame| progress.update(frame, true))
+    }
+
+    #[test]
+    fn downed_is_immediate_and_unique_with_unchanged_presence() {
+        for baseline in [None, Some(99)] {
+            let mut progress = Progress::new(baseline);
+            let normal = progress.update(pu_frame(100, &[]), true);
+            assert_eq!(normal.is_some(), baseline.is_some());
+            let downed = pu_frame(101, &[6]);
+            let (Status::Live(reading), alerts) = progress.update(downed.clone(), true).unwrap()
+            else {
+                panic!("expected live telemetry");
+            };
+            assert!(reading == Reading::from_frame(pu_frame(100, &[])));
+            assert_eq!(alerts.len(), 1);
+            assert_eq!(alerts[0].kind, PlayerAlert::Incapacitation);
+            assert!(progress.update(downed, true).is_none());
+            assert!(progress.update(pu_frame(102, &[]), true).is_none());
+        }
+    }
+
+    #[test]
+    fn reconnect_delivers_new_first_frame_and_ignores_replay() {
+        let mut progress = Progress::new(Some(100));
+        let downed = pu_frame(101, &[6]);
+        let (_, alerts) = progress.update(downed.clone(), true).unwrap();
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].kind, PlayerAlert::Incapacitation);
+        let mut retry = Progress::new(progress.sequence);
+        assert!(retry.update(downed, true).is_none());
+        let (status, alerts) = retry.update(pu_frame(102, &[]), true).unwrap();
+        assert!(matches!(status, Status::Live(_)));
+        assert!(alerts.is_empty());
+    }
+
+    #[test]
+    fn first_frame_alerts_survive_start_and_sequence_reset_only_while_watching() {
+        for baseline in [None, Some(100)] {
+            let mut progress = Progress::new(baseline);
+            assert!(progress.update(pu_frame(1, &[6]), true).is_none());
+            assert!(progress.update(pu_frame(1, &[6]), true).is_none());
+            let (_, alerts) = progress.update(pu_frame(2, &[2]), true).unwrap();
+            assert_eq!(
+                alerts.iter().map(|a| a.kind).collect::<Vec<_>>(),
+                [PlayerAlert::Incapacitation, PlayerAlert::Death]
+            );
+        }
+        let mut probe = Progress::new(None);
+        assert!(probe.update(pu_frame(1, &[6]), false).is_none());
+        let (status, alerts) = probe.update(pu_frame(2, &[6]), false).unwrap();
+        assert!(matches!(status, Status::Available));
+        assert!(alerts.is_empty());
+    }
+
+    #[test]
+    fn resolves_the_position_without_a_player_handle() {
+        let frame = pu_frame(1, &[]);
         let reading = Reading::from_frame(frame);
         assert_eq!(reading.state, 3);
         assert_eq!(reading.position.label(), "Orison · Crusader · Stanton");

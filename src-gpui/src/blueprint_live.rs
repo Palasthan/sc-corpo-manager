@@ -1012,15 +1012,10 @@ mod tests {
                         }
                     });
                     account.update(cx, |a, cx| {
-                        let status = crate::telemetry::Status::Live(crate::telemetry::Reading {
-                            state: 3,
-                            ..Default::default()
-                        });
-                        let alerts = kinds
-                            .into_iter()
-                            .map(|kind| crate::telemetry::Alert { kind, time: now })
-                            .collect();
-                        a.accept_telemetry_update(status, alerts, cx);
+                        for (status, alerts) in crate::telemetry::tests::stationary_player_updates()
+                        {
+                            a.accept_telemetry_update(status, alerts, cx);
+                        }
                     });
                     session = Some(account);
                     live

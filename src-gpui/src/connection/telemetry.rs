@@ -306,21 +306,17 @@ impl Connection {
         // Dropping the previous GPUI task closes its receiver, stopping that stream.
         self.telemetry.task = None;
         self.telemetry.status = Status::Checking;
-        let watch = self.preferences.use_telemetry;
-        let executor = cx.background_executor().clone();
+        let updates = telemetry::start(key, self.preferences.use_telemetry);
         self.telemetry.task = Some(cx.spawn(async move |account, cx| {
-            loop {
-                let updates = telemetry::start(key.clone(), watch);
-                while let Ok((status, alerts)) = updates.recv().await {
-                    let stop = !watch || matches!(status, Status::Rejected);
-                    let updated = account.update(cx, |this, cx| {
+            while let Ok((status, alerts)) = updates.recv().await {
+                if account
+                    .update(cx, |this, cx| {
                         this.accept_telemetry_update(status, alerts, cx);
-                    });
-                    if updated.is_err() || stop {
-                        return;
-                    }
+                    })
+                    .is_err()
+                {
+                    break;
                 }
-                executor.timer(Duration::from_secs(10)).await;
             }
         }));
         cx.notify();
@@ -464,6 +460,8 @@ mod tests {
                         // Simulate a new session detecting an active telemetry server without a passphrase.
                         a.telemetry.prompt_dismissed = false;
                         a.telemetry.prompt_needed = true;
+                        assert!(!a.needs_telemetry_passphrase());
+                        a.preferences.use_telemetry = true;
                         assert!(a.needs_telemetry_passphrase());
                         a.dismiss_telemetry_prompt(cx);
                         assert!(!a.needs_telemetry_passphrase());

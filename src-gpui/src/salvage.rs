@@ -657,17 +657,19 @@ impl SalvageEditor {
         if self.crew_ids.values().any(|selected| selected == &id) {
             return;
         }
-        let handle = if let Some(saved) = self
+        // A historical label can now belong to a different member.
+        if self
             .crew
             .iter()
-            .find(|saved| saved.eq_ignore_ascii_case(handle))
+            .any(|name| name.eq_ignore_ascii_case(handle))
         {
-            saved.clone()
-        } else {
-            self.crew.push(handle.to_owned());
-            handle.to_owned()
-        };
-        self.crew_ids.insert(handle, id);
+            self.error = Some(format!(
+                "Le pseudo {handle} est déjà utilisé par un autre participant de cet équipage."
+            ));
+            return;
+        }
+        self.crew.push(handle.to_owned());
+        self.crew_ids.insert(handle.to_owned(), id);
     }
 
     fn add_member(&mut self, member: &Member) {
@@ -679,6 +681,7 @@ impl SalvageEditor {
     fn remove_participant(&mut self, handle: &str) {
         self.crew.retain(|selected| selected != handle);
         self.crew_ids.remove(handle);
+        self.error = None;
         if self.seller.eq_ignore_ascii_case(handle) {
             self.seller.clear();
         }
@@ -712,6 +715,7 @@ impl SalvageEditor {
             cx.notify();
             return;
         };
+        self.error = None;
         if let Some(member) = members.iter().find(|member| member.id == id) {
             self.add_member(member);
         } else {
@@ -721,7 +725,6 @@ impl SalvageEditor {
             input.set_value("", window, cx);
             input.focus_handle(cx).focus(window, cx);
         });
-        self.error = None;
         cx.notify();
     }
 

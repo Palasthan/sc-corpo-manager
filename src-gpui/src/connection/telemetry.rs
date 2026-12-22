@@ -397,7 +397,7 @@ impl Connection {
             .when(self.local_telemetry().is_some_and(|r| r.shard.is_empty()), |panel| {
                 panel.child(muted("Pour afficher la shard, active Game Telemetry Debug Info dans le jeu."))
             })
-            .child(muted("La position, la shard et les alertes activées sont associées au compte connecté à Corpo Manager, même si ton pseudo en jeu est différent. La passphrase reste sur ton PC."))
+            .child(muted("La position, la shard et les alertes activées sont associées au compte connecté à Corpo Manager. La passphrase reste sur ton PC."))
     }
 }
 

@@ -74,8 +74,11 @@ describe("Blueprints, wishlist & Wiki normalization", () => {
     });
 
     const catalog = (await h.request("GET", "/v1/blueprints", { token: TOKEN_ADA })).json;
+    const ids = await Promise.all([TOKEN_ADA, TOKEN_LIN].map(async token =>
+      (await h.request("GET", "/v1/me", { token })).json.id
+    ));
     expect(catalog).toEqual([
-      { category: "Radar", name: "Surveyor", count: 2, holders: "Ada, Lin" },
+      { category: "Radar", name: "Surveyor", count: 2, holders: "Ada, Lin", holder_ids: ids },
     ]);
 
     const remainingWishes = (
@@ -122,8 +125,11 @@ describe("Blueprints, wishlist & Wiki normalization", () => {
     expect(norm.json.renamed).toBe(1);
 
     const catalog = (await h.request("GET", "/v1/blueprints", { token: TOKEN_ADA })).json;
+    const ids = await Promise.all([TOKEN_ADA, TOKEN_LIN].map(async token =>
+      (await h.request("GET", "/v1/me", { token })).json.id
+    ));
     expect(catalog).toEqual([
-      { category: "Bouclier", name: "FR-76", count: 2, holders: "Ada, Lin" },
+      { category: "Bouclier", name: "FR-76", count: 2, holders: "Ada, Lin", holder_ids: ids },
     ]);
   });
 });

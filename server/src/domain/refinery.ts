@@ -1,3 +1,4 @@
+import type { PublicMember } from "./members";
 import type { DbContext } from "../db/helpers";
 import { notFound, unprocessable } from "../errors";
 import { isGenericId } from "./text";
@@ -16,6 +17,7 @@ export interface RefineryJob {
   location: string;
   status: RefineryStatus;
   owner?: string;
+  owner_id: string | null;
   created_at: string;
 }
 
@@ -32,12 +34,14 @@ interface RefineryRow {
   location: string;
   status: string;
   owner: string | null;
+  owner_id: string | null;
   created_at: string;
 }
 
 function rowToJob(row: RefineryRow): RefineryJob {
   const job: RefineryJob = {
     id: row.id,
+    owner_id: row.owner_id,
     ore_uuid: row.ore_uuid,
     ore_name: row.ore_name,
     refined_name: row.refined_name,
@@ -49,16 +53,19 @@ function rowToJob(row: RefineryRow): RefineryJob {
     status: row.status === "done" ? "done" : "running",
     created_at: row.created_at,
   };
-  if (row.owner !== null) job.owner = row.owner;
+  if (typeof row.current_owner === "string") job.owner = row.current_owner;
+  else if (row.owner !== null) job.owner = row.owner;
   return job;
 }
 
 export function listRefineryJobs(db: DbContext): RefineryJob[] {
-  return db.all<RefineryRow>("SELECT * FROM refinery_jobs").map(rowToJob);
+  return db.all<RefineryRow>(`SELECT r.*, m.handle AS current_owner FROM refinery_jobs r
+    LEFT JOIN members m ON m.id = r.owner_id`).map(rowToJob);
 }
 
 export function createRefineryJob(
   db: DbContext,
+  member: PublicMember,
   body: Record<string, unknown>
 ): { created: boolean; job: RefineryJob } {
   const id = body.id ? String(body.id) : "id_" + crypto.randomUUID();
@@ -89,14 +96,13 @@ export function createRefineryJob(
 
     const status: RefineryStatus = body.status === "done" ? "done" : "running";
     const location = typeof body.location === "string" ? body.location : "";
-    const owner = typeof body.owner === "string" ? body.owner : null;
     const createdAt =
       typeof body.created_at === "string" ? body.created_at : new Date().toISOString();
 
     db.run(
       `INSERT INTO refinery_jobs
-         (id, ore_uuid, ore_name, refined_name, scu, deposited_at, min_per_scu, yield_pct, location, status, owner, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (id, ore_uuid, ore_name, refined_name, scu, deposited_at, min_per_scu, yield_pct, location, status, owner, owner_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       id,
       body.ore_uuid,
       body.ore_name,
@@ -107,7 +113,8 @@ export function createRefineryJob(
       body.yield_pct,
       location,
       status,
-      owner,
+      member.handle,
+      member.id,
       createdAt
     );
 

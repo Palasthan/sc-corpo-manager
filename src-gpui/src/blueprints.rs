@@ -32,13 +32,6 @@ use gpui_kit::{
 const ALL_CATEGORIES: &str = "Toutes les catégories";
 const UNCLASSIFIED: &str = "Non classée";
 
-struct Recipe {
-    categorie: String,
-    recette: String,
-    nb: String,
-    detenteurs: String,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Corporation,
@@ -119,14 +112,14 @@ impl WikiCatalog {
         &self,
         query: &str,
         selected_category: Option<&str>,
-        holders_by_name: &BTreeMap<String, String>,
+        recipes_by_name: &BTreeMap<String, usize>,
     ) -> Vec<(bool, String, usize)> {
         let query = query.trim().to_lowercase();
         self.rows
             .iter()
             .enumerate()
             .filter_map(|(index, row)| {
-                let owned = holders_by_name.contains_key(&blueprint_wiki::normalized(&row.name));
+                let owned = recipes_by_name.contains_key(&blueprint_wiki::normalized(&row.name));
                 let name = row.name.to_lowercase();
                 let category = wiki_category(row);
                 let matches = (!self.only_unowned || !owned)
@@ -151,14 +144,14 @@ pub struct Catalog {
     loaded: bool,
     refresh_pending: bool,
     error: Option<String>,
-    rows: Vec<Recipe>,
+    rows: Vec<SharedBlueprint>,
     category_count: usize,
     possessions: u32,
     filtered: Rc<[usize]>,
     query: Entity<InputState>,
     categories: Entity<SelectState<Vec<SharedString>>>,
     scroll: UniformListScrollHandle,
-    holders_by_name: BTreeMap<String, String>,
+    recipes_by_name: BTreeMap<String, usize>,
     wiki: WikiCatalog,
     wiki_query: Entity<InputState>,
     wiki_categories: Entity<SelectState<Vec<SharedString>>>,
@@ -238,7 +231,7 @@ impl Catalog {
             query,
             categories,
             scroll: UniformListScrollHandle::new(),
-            holders_by_name: BTreeMap::new(),
+            recipes_by_name: BTreeMap::new(),
             wiki: WikiCatalog::new(),
             wiki_query,
             wiki_categories,
@@ -254,18 +247,16 @@ impl Catalog {
         }
     }
 
-    pub(super) fn recipes_for<'a>(&'a self, handle: &str) -> Option<Vec<(&'a str, &'a str)>> {
+    pub(super) fn recipes_for<'a>(
+        &'a self,
+        id: &str,
+        handle: &str,
+    ) -> Option<Vec<(&'a str, &'a str)>> {
         self.loaded.then(|| {
-            let handle = handle.trim().to_lowercase();
             self.rows
                 .iter()
-                .filter_map(|recipe| {
-                    recipe
-                        .detenteurs
-                        .split(',')
-                        .any(|holder| holder.trim().to_lowercase() == handle)
-                        .then_some((recipe.recette.as_str(), recipe.categorie.as_str()))
-                })
+                .filter(|recipe| recipe.held_by(id, handle))
+                .map(|recipe| (recipe.name.as_str(), recipe.category.as_str()))
                 .collect()
         })
     }
@@ -278,10 +269,14 @@ impl Catalog {
         self.error.as_deref()
     }
 
-    pub(super) fn holders_for(&self, name: &str) -> &str {
-        self.holders_by_name
+    pub(super) fn recipe_for(&self, name: &str) -> Option<&SharedBlueprint> {
+        self.recipes_by_name
             .get(&blueprint_wiki::normalized(name))
-            .map_or("", String::as_str)
+            .map(|&index| &self.rows[index])
+    }
+
+    pub(super) fn holders_for(&self, name: &str) -> &str {
+        self.recipe_for(name).map_or("", |row| row.holders.as_str())
     }
 
     pub(super) fn refresh_after_import(
@@ -361,36 +356,25 @@ impl Catalog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.rows = rows
-            .into_iter()
-            .map(|row| Recipe {
-                categorie: if row.category.is_empty() {
-                    UNCLASSIFIED.into()
-                } else {
-                    row.category
-                },
-                recette: row.name,
-                nb: row.count,
-                detenteurs: row.holders,
-            })
-            .collect();
-        self.holders_by_name = self
+        self.rows = rows;
+        self.recipes_by_name = self
             .rows
-            .iter()
-            .map(|row| {
-                (
-                    blueprint_wiki::normalized(&row.recette),
-                    row.detenteurs.clone(),
-                )
+            .iter_mut()
+            .enumerate()
+            .map(|(index, row)| {
+                if row.category.is_empty() {
+                    row.category = UNCLASSIFIED.into();
+                }
+                (blueprint_wiki::normalized(&row.name), index)
             })
             .collect();
         self.wishlist.update(cx, |_, cx| cx.notify());
         self.possessions = self
             .rows
             .iter()
-            .filter_map(|row| row.nb.parse::<u32>().ok())
+            .filter_map(|row| row.count.parse::<u32>().ok())
             .sum();
-        let unique_categories: BTreeSet<_> = self.rows.iter().map(|row| &row.categorie).collect();
+        let unique_categories: BTreeSet<_> = self.rows.iter().map(|row| &row.category).collect();
         self.category_count = unique_categories.len();
         let categories = std::iter::once(SharedString::from(ALL_CATEGORIES))
             .chain(
@@ -423,9 +407,9 @@ impl Catalog {
             .iter()
             .enumerate()
             .filter_map(|(index, row)| {
-                let matches_category = category.is_none_or(|value| value == row.categorie);
-                let matches_query = row.recette.to_lowercase().contains(&query)
-                    || row.detenteurs.to_lowercase().contains(&query);
+                let matches_category = category.is_none_or(|value| value == row.category);
+                let matches_query = row.name.to_lowercase().contains(&query)
+                    || row.holders.to_lowercase().contains(&query);
                 (matches_category && matches_query).then_some(index)
             })
             .collect();
@@ -436,14 +420,14 @@ impl Catalog {
             |&index, column| {
                 let row = &self.rows[index];
                 match column {
-                    0 => Key::text(row.categorie.as_str()),
-                    1 => Key::text(row.recette.as_str()),
+                    0 => Key::text(row.category.as_str()),
+                    1 => Key::text(row.name.as_str()),
                     2 => row
-                        .nb
+                        .count
                         .trim()
                         .parse::<u64>()
                         .map_or(Key::Missing, Key::integer),
-                    3 => Key::text(row.detenteurs.as_str()),
+                    3 => Key::text(row.holders.as_str()),
                     _ => unreachable!(),
                 }
             },
@@ -546,7 +530,7 @@ impl Catalog {
             .selected_value()
             .map(|value| value.as_ref());
         let category = category.filter(|value| *value != ALL_CATEGORIES);
-        let mut matches = self.wiki.matches(&query, category, &self.holders_by_name);
+        let mut matches = self.wiki.matches(&query, category, &self.recipes_by_name);
         matches.sort_unstable();
         let mut filtered: Vec<_> = matches.into_iter().map(|(_, _, index)| index).collect();
         table_sort::sort(
@@ -560,11 +544,7 @@ impl Catalog {
                     1 => Key::text(wiki_category(row)),
                     2 => Key::duration(row.craft_time.as_deref()),
                     3 => Key::integer(row.ingredient_count as i128),
-                    4 => Key::text(
-                        self.holders_by_name
-                            .get(&blueprint_wiki::normalized(&row.name))
-                            .map_or("", String::as_str),
-                    ),
+                    4 => Key::text(self.holders_for(&row.name)),
                     _ => unreachable!(),
                 }
             },
@@ -697,14 +677,14 @@ impl Catalog {
                                             catalog.api.clone(),
                                             ("blueprint-corpo", index),
                                             row_columns([
-                                                row.categorie.clone(),
-                                                row.recette.clone(),
-                                                row.nb.clone(),
-                                                row.detenteurs.clone(),
+                                                row.category.clone(),
+                                                row.name.clone(),
+                                                row.count.clone(),
+                                                row.holders.clone(),
                                             ]),
-                                            row.recette.clone(),
+                                            row.name.clone(),
                                             None,
-                                            row.detenteurs.clone(),
+                                            row.holders.clone(),
                                         )
                                     })
                                     .collect()
@@ -821,10 +801,9 @@ impl Catalog {
                                         .map(|position| {
                                             let index = filtered[position];
                                             let row = &catalog.wiki.rows[index];
-                                            let owned = catalog
-                                                .holders_by_name
-                                                .get(&blueprint_wiki::normalized(&row.name));
-                                            let holders = owned.map_or("", String::as_str);
+                                            let owned = catalog.recipe_for(&row.name);
+                                            let holders =
+                                                owned.map_or("", |row| row.holders.as_str());
                                             let name = if owned.is_some() {
                                                 format!("{}  ·  Corpo", row.name)
                                             } else {
@@ -1062,7 +1041,7 @@ mod tests {
     #[test]
     fn opening_the_wiki_loads_through_the_last_page_and_discovers_categories() {
         let mut wiki = WikiCatalog::new();
-        let holders = BTreeMap::from([("omnisky".into(), "Ada".into())]);
+        let holders = BTreeMap::from([("omnisky".into(), 0usize)]);
         assert_eq!(wiki.begin_page(), Some(1));
         wiki.finish_page(1, wiki_page("Omnisky", "Cannon", true));
         assert!(!wiki.should_load_more());

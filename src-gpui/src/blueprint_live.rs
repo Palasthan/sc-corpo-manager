@@ -355,11 +355,12 @@ impl LiveBlueprints {
     }
 
     fn recover(&mut self, keys: Vec<String>, catalog: Arc<Catalog>, cx: &mut Context<Self>) {
-        let Some(handle) = self
-            .account
-            .upgrade()
-            .and_then(|account| account.read(cx).member().map(|m| m.handle.clone()))
-        else {
+        let Some((member_id, handle)) = self.account.upgrade().and_then(|account| {
+            account
+                .read(cx)
+                .member()
+                .map(|m| (m.id.clone(), m.handle.clone()))
+        }) else {
             return;
         };
         let api = self.api.clone();
@@ -404,11 +405,7 @@ impl LiveBlueprints {
                 }
                 let owned = rows
                     .iter()
-                    .filter(|row| {
-                        row.holders
-                            .split(',')
-                            .any(|h| h.trim().eq_ignore_ascii_case(&handle))
-                    })
+                    .filter(|row| row.held_by(&member_id, &handle))
                     .map(|row| row.name.as_str());
                 let pending = this
                     .pending
@@ -1220,8 +1217,8 @@ mod tests {
                     json!({"error":{"code":"temporary","message":"temporary"}}),
                 ),
                 MockResponse::ok(json!([
-                    {"name":"Owned [BP]","holders":"Lin, ADA"},
-                    {"name":"Surveyor","holders":"Ada2, Lin"}
+                    {"name":"Owned [BP]","holders":"Lin, OldName","holder_ids":["pilot-2","pilot-1"]},
+                    {"name":"Surveyor","holders":"Ada, Lin","holder_ids":["pilot-3","pilot-2"]}
                 ])),
                 MockResponse::ok(json!({"player":"Ada","added":0,"existing":1})),
                 MockResponse::ok(

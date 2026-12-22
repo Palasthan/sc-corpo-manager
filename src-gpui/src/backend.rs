@@ -920,6 +920,21 @@ pub struct SharedBlueprint {
     pub count: String,
     #[serde(default, deserialize_with = "cell_text")]
     pub holders: String,
+    #[serde(default)]
+    pub holder_ids: Option<Vec<String>>,
+}
+
+impl SharedBlueprint {
+    pub fn held_by(&self, id: &str, handle: &str) -> bool {
+        match &self.holder_ids {
+            Some(ids) => ids.iter().any(|holder| holder == id),
+            // Compatibility with Workers deployed before migration 7 only.
+            None => self
+                .holders
+                .split(',')
+                .any(|h| h.trim().eq_ignore_ascii_case(handle)),
+        }
+    }
 }
 
 fn cell_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
@@ -1134,14 +1149,26 @@ pub(crate) mod tests {
         responses: Vec<R>,
         timeout: Duration,
     ) -> (Authenticated, JoinHandle<Vec<RecordedRequest>>) {
-        let responses: Vec<MockResponse> = responses.into_iter().map(Into::into).collect();
+        let count = responses.len();
+        let mut responses = responses
+            .into_iter()
+            .map(Into::into)
+            .collect::<Vec<MockResponse>>()
+            .into_iter();
+        fixture_by_path(count, timeout, move |_| responses.next().unwrap())
+    }
+
+    pub(crate) fn fixture_by_path(
+        count: usize,
+        timeout: Duration,
+        mut respond: impl FnMut(&str) -> MockResponse + Send + 'static,
+    ) -> (Authenticated, JoinHandle<Vec<RecordedRequest>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
         let server = thread::spawn(move || {
-            responses
-                .into_iter()
-                .map(|response| {
+            (0..count)
+                .map(|_| {
                     let deadline = Instant::now() + timeout;
                     let mut stream = loop {
                         match listener.accept() {
@@ -1192,6 +1219,7 @@ pub(crate) mod tests {
                     } else {
                         Value::Null
                     };
+                    let response = respond(&path);
                     let reason = StatusCode::from_u16(response.status)
                         .ok()
                         .and_then(|s| s.canonical_reason())

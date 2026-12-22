@@ -1,6 +1,6 @@
 import { reportPlayerAlert } from "./domain/player-alerts";
 import { Hono, type Context } from "hono";
-import { authenticateMemberHandle, extractBearerToken, memberTokenHash, requireAdmin } from "./auth";
+import { authenticatedTokenHash, extractBearerToken, memberTokenHash, requireAdmin } from "./auth";
 import { DbContext, type SqlRunner } from "./db/helpers";
 import {
   exportDatabase,
@@ -34,7 +34,7 @@ import {
   createMemberWithToken,
   listMembers,
   parseMemberRole,
-  resolveMemberByHandle,
+  memberForToken,
   setMemberRole,
   updateMemberPresence,
   updateMemberPresenceV2,
@@ -90,7 +90,7 @@ import {
   type NotificationSink,
   type SyncResource,
 } from "./domain/notifications";
-import { ApiError, badRequest, forbidden, notFound, unprocessable } from "./errors";
+import { ApiError, badRequest, forbidden, notFound, unauthorized, unprocessable } from "./errors";
 
 export interface AppOptions {
   adminApiKey?: string;
@@ -266,8 +266,8 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
       return;
     }
     const db = c.get("db");
-    const handle = authenticateMemberHandle(db, c.req.header("Authorization"));
-    const member = resolveMemberByHandle(db, handle);
+    const member = memberForToken(db, authenticatedTokenHash(c.req.header("Authorization")));
+    if (!member) throw unauthorized();
     c.set("member", member);
     await next();
   });
@@ -670,7 +670,7 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
   app.post("/v1/refinery", async (c) => {
     const body = await readJsonObject(c);
     const actor = c.get("member");
-    const { created, job } = createRefineryJob(c.get("db"), body);
+    const { created, job } = createRefineryJob(c.get("db"), actor, body);
     if (created) invalidate(["refinery"], actor.id);
     return c.json(job, created ? 201 : 200);
   });

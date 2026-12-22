@@ -42,7 +42,7 @@ describe("Auth, members & presence", () => {
   });
 
   it("reuses legacy_users ID without granting legacy roles and survives token rotation", async () => {
-    const h = createTestHarness();
+    const h = createTestHarness({}, 6);
     h.runner.exec(
       "INSERT INTO legacy_users (id, handle_key, username, display_name) VALUES (?, ?, ?, ?)",
       "legacy-ada-42",
@@ -51,6 +51,7 @@ describe("Auth, members & presence", () => {
       "Commandant Ada"
     );
     h.seedTokens([{ token: TOKEN_ADA, handle: "Ada" }]);
+    applyMigrations(h.runner);
 
     const me1 = await h.request("GET", "/v1/me", { token: TOKEN_ADA });
     expect(me1.status).toBe(200);
@@ -136,7 +137,7 @@ describe("Auth, members & presence", () => {
   });
 
   it("presence uses authenticated member only, merges partial fields, and protects timestamps", async () => {
-    const h = createTestHarness();
+    const h = createTestHarness({}, 6);
     h.runner.exec(
       "INSERT INTO legacy_users (id, handle_key, username, display_name) VALUES (?, ?, ?, ?)",
       "legacy-ada",
@@ -145,6 +146,7 @@ describe("Auth, members & presence", () => {
       "Ada"
     );
     h.seedTokens([{ token: TOKEN_ADA, handle: "Ada" }]);
+    applyMigrations(h.runner);
 
     const t1 = "2026-12-10T10:00:00.000Z";
     const t2 = "2026-12-10T11:00:00.000Z";
@@ -192,21 +194,19 @@ describe("Auth, members & presence", () => {
   });
 
   it("adds three named location levels to an existing v1 database without changing legacy reads or writes", async () => {
-    const h = createTestHarness();
+    const h = createTestHarness({}, 1);
     h.seedTokens([{ token: TOKEN_ADA, handle: "Ada" }]);
     const token = TOKEN_ADA;
     const t1 = "2025-01-01T10:00:00.000Z";
     const t2 = "2025-01-01T11:00:00.000Z";
-    h.db.exec("DROP TABLE member_presence_v2; DELETE FROM schema_migrations WHERE version>=2");
-    const legacy = await h.request("PUT", "/v1/presence", {
-      token, body: { shard: "old", location: "Orison", presence_at: t1 },
-    });
+    const legacy = { id: "m_" + sha256Hex("ada"), handle: "Ada", shard: "old", location: "Orison", presence_at: t1 };
+    h.runner.exec("INSERT INTO member_presence VALUES (?, 'Ada', 'ada', 'old', 'Orison', ?)", legacy.id, t1);
     applyMigrations(h.runner);
     applyMigrations(h.runner);
     const members = async (suffix = "") =>
       (await h.request("GET", "/v1/members" + suffix, { token })).json[0];
     const v2 = () => members("?presence=v2");
-    expect(await v2()).toMatchObject(legacy.json);
+    expect(await v2()).toMatchObject(legacy);
     const url = "/v1/presence/v2";
     const body = { system_name: "Pyro System", parent_name: "Pyro", location_name: "Échec et mat", presence_at: t2 };
     expect((await h.request("PUT", url, { token: null, body })).status).toBe(401);
@@ -228,11 +228,11 @@ describe("Auth, members & presence", () => {
     expect(await put({ shard: "first", presence_at: t1 })).toMatchObject({ location_name: "" });
     expect(await v2()).toMatchObject({ location: "Orison", shard: "first" });
     expect(await put({ ...body, id: "other", shard: "new" })).toEqual({
-      ...body, id: legacy.json.id, shard: "new", telemetry: false,
+      ...body, id: legacy.id, shard: "new", telemetry: false,
     });
     expect(await put({ shard: "merged", presence_at: t2 })).toMatchObject(body);
     expect(await put({ location_name: "ignored", presence_at: t1 })).toMatchObject(body);
-    expect(await members()).toMatchObject(legacy.json);
+    expect(await members()).toMatchObject(legacy);
     expect(await members()).not.toHaveProperty("location_name");
     expect(await v2()).toMatchObject({ ...body, shard: "merged" });
     expect(await v2()).not.toHaveProperty("location");
@@ -246,9 +246,8 @@ describe("Auth, members & presence", () => {
   });
 
   it("upgrades existing V2 positions without losing their location or marking them as telemetry", async () => {
-    const h = createTestHarness();
+    const h = createTestHarness({}, 2);
     h.seedTokens([{ token: TOKEN_ADA, handle: "Ada" }]);
-    h.db.exec("ALTER TABLE member_presence_v2 DROP COLUMN telemetry; DELETE FROM schema_migrations WHERE version=3");
     h.runner.exec("INSERT INTO member_presence_v2(member_id,handle_key,location_name,presence_at) VALUES (?,?,?,?)",
       "test", "ada", "Orison", "2025-01-01T10:00:00.000Z");
     applyMigrations(h.runner);

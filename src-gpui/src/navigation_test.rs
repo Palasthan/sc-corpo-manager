@@ -14,7 +14,7 @@ use serde_json::json;
 
 use super::{Page, Shell};
 use crate::{
-    backend::tests::fixture,
+    backend::tests::{MockResponse, fixture_by_path},
     theme::{self, Preferences},
 };
 
@@ -61,17 +61,27 @@ fn renders_every_tab_with_an_authenticated_session() {
     .unwrap();
     let profile = json!({ "id": "pilot-1", "handle": "Ada", "display_name": "Ada" });
     let other = json!({ "id": "pilot-2", "handle": "Lin", "display_name": "Lin" });
-    let (api, server) = fixture(vec![
-        profile.clone(),
-        json!({
-            "members": [profile, other], "ships": [], "operations": [], "participants": []
-        }),
-        // Visit Blueprints before Hangar so its catalogue read has its own response.
-        json!([]),
-        json!({ "expenses": [], "refinery": [] }),
-        json!([]),
-        json!([]),
-    ]);
+    // Notification setup, dashboard and hangar requests run concurrently.
+    let (api, server) = fixture_by_path(8, Duration::from_secs(12), move |path| {
+        let data = match path.split('?').next().unwrap() {
+            "/v1/me" => profile.clone(),
+            "/v1/notifications/types" => json!({"types":[]}),
+            "/v1/ws-ticket" => {
+                return MockResponse::status(404, json!({"error":{"code":"not_found"}}));
+            }
+            "/v1/bootstrap" => json!({
+                "members": [profile, other], "ships": [], "operations": [], "participants": [],
+                "expenses": [], "refinery": []
+            }),
+            "/v1/blueprints" => json!([{
+                "name":"Surveyor", "category":"Radar", "count":1,
+                "holders":"OldName", "holder_ids":["pilot-1"]
+            }]),
+            "/v1/stock" | "/v1/salvage" => json!([]),
+            _ => panic!("Unexpected request {path}"),
+        };
+        MockResponse::ok(data)
+    });
     let member = api.member().ok().unwrap();
     let finished = Arc::new(AtomicBool::new(false));
     let completed = finished.clone();
@@ -181,14 +191,16 @@ fn renders_every_tab_with_an_authenticated_session() {
                     );
                     assert!(data.tricount.is_some() && data.refinery.is_some());
                     assert!(data.stock.is_some() && data.salvage.is_some());
+                    let catalog = shell.catalog.as_ref().unwrap().read(cx);
+                    assert_eq!(
+                        catalog.recipes_for("pilot-1", "Ada").unwrap(),
+                        [("Surveyor", "Radar")]
+                    );
                     assert!(
-                        shell
-                            .catalog
-                            .as_ref()
+                        catalog
+                            .recipes_for("pilot-2", "OldName")
                             .unwrap()
-                            .read(cx)
-                            .recipes_for("Ada")
-                            .is_some()
+                            .is_empty()
                     );
                     completed.store(true, Ordering::Relaxed);
                     cx.update_window(window, |_, window, _| window.remove_window())
@@ -200,9 +212,9 @@ fn renders_every_tab_with_an_authenticated_session() {
     assert!(finished.load(Ordering::Relaxed));
     let calls = server.join().unwrap();
     assert_eq!(calls[0].path, "/v1/me");
-    assert_eq!(calls[2].path, "/v1/blueprints");
-    assert_eq!(calls[4].path, "/v1/stock");
-    assert_eq!(calls[5].path, "/v1/salvage");
+    for path in ["/v1/blueprints", "/v1/stock", "/v1/salvage"] {
+        assert!(calls.iter().any(|call| call.path == path));
+    }
 }
 
 #[test]

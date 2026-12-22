@@ -38,6 +38,13 @@ npm --prefix server run dev
 
 Pour migrer un ancien classeur Google Sheets, utilise [`server/scripts/export-apps-script.gs`](server/scripts/export-apps-script.gs) puis importe le JSON via `POST /v1/admin/import`. Les anciens scripts Apps Script restent archivés dans [`google-sheet/`](google-sheet/) le temps de la bascule.
 
+#### Créer un membre
+
+Dans **Modération → Créer un membre**, choisis un **handle Corpo Manager** unique et sans espaces.
+Ce handle identifie le compte et figure dans les alertes d’incapacité et de mort.
+Le nom affiché est facultatif. Si tu le laisses vide, l’application affiche le handle.
+Transmets le jeton généré au membre en privé.
+
 #### Ajouter, remplacer ou révoquer un jeton
 
 Génère un jeton et son empreinte dans PowerShell, puis enregistre l’empreinte via `/v1/admin/tokens` :
@@ -56,7 +63,15 @@ $token
 $fingerprint
 ```
 
-Remets `$token` en privé au membre. Ajoute `$fingerprint` avec `POST /v1/admin/tokens` (`{ "hash": "...", "handle": "PseudoRSI" }`) ou révoque-le avec `DELETE /v1/admin/tokens/<fingerprint>`.
+Pour un membre existant, relève son `member_id` avec `GET /v1/admin/tokens` ou son `id`
+dans `GET /v1/members`. Ajoute l’empreinte avec `POST /v1/admin/tokens` et le corps
+`{ "hash": "...", "member_id": "..." }`. Remets le nouveau jeton au membre en privé,
+puis révoque l’ancien avec `DELETE /v1/admin/tokens/<fingerprint>`.
+
+L’API accepte toujours `{ "hash": "...", "handle": "NovaPilot" }` pour les anciens outils.
+Ce format crée un compte si le handle est inconnu. Pour un renouvellement, utilise l’ID
+afin d’éviter une erreur en cas de changement de handle. Une empreinte déjà enregistrée
+ne peut pas être transférée à un autre compte.
 
 ### 2. Compiler et lancer sous Windows
 
@@ -161,7 +176,7 @@ Le dock donne accès aux treize onglets. **F11** bascule le plein écran.
   Pour retrouver la shard dans le flux, active aussi **Game Telemetry Debug Info**.
   Si l’option est cochée et que le flux fournit un lieu, l’application privilégie ce lieu
   sur ton PC et le partage avec la corporation. La position et les alertes sont associées
-  au compte connecté à Corpo Manager, même si ton pseudo en jeu est différent.
+  au compte connecté à Corpo Manager.
   Pour la position, elle transmet les trois niveaux de lieu, la shard si disponible, l’heure du
   changement et la source. La passphrase et les trames brutes restent sur ton PC.
   Si le flux devient indisponible ou si tu décoches la case, les prochaines positions
@@ -250,8 +265,25 @@ Chaque table conserve une seule position par membre. Les anciens libellés reste
   Un système seul efface les niveaux plus précis. Un changement de shard seul
   conserve la position précédente.
 
-Les anciennes lignes `users` servent à retrouver les identifiants historiques par pseudo.
-Ces identifiants préservent les liens avec la flotte, les opérations et les dépenses.
+### Identifiants des membres et migration 7
+
+Déploie le Worker avant le client. Sauvegarde la base avant le déploiement.
+Le Durable Object applique la migration au démarrage dans une transaction SQLite.
+Un conflit d’identifiants annule la migration. Les jetons existants restent valides
+et les jetons révoqués restent révoqués.
+
+- `members.id` est permanent. Les nouveaux comptes reçoivent un UUID aléatoire.
+- Pour chaque ancien compte, la migration conserve en priorité l’ID de `members`,
+  puis celui de `legacy_users`. Pour les comptes créés uniquement par jeton, elle
+  enregistre l’ID que l’ancien serveur calculait à partir du handle normalisé.
+  L’import d’un ancien classeur applique la même règle.
+- `member_tokens.member_id` référence `members.id`. Les profils historiques auparavant
+  visibles uniquement avec un jeton actif conservent cette règle de visibilité.
+- Les possessions et les équipages historiques sont rattachés aux ID connus.
+  Les propriétaires introuvables conservent leur libellé et restent sans attribution.
+  L’inscription ultérieure d’un homonyme ne lui transfère aucun de ces biens.
+- Le catalogue fournit `holder_ids` en plus des noms dans `holders`, et les dépôts
+  de fonderie fournissent `owner_id`. Les anciens clients peuvent encore lire les noms.
 
 ## Structure du projet
 
@@ -276,5 +308,5 @@ cargo test --manifest-path src-core/Cargo.toml
 Le jeton est chiffré par DPAPI pour le compte Windows courant dans
 `%LOCALAPPDATA%\OrgaBlueprint\corpo-member-token.dat`. L’application réutilise le jeton
 uniquement pour l’URL de déploiement associée. La déconnexion ou un refus explicite du
-serveur efface ce jeton. Les propriétés Apps Script contiennent le registre d’empreintes
-SHA-256 et les pseudos RSI.
+serveur efface ce jeton. La table `member_tokens` du Durable Object associe chaque empreinte
+SHA-256 à l’identifiant permanent du membre.

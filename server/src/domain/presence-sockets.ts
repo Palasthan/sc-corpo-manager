@@ -3,12 +3,11 @@ import type { NotificationSink } from "./notifications";
 import type { DbContext } from "../db/helpers";
 import {
   listMembers,
-  resolveMemberByHandle,
+  memberForToken,
   updateMemberPresenceV2,
   type PositionUpdate,
   type SavedPresence,
 } from "./members";
-import { normalizeKey } from "./text";
 
 type Socket = Pick<WebSocket, "serializeAttachment" | "deserializeAttachment" | "send" | "close" | "readyState">;
 export type SocketIdentity = { memberId: string; tokenHash: string };
@@ -35,13 +34,8 @@ export class PresenceSockets {
   ) {}
 
   private member(identity: SocketIdentity) {
-    const row = this.db.one<{ handle: string }>(
-      "SELECT handle FROM member_tokens WHERE token_hash = ? AND revoked_at IS NULL",
-      identity.tokenHash
-    );
-    if (!row) return;
-    const member = resolveMemberByHandle(this.db, row.handle);
-    return member.id === identity.memberId ? member : undefined;
+    const member = memberForToken(this.db, identity.tokenHash);
+    return member?.id === identity.memberId ? member : undefined;
   }
 
   private snapshot() {
@@ -83,8 +77,8 @@ export class PresenceSockets {
     if ("handle" in position) {
       // As in listMembers, V2 wins a timestamp tie with a legacy write.
       const current = this.db.one<{ presence_at: string }>(
-        "SELECT presence_at FROM member_presence_v2 WHERE member_id = ? OR handle_key = ? ORDER BY presence_at DESC LIMIT 1",
-        position.id, normalizeKey(position.handle)
+        "SELECT presence_at FROM member_presence_v2 WHERE member_id = ?",
+        position.id
       );
       if (current && Date.parse(current.presence_at) >= Date.parse(position.presence_at)) return;
     }

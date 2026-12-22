@@ -14,6 +14,7 @@ export interface SharedBlueprint {
   name: string;
   count: number;
   holders: string;
+  holder_ids: string[];
 }
 
 export interface BlueprintImportResult {
@@ -42,7 +43,7 @@ interface BlueprintRow {
 interface HolderRow {
   [key: string]: string | number | null | ArrayBuffer;
   recipe_key: string;
-  holder_key: string;
+  member_id: string | null;
   holder_name: string;
 }
 
@@ -58,27 +59,29 @@ interface WishRow {
 
 export function listBlueprints(db: DbContext): SharedBlueprint[] {
   const recipes = db.all<BlueprintRow>("SELECT * FROM blueprints");
-  const holders = db.all<HolderRow>("SELECT * FROM blueprint_holders");
-
-  const holdersByRecipe = new Map<string, string[]>();
+  const holders = db.all<HolderRow>(
+    `SELECT h.recipe_key, h.member_id, COALESCE(m.handle, h.holder_name) AS holder_name
+     FROM blueprint_holders h LEFT JOIN members m ON m.id = h.member_id`
+  );
+  const holdersByRecipe = new Map<string, HolderRow[]>();
   for (const h of holders) {
-    let list = holdersByRecipe.get(h.recipe_key);
-    if (!list) {
-      list = [];
-      holdersByRecipe.set(h.recipe_key, list);
-    }
-    list.push(h.holder_name);
+    const list = holdersByRecipe.get(h.recipe_key) ?? [];
+    list.push(h);
+    holdersByRecipe.set(h.recipe_key, list);
   }
 
   const rows: SharedBlueprint[] = [];
   for (const recipe of recipes) {
-    const names = (holdersByRecipe.get(recipe.recipe_key) ?? []).sort(FRENCH_COLLATOR.compare);
+    const owners = (holdersByRecipe.get(recipe.recipe_key) ?? [])
+      .sort((a, b) => FRENCH_COLLATOR.compare(a.holder_name, b.holder_name));
+    const names = owners.map(h => h.holder_name);
     if (names.length === 0) continue;
     rows.push({
       category: recipe.category || UNCLASSIFIED,
       name: recipe.name,
       count: names.length,
       holders: names.join(", "),
+      holder_ids: owners.flatMap(h => h.member_id ? [h.member_id] : []),
     });
   }
 
@@ -126,7 +129,6 @@ export function importBlueprints(
     }
   }
 
-  const holderKey = player.toLowerCase();
 
   return db.transaction(() => {
     let added = 0;
@@ -157,15 +159,15 @@ export function importBlueprints(
       }
 
       const existingHolder = db.one<HolderRow>(
-        "SELECT * FROM blueprint_holders WHERE recipe_key = ? AND holder_key = ?",
+        "SELECT * FROM blueprint_holders WHERE recipe_key = ? AND member_id = ?",
         key,
-        holderKey
+        member.id
       );
       if (!existingHolder) {
         db.run(
-          "INSERT INTO blueprint_holders (recipe_key, holder_key, holder_name) VALUES (?, ?, ?)",
+          "INSERT INTO blueprint_holders (recipe_key, member_id, holder_name) VALUES (?, ?, ?)",
           key,
-          holderKey,
+          member.id,
           player
         );
         added++;
@@ -383,20 +385,20 @@ export function applyBlueprintNormalization(
     const recipes = db.all<BlueprintRow>("SELECT * FROM blueprints");
     const holders = db.all<HolderRow>("SELECT * FROM blueprint_holders");
 
-    const holdersByKey = new Map<string, Map<string, string>>();
+    const holdersByKey = new Map<string, Map<string, HolderRow>>();
     for (const h of holders) {
       let map = holdersByKey.get(h.recipe_key);
       if (!map) {
         map = new Map();
         holdersByKey.set(h.recipe_key, map);
       }
-      map.set(h.holder_key, h.holder_name);
+      map.set(h.member_id ? "id:" + h.member_id : "name:" + h.holder_name.toLowerCase(), h);
     }
 
     let renamed = 0;
     const merged = new Map<
       string,
-      { name: string; category: string; holders: Map<string, string> }
+      { name: string; category: string; holders: Map<string, HolderRow> }
     >();
 
     for (const r of recipes) {
@@ -437,12 +439,12 @@ export function applyBlueprintNormalization(
           entry.name,
           entry.category || UNCLASSIFIED
         );
-        for (const [hk, hn] of entry.holders) {
+        for (const holder of entry.holders.values()) {
           db.run(
-            "INSERT INTO blueprint_holders (recipe_key, holder_key, holder_name) VALUES (?, ?, ?)",
+            "INSERT INTO blueprint_holders (recipe_key, member_id, holder_name) VALUES (?, ?, ?)",
             key,
-            hk,
-            hn
+            holder.member_id,
+            holder.holder_name
           );
         }
       }

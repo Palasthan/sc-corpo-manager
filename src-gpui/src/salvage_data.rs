@@ -123,13 +123,9 @@ pub fn crew_handle<'a>(
     ids: &BTreeMap<String, String>,
     member: &Member,
 ) -> Option<&'a str> {
-    crew.iter().find_map(|handle| {
-        let selected = match ids.get(handle) {
-            Some(id) => id == &member.id,
-            None => handle.trim().eq_ignore_ascii_case(&member.handle),
-        };
-        selected.then_some(handle.as_str())
-    })
+    crew.iter()
+        .find(|handle| ids.get(*handle) == Some(&member.id))
+        .map(String::as_str)
 }
 
 impl PendingEntry for SalvageSession {
@@ -272,6 +268,21 @@ mod tests {
         assert_eq!(session.net(), 1800.0);
         assert_eq!(session.share(), 900.0);
         assert_eq!(session.payload()["status"], "Prêt pour vente");
+    }
+
+    #[test]
+    fn crew_membership_follows_the_saved_id_after_a_rename() {
+        let member: Member = serde_json::from_value(json!({
+            "id":"pilot-1", "handle":"Nova", "display_name":"Pilot"
+        }))
+        .unwrap();
+        let crew = ["Nova".into(), "OldName".into()];
+        let ids = BTreeMap::from([
+            ("OldName".into(), "pilot-1".into()),
+            ("Nova".into(), "pilot-2".into()),
+        ]);
+        assert_eq!(crew_handle(&crew, &ids, &member), Some("OldName"));
+        assert_eq!(crew_handle(&crew, &BTreeMap::new(), &member), None);
     }
 
     #[test]

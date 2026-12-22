@@ -1,5 +1,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { createCorpoApp, type AppOptions } from "../src/app";
+import { DbContext } from "../src/db/helpers";
+import { upsertToken } from "../src/domain/admin";
 import { memberTokenHash } from "../src/auth";
 import type { SqlCursor, SqlRow, SqlRunner, SqlValue } from "../src/db/helpers";
 import { applyMigrations } from "../src/db/schema";
@@ -14,7 +16,7 @@ export const TOKEN_ADA = "ada-member-token-0123456789abcdef0123456789abcdef";
 export const TOKEN_LIN = "lin-member-token-0123456789abcdef0123456789abcdef";
 export const TOKEN_SOL = "sol-member-token-0123456789abcdef0123456789abcdef";
 
-export function createSqliteRunner(): { db: DatabaseSync; runner: SqlRunner } {
+export function createSqliteRunner(through = Infinity): { db: DatabaseSync; runner: SqlRunner } {
   const db = new DatabaseSync(":memory:");
   let txDepth = 0;
 
@@ -55,7 +57,7 @@ export function createSqliteRunner(): { db: DatabaseSync; runner: SqlRunner } {
     },
   };
 
-  applyMigrations(runner);
+  applyMigrations(runner, through);
   return { db, runner };
 }
 
@@ -78,8 +80,8 @@ export interface TestHarness {
   seedTokens: (entries: Array<{ token: string; handle: string }>) => void;
 }
 
-export function createTestHarness(appOptions: Partial<AppOptions> = {}): TestHarness {
-  const { db, runner } = createSqliteRunner();
+export function createTestHarness(appOptions: Partial<AppOptions> = {}, through = Infinity): TestHarness {
+  const { db, runner } = createSqliteRunner(through);
   const notifications: EmittedNotification[] = [];
   const invalidations: SyncInvalidation[] = [];
   let ticketCounter = 0;
@@ -99,6 +101,10 @@ export function createTestHarness(appOptions: Partial<AppOptions> = {}): TestHar
   const seedTokens = (entries: Array<{ token: string; handle: string }>) => {
     const now = new Date().toISOString();
     for (const { token, handle } of entries) {
+      if (through >= 7) {
+        upsertToken(new DbContext(runner), { hash: memberTokenHash(token), handle });
+        continue;
+      }
       runner.exec(
         "INSERT OR REPLACE INTO member_tokens (token_hash, handle, created_at, revoked_at) VALUES (?, ?, ?, NULL)",
         memberTokenHash(token),

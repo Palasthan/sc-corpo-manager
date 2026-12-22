@@ -120,9 +120,8 @@ impl Moderation {
         });
         let new_member_handle_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Ex. NovaPilot (sans espaces)"));
-        let new_member_display_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Nom affiché (optionnel, défaut = handle)")
-        });
+        let new_member_display_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Par défaut, le handle"));
         let new_member_rank_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Ex. Recrue, Pilote (optionnel)"));
         let member_search_input =
@@ -410,7 +409,7 @@ impl Moderation {
             .to_owned();
         if handle.is_empty() {
             self.create_member_feedback = Some((
-                "Saisis le handle Star Citizen du nouveau membre.".into(),
+                "Saisis le handle Corpo Manager du nouveau membre.".into(),
                 true,
             ));
             cx.notify();
@@ -993,7 +992,7 @@ impl Moderation {
         card()
             .child(heading("Créer un membre"))
             .child(muted(
-                "Ajoute un nouveau membre à la corporation et génère son jeton personnel de connexion.",
+                "Choisis un handle unique pour identifier le membre dans Corpo Manager. Son jeton de connexion sera généré à la création du compte.",
             ))
             .child(
                 div()
@@ -1011,7 +1010,7 @@ impl Moderation {
                                 div()
                                     .text_sm()
                                     .text_color(rgb(HEADING))
-                                    .child("Handle Star Citizen"),
+                                    .child("Handle Corpo Manager"),
                             )
                             .child(
                                 Input::new(&self.new_member_handle_input)

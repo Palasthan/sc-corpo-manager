@@ -1,6 +1,4 @@
 import { sha256Hex, timingSafeEqualSecret } from "./crypto";
-import type { DbContext } from "./db/helpers";
-import { cleanText } from "./domain/text";
 import { forbidden, unauthorized } from "./errors";
 
 export const MEMBER_TOKEN_FORMAT = /^[a-zA-Z0-9_-]{32,128}$/;
@@ -16,20 +14,12 @@ export function extractBearerToken(header: string | undefined): string | null {
   return match ? match[1] : null;
 }
 
-export function authenticateMemberHandle(db: DbContext, authHeader: string | undefined): string {
+export function authenticatedTokenHash(authHeader: string | undefined): string {
   const token = extractBearerToken(authHeader);
   if (!token || !MEMBER_TOKEN_FORMAT.test(token)) {
     throw unauthorized();
   }
-  const hash = memberTokenHash(token);
-  const row = db.one<{ handle: string }>(
-    "SELECT handle FROM member_tokens WHERE token_hash = ? AND revoked_at IS NULL",
-    hash
-  );
-  if (!row || typeof row.handle !== "string" || !row.handle.trim()) {
-    throw unauthorized();
-  }
-  return cleanText(row.handle, 100, true);
+  return memberTokenHash(token);
 }
 
 export function requireAdmin(authHeader: string | undefined, expectedKey: string | undefined): void {

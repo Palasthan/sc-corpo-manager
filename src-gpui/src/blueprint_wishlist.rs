@@ -1,4 +1,4 @@
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 
 use gpui_kit::{
     base::Disableable,
@@ -12,7 +12,7 @@ use gpui_kit::{
 use uuid::Uuid;
 
 use crate::{
-    backend::{ApiError, Authenticated, BlueprintWish},
+    backend::{ApiError, Authenticated, BlueprintWish, Member, SharedBlueprint},
     blueprint_wiki::Entry,
     blueprints::{Catalog, action_row, detail_row, row},
     connection::Connection,
@@ -302,22 +302,17 @@ impl Render for Wishlist {
             .corporation
             .upgrade()
             .and_then(|corporation| corporation.read(cx).members.as_ref());
-        let member_ids: HashMap<_, _> = members
-            .into_iter()
-            .flat_map(|snapshot| &snapshot.rows)
-            .map(|member| (member.handle.trim().to_lowercase(), member.id.as_str()))
-            .collect();
+        let members = members.map_or(&[][..], |snapshot| snapshot.rows.as_slice());
         let mut order: Vec<_> = self
             .rows
             .iter()
             .enumerate()
             .map(|(index, wish)| {
                 let possessed = catalog.as_ref().is_some_and(|catalog| {
-                    held_by_other_member(
-                        catalog.read(cx).holders_for(&wish.name),
-                        &wish.owner_id,
-                        &member_ids,
-                    )
+                    catalog
+                        .read(cx)
+                        .recipe_for(&wish.name)
+                        .is_some_and(|recipe| held_by_other_member(recipe, &wish.owner_id, members))
                 });
                 (index, possessed)
             })
@@ -404,12 +399,10 @@ impl Render for Wishlist {
     }
 }
 
-fn held_by_other_member(holders: &str, owner_id: &str, members: &HashMap<String, &str>) -> bool {
-    holders.split(',').any(|holder| {
-        members
-            .get(&holder.trim().to_lowercase())
-            .is_some_and(|&id| id != owner_id)
-    })
+fn held_by_other_member(recipe: &SharedBlueprint, owner_id: &str, members: &[Member]) -> bool {
+    members
+        .iter()
+        .any(|member| member.id != owner_id && recipe.held_by(&member.id, &member.handle))
 }
 
 fn columns(
@@ -441,22 +434,25 @@ fn columns(
 
 #[cfg(test)]
 mod tests {
-    use super::held_by_other_member;
-    use std::collections::HashMap;
+    use super::{Member, SharedBlueprint, held_by_other_member};
+    use serde_json::json;
 
     #[test]
     fn wishlist_possession_requires_a_different_member_of_the_corporation() {
-        let members = HashMap::from([
-            ("alpha".to_owned(), "owner-1"),
-            ("bravo".to_owned(), "owner-2"),
-        ]);
-        assert!(!held_by_other_member(
-            " ALPHA , AncienMembre",
-            "owner-1",
-            &members
-        ));
-        assert!(held_by_other_member("ALPHA, bRaVo ", "owner-1", &members));
-        assert!(held_by_other_member("Alpha", "owner-2", &members));
-        assert!(!held_by_other_member(" ", "owner-1", &members));
+        let members: Vec<Member> = serde_json::from_value(json!([
+            {"id":"owner-1","handle":"Alpha","display_name":"Alpha"},
+            {"id":"owner-2","handle":"Bravo","display_name":"Bravo"}
+        ]))
+        .unwrap();
+        let mut recipe: SharedBlueprint = serde_json::from_value(json!({
+            "name":"Test", "holders":"ALPHA, bRaVo"
+        }))
+        .unwrap();
+        assert!(held_by_other_member(&recipe, "owner-1", &members));
+        recipe.holder_ids = Some(vec!["owner-1".into(), "former-member".into()]);
+        assert!(!held_by_other_member(&recipe, "owner-1", &members));
+        assert!(held_by_other_member(&recipe, "owner-2", &members));
+        recipe.holder_ids = Some(vec![]);
+        assert!(!held_by_other_member(&recipe, "owner-1", &members));
     }
 }

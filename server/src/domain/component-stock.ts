@@ -62,7 +62,7 @@ function rowToComponent(row: ComponentRow): ComponentLot {
     class: row.item_class,
     location: row.location,
     owner_id: row.owner_id,
-    owner: row.owner,
+    owner: typeof row.current_owner === "string" ? row.current_owner : row.owner,
     revision: row.revision,
   };
 }
@@ -103,7 +103,8 @@ function validateComponentFields(data: unknown): ValidatedComponentFields | null
 
 export function listComponentStock(db: DbContext): ComponentLot[] {
   return db
-    .all<ComponentRow>("SELECT * FROM component_stock WHERE deleted = 0")
+    .all<ComponentRow>(`SELECT s.*, m.handle AS current_owner FROM component_stock s
+      LEFT JOIN members m ON m.id = s.owner_id WHERE s.deleted = 0`)
     .map(rowToComponent);
 }
 

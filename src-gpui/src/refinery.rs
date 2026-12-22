@@ -57,6 +57,7 @@ struct PendingJob {
 pub struct Refinery {
     data: Entity<Corporation>,
     owner: String,
+    owner_id: String,
     accent: u32,
     queue: Result<PendingQueue<RefineryJob>, String>,
     drafts: Vec<PendingJob>,
@@ -170,6 +171,7 @@ impl Refinery {
         Self {
             data,
             owner,
+            owner_id: member_id.to_owned(),
             accent,
             queue,
             drafts,
@@ -270,6 +272,7 @@ impl Refinery {
             location: self.location.read(cx).value().trim().to_owned(),
             status: RefineryStatus::Running,
             owner: Some(self.owner.clone()),
+            owner_id: Some(self.owner_id.clone()),
             created_at: Timestamp::now().to_string(),
         };
         let saved = if job.end().is_none() || !job.output().is_finite() {

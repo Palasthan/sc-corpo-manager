@@ -1,6 +1,8 @@
+import { importIdentities, linkHistoricalData } from "../db/member-ids";
+import { ensureMember, memberById } from "./members";
 import { MEMBER_HASH_FORMAT } from "../auth";
 import type { DbContext } from "../db/helpers";
-import { conflict, unprocessable } from "../errors";
+import { conflict, notFound, unprocessable } from "../errors";
 import { UNCLASSIFIED } from "./blueprints";
 import { getExpenseLedger } from "./expenses";
 import { normalizeSalvageStatus } from "./salvage";
@@ -10,6 +12,7 @@ import { cleanText, normalizeKey, recipeKey, recipeName } from "./text";
 export interface TokenRecord {
   hash: string;
   handle: string;
+  member_id: string;
   created_at: string;
   revoked_at: string | null;
 }
@@ -18,15 +21,18 @@ interface TokenRow {
   [key: string]: string | number | null | ArrayBuffer;
   token_hash: string;
   handle: string;
+  member_id: string;
   created_at: string;
   revoked_at: string | null;
 }
 
 export function listTokens(db: DbContext): TokenRecord[] {
   return db
-    .all<TokenRow>("SELECT token_hash, handle, created_at, revoked_at FROM member_tokens ORDER BY handle ASC")
+    .all<TokenRow>(`SELECT t.token_hash, t.member_id, m.handle, t.created_at, t.revoked_at
+      FROM member_tokens t JOIN members m ON m.id = t.member_id ORDER BY m.handle`)
     .map((r) => ({
       hash: r.token_hash,
+      member_id: r.member_id,
       handle: r.handle,
       created_at: r.created_at,
       revoked_at: r.revoked_at,
@@ -37,25 +43,39 @@ export function upsertToken(
   db: DbContext,
   body: Record<string, unknown>
 ): TokenRecord {
-  const { hash, handle } = body;
+  const { hash, handle, member_id } = body;
   if (typeof hash !== "string" || !MEMBER_HASH_FORMAT.test(hash)) {
     throw unprocessable("Empreinte de jeton invalide (attendu : sha256:<64 hex>).");
   }
-  const cleanHandle = cleanText(handle, 100, true);
   const now = new Date().toISOString();
 
-  db.run(
-    `INSERT INTO member_tokens (token_hash, handle, created_at, revoked_at)
-     VALUES (?, ?, ?, NULL)
-     ON CONFLICT(token_hash) DO UPDATE SET
-       handle = excluded.handle,
-       revoked_at = NULL`,
-    hash,
-    cleanHandle,
-    now
-  );
-
-  return { hash, handle: cleanHandle, created_at: now, revoked_at: null };
+  return db.transaction(() => {
+    const member = member_id === undefined
+      ? ensureMember(db, cleanText(handle, 100, true))
+      : memberById(db, cleanText(member_id, 160, true));
+    if (!member) throw notFound("Membre introuvable.");
+    if (handle !== undefined && normalizeKey(handle) !== normalizeKey(member.handle)) {
+      throw conflict("member_mismatch", "Le handle et l’identifiant désignent des comptes différents.");
+    }
+    const previous = db.one<{ member_id: string; created_at: string }>(
+      "SELECT member_id, created_at FROM member_tokens WHERE token_hash = ?", hash
+    );
+    if (previous && previous.member_id !== member.id) {
+      throw conflict("token_in_use", "Ce jeton appartient à un autre compte.");
+    }
+    db.run(
+      `INSERT INTO member_tokens (token_hash, member_id, created_at) VALUES (?, ?, ?)
+       ON CONFLICT(token_hash) DO UPDATE SET revoked_at = NULL`,
+      hash, member.id, now
+    );
+    return {
+      hash,
+      member_id: member.id,
+      handle: member.handle,
+      created_at: previous?.created_at ?? now,
+      revoked_at: null,
+    };
+  });
 }
 
 export function revokeToken(db: DbContext, hash: string, hard: boolean): void {
@@ -78,7 +98,7 @@ export function exportDatabase(db: DbContext): Record<string, unknown> {
     schemaVersion: 1,
     exportedAt: new Date().toISOString(),
     tables: {
-      member_tokens: db.all("SELECT * FROM member_tokens"),
+      member_tokens: db.all("SELECT t.*, m.handle FROM member_tokens t JOIN members m ON m.id = t.member_id"),
       legacy_users: db.all("SELECT * FROM legacy_users"),
       members: db.all("SELECT * FROM members"),
       member_presence: db.all("SELECT * FROM member_presence"),
@@ -95,7 +115,11 @@ export function exportDatabase(db: DbContext): Record<string, unknown> {
       component_stock: db.all("SELECT * FROM component_stock"),
       salvage_sessions: db.all("SELECT * FROM salvage_sessions"),
       blueprints: db.all("SELECT * FROM blueprints"),
-      blueprint_holders: db.all("SELECT * FROM blueprint_holders"),
+      blueprint_holders: db.all(
+        `SELECT h.recipe_key, h.member_id, COALESCE(m.handle, h.holder_name) AS holder_name,
+                COALESCE(m.handle_key, lower(h.holder_name)) AS holder_key
+         FROM blueprint_holders h LEFT JOIN members m ON m.id = h.member_id`
+      ),
       blueprint_wishlist: db.all("SELECT * FROM blueprint_wishlist"),
     },
   };
@@ -162,9 +186,10 @@ export function importFromSheetSnapshot(
         "salvage_sessions",
         "member_presence_v2",
         "member_presence",
+        "player_alert_receipts",
+        "member_tokens",
         "members",
         "legacy_users",
-        "member_tokens",
         "sequences",
       ];
       for (const table of clearOrder) {
@@ -194,7 +219,7 @@ export function importFromSheetSnapshot(
     };
     const skipped: string[] = [];
 
-    // 1. Tokens (must already be SHA-256 hashes)
+    const tokens = [];
     if (snapshot.tokens && typeof snapshot.tokens === "object") {
       for (const [hash, handle] of Object.entries(snapshot.tokens)) {
         if (!MEMBER_HASH_FORMAT.test(hash)) {
@@ -202,13 +227,7 @@ export function importFromSheetSnapshot(
             "Le snapshot contient un jeton non hashé. Exécute migrateMemberTokensToHashes avant l’export."
           );
         }
-        const cleanHandle = cleanText(handle, 100, true);
-        db.run(
-          "INSERT OR REPLACE INTO member_tokens (token_hash, handle, created_at, revoked_at) VALUES (?, ?, ?, NULL)",
-          hash,
-          cleanHandle,
-          now
-        );
+        tokens.push({ token_hash: hash, handle: cleanText(handle, 100, true), created_at: now, revoked_at: null });
         counts.tokens++;
       }
     }
@@ -271,6 +290,7 @@ export function importFromSheetSnapshot(
       }
     }
 
+    const ids = importIdentities(db, tokens);
     const opIds = new Set(
       db.all<{ id: string }>("SELECT id FROM operations").map((r) => r.id)
     );
@@ -569,18 +589,19 @@ export function importFromSheetSnapshot(
         category,
         UNCLASSIFIED
       );
-      for (const h of rawHolders) {
+      for (const h of new Set(rawHolders)) {
         const canonical = cleanText(h, 100, true);
         db.run(
-          "INSERT OR IGNORE INTO blueprint_holders (recipe_key, holder_key, holder_name) VALUES (?, ?, ?)",
+          "INSERT OR IGNORE INTO blueprint_holders (recipe_key, member_id, holder_name) VALUES (?, ?, ?)",
           key,
-          canonical.toLowerCase(),
+          ids.get(normalizeKey(canonical)) ?? null,
           canonical
         );
       }
       counts.blueprints++;
     }
 
+    linkHistoricalData(db, ids);
     const ledger = getExpenseLedger(db);
     return {
       ok: true,

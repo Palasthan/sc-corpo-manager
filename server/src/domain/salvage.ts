@@ -129,11 +129,7 @@ function resolveCrew(
       Object.prototype.hasOwnProperty.call(crewIds, handle) && typeof crewIds[handle] === "string"
         ? crewIds[handle]
         : null;
-    const member = members.find((candidate) =>
-      saved
-        ? candidate.id === saved
-        : normalizeKey(candidate.handle) === normalizeKey(handle)
-    );
+    const member = members.find(candidate => candidate.id === saved);
     const guest = /^[a-zA-Z0-9_.-]{1,64}$/.test(handle.trim())
       ? "guest:" + handle.trim().toLowerCase()
       : null;
@@ -151,7 +147,7 @@ function validateCrewIdsMapping(
   oldCrewIds: Record<string, string> | undefined,
   members: PublicMember[]
 ): Record<string, string> {
-  if (mapping === undefined) return oldCrewIds ?? {};
+  if (mapping === undefined) mapping = {};
   if (!mapping || typeof mapping !== "object" || Array.isArray(mapping)) {
     throw unprocessable("Identifiants d’équipage invalides.");
   }
@@ -177,7 +173,17 @@ function validateCrewIdsMapping(
   if (invalid) {
     throw unprocessable("Identifiants d’équipage invalides.");
   }
-  return mapping as Record<string, string>;
+  // Accept older clients sending just a list of names, but resolve each name
+  // once at write time. Keep existing identities through renames and edits.
+  const result = new Map<string, string>(entries as [string, string][]);
+  const byKey = new Map(members.map(m => [normalizeKey(m.handle), m.id]));
+  for (const handle of crew) {
+    if (result.has(handle)) continue;
+    const saved = oldCrewIds && Object.hasOwn(oldCrewIds, handle) ? oldCrewIds[handle] : undefined;
+    const id = saved || byKey.get(normalizeKey(handle)) || "guest:" + normalizeKey(handle);
+    result.set(handle, id);
+  }
+  return Object.fromEntries(result);
 }
 
 export function listSalvageSessions(db: DbContext): SalvageSession[] {
@@ -300,10 +306,7 @@ export function patchSalvageSession(
     const members = listMembers(db);
     const sortEntries = (value: Record<string, string>) =>
       JSON.stringify(Object.entries(value).sort());
-    const nextCrewIds =
-      body.crew_ids !== undefined
-        ? validateCrewIdsMapping(nextCrew, body.crew_ids, oldCrewIds, members)
-        : oldCrewIds;
+    const nextCrewIds = validateCrewIdsMapping(nextCrew, body.crew_ids, oldCrewIds, members);
 
     const crewChanged =
       JSON.stringify(nextCrew) !== JSON.stringify(oldCrew) ||

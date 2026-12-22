@@ -33,7 +33,7 @@ function setup() {
   function connect(handle: string, token: string) {
     const peer = new Peer();
     peers.push(peer);
-    const id = resolveMemberByHandle(db, handle).id;
+    const id = resolveMemberByHandle(db, handle)!.id;
     hub.connect(peer, { memberId: id, tokenHash: memberTokenHash(token) });
     return { peer, id };
   }
@@ -88,6 +88,20 @@ it("uses the authenticated identity, acknowledges retries and only publishes rea
   expect(h.db.prepare("SELECT total_changes() AS n").get()).toEqual(before);
 });
 
+it("keeps a hibernated socket attached to the original ID after handle reuse", () => {
+  const { h, wake, ada } = setup();
+  h.runner.exec("UPDATE members SET handle = 'Orion', handle_key = 'orion' WHERE id = ?", ada.id);
+  h.seedTokens([{ token: "replacement-" + TOKEN_ADA, handle: "Ada" }]);
+  const resumed = wake();
+  resumed.directoryChanged();
+  resumed.message(ada.peer, JSON.stringify({
+    type: "death", request_id: "renamed", occurred_at: new Date().toISOString(), telemetry: true,
+  }));
+  expect(h.notifications[0].targets).toEqual({ exceptMemberId: ada.id });
+  expect(h.notifications[0].event.body).toMatch(/^Orion /);
+  expect(ada.peer.readyState).toBe(1);
+});
+
 it("relays HTTP fallback and legacy changes and removes revoked sessions before resync", async () => {
   const { h, hub, ada, lin } = setup();
   for (const [path, body] of [
@@ -99,7 +113,7 @@ it("relays HTTP fallback and legacy changes and removes revoked sessions before 
     expect(lin.peer.inbox.at(-1)).toMatchObject({ type: "presence_update", position: { id: ada.id, ...body } });
   }
   const count = ada.peer.inbox.length;
-  h.runner.exec("UPDATE member_tokens SET revoked_at = 'revoked' WHERE handle = 'Ada'");
+  h.runner.exec("UPDATE member_tokens SET revoked_at = 'revoked' WHERE member_id = (SELECT id FROM members WHERE handle_key = 'ada')");
   hub.directoryChanged();
   expect(ada.peer.readyState).toBe(3);
   expect(ada.peer.inbox).toHaveLength(count);

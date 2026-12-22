@@ -158,6 +158,16 @@ describe("Admin endpoints & Google Sheets migration import/export", () => {
     expect(exp.json.schemaVersion).toBe(1);
     expect(exp.json.tables.stock_lots).toHaveLength(1);
     expect(exp.json.tables.blueprints).toHaveLength(1);
+    expect(exp.json.tables.members).toHaveLength(2);
+    expect(exp.json.tables.blueprint_holders).toContainEqual(
+      expect.objectContaining({ member_id: "legacy-ada", holder_name: "Ada" })
+    );
+    const forced = await h.request("POST", "/v1/admin/import?force=true", {
+      token: ADMIN_KEY, body: snapshot,
+    });
+    expect(forced.status).toBe(200);
+    expect((await h.request("GET", "/v1/me", {token: TOKEN_ADA})).json.id).toBe("legacy-ada");
+    expect(h.db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
   });
 
   it("rejects importing legacy unmigrated 'scu' stock rows or plaintext tokens", async () => {

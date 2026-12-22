@@ -51,7 +51,7 @@ impl Shell {
             }
         };
         let catalog = self.catalog.as_ref().map(|entity| entity.read(cx));
-        let blueprints = catalog.and_then(|catalog| catalog.recipes_for(&focus.handle));
+        let blueprints = catalog.and_then(|catalog| catalog.recipes_for(&focus.id, &focus.handle));
         let loading = corporation.reading;
         let catalog_loading = catalog.is_some_and(|catalog| catalog.is_loading());
 
@@ -135,9 +135,7 @@ impl Shell {
                 .iter()
                 .filter(|job| {
                     job.status == RefineryStatus::Running
-                        && job.owner.as_deref().is_some_and(|owner| {
-                            owner.trim().to_lowercase() == focus.handle.to_lowercase()
-                        })
+                        && job.owner_id.as_deref() == Some(focus.id.as_str())
                 })
                 .collect()
         });

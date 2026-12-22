@@ -215,8 +215,23 @@ describe("Corporation roles & moderation", () => {
     const novaMe = await h.request("GET", "/v1/me", { token: created.json.token });
     expect(novaMe.status).toBe(200);
     expect(novaMe.json.id).toBe(created.json.member.id);
+    expect(novaMe.json.handle).toBe("NovaPilot");
     expect(novaMe.json.display_name).toBe("Nova");
     expect(novaMe.json.role).toBe("member");
+
+    // Both alerts use the handle assigned at creation, even with a distinct display name.
+    const beforeAlerts = h.notifications.length;
+    for (const kind of ["incapacitation", "death"]) {
+      const report = await h.request("POST", `/v1/${kind}`, {
+        token: created.json.token,
+        body: { request_id: kind, occurred_at: new Date().toISOString(), telemetry: true, handle: "Other" },
+      });
+      expect(report.status).toBe(204);
+    }
+    expect(h.notifications.slice(beforeAlerts).map(({ event }) => event.body)).toEqual([
+      expect.stringMatching(/^NovaPilot /),
+      expect.stringMatching(/^NovaPilot /),
+    ]);
 
     // Duplicate handle with active token is rejected with 409
     expect(
@@ -229,7 +244,7 @@ describe("Corporation roles & moderation", () => {
     ).toBe(409);
 
     // Cannot create a token for an existing admin even if their token were revoked
-    h.runner.exec("DELETE FROM member_tokens WHERE lower(trim(handle)) = 'ada'");
+    h.runner.exec("DELETE FROM member_tokens WHERE member_id = (SELECT id FROM members WHERE handle_key = 'ada')");
     expect(
       (
         await h.request("POST", "/v1/moderation/members", {

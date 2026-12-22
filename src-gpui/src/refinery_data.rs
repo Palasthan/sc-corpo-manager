@@ -24,6 +24,8 @@ pub struct RefineryJob {
     pub status: RefineryStatus,
     #[serde(default)]
     pub owner: Option<String>,
+    #[serde(default)]
+    pub owner_id: Option<String>,
     pub created_at: String,
 }
 

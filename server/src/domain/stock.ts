@@ -73,16 +73,14 @@ export function stockQuantity(milli: number, unit: StockUnit): number {
 }
 
 function ownsStock(row: StockRow, member: PublicMember): boolean {
-  return row.owner_id
-    ? row.owner_id === member.id
-    : row.owner_key === normalizeKey(member.handle);
+  return row.owner_id === member.id;
 }
 
 function rowToLot(row: StockRow): StockLot {
   const unit: StockUnit = row.unit === "u" ? "u" : "scu";
   return {
     id: row.id,
-    owner: row.owner,
+    owner: typeof row.current_owner === "string" ? row.current_owner : row.owner,
     owner_id: row.owner_id,
     commodity_uuid: row.commodity_uuid,
     name: row.name,
@@ -158,7 +156,8 @@ function validateStockData(data: unknown): ValidatedStockFields | null {
 }
 
 export function listStockLots(db: DbContext): StockLot[] {
-  return db.all<StockRow>("SELECT * FROM stock_lots").map(rowToLot);
+  return db.all<StockRow>(`SELECT s.*, m.handle AS current_owner FROM stock_lots s
+    LEFT JOIN members m ON m.id = s.owner_id`).map(rowToLot);
 }
 
 function depositSingleInTx(
@@ -206,12 +205,11 @@ function depositSingleInTx(
   const candidates = db.all<StockRow>(
     `SELECT * FROM stock_lots
      WHERE commodity_uuid = ? AND location_key = ? AND unit = ?
-       AND (owner_id = ? OR ((owner_id IS NULL OR owner_id = '') AND owner_key = ?))`,
+       AND owner_id = ?`,
     fields.commodity_uuid,
     fields.location_key,
     fields.unit,
-    member.id,
-    ownerKey
+    member.id
   );
   const previous = candidates.find((row) => (row.quality ?? null) === fields.quality) ?? null;
 
@@ -310,9 +308,8 @@ function mergeStockInTx(
   const changedIds = new Set(changed.map((r) => r.id));
   const ownerKey = normalizeKey(member.handle);
   const ownedRows = db.all<StockRow>(
-    "SELECT * FROM stock_lots WHERE owner_id = ? OR ((owner_id IS NULL OR owner_id = '') AND owner_key = ?)",
-    member.id,
-    ownerKey
+    "SELECT * FROM stock_lots WHERE owner_id = ?",
+    member.id
   );
 
   const groups = new Map<string, { stationary: StockRow[]; moved: StockRow[] }>();

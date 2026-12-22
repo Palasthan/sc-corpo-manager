@@ -57,10 +57,7 @@ impl StockLot {
     }
 
     pub fn owned_by(&self, member: &Member) -> bool {
-        match self.owner_id.as_deref().filter(|id| !id.is_empty()) {
-            Some(id) => id == member.id,
-            None => stock_key(&self.owner) == stock_key(&member.handle),
-        }
+        self.owner_id.as_deref() == Some(member.id.as_str())
     }
 
     pub fn same_deposit(&self, draft: &Self, member: &Member) -> bool {
@@ -319,6 +316,21 @@ mod tests {
             deposited_at: String::new(),
             created_at: String::new(),
         }
+    }
+
+    #[test]
+    fn stock_ownership_does_not_follow_the_handle() {
+        let member: Member = serde_json::from_value(json!({
+            "id": "pilot-1", "handle": "Orion", "display_name": "Pilot"
+        }))
+        .unwrap();
+        let mut row = lot(1);
+        assert!(row.owned_by(&member));
+        row.owner = member.handle.clone();
+        row.owner_id = Some("pilot-2".into());
+        assert!(!row.owned_by(&member));
+        row.owner_id = None;
+        assert!(!row.owned_by(&member));
     }
 
     #[test]

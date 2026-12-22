@@ -1,5 +1,4 @@
 import { memberTokenHash } from "../auth";
-import { sha256Hex } from "../crypto";
 import type { DbContext } from "../db/helpers";
 import { conflict, forbidden, notFound, unprocessable } from "../errors";
 import { cleanText, normalizeKey } from "./text";
@@ -48,14 +47,6 @@ interface MemberRow {
   created_at: string;
 }
 
-interface LegacyUserRow {
-  [key: string]: string | number | null | ArrayBuffer;
-  id: string;
-  handle_key: string;
-  username: string;
-  display_name: string;
-}
-
 interface PresenceRow {
   [key: string]: string | number | null | ArrayBuffer;
   member_id: string;
@@ -88,33 +79,46 @@ export function parseMemberRole(value: unknown): MemberRole {
   return value as MemberRole;
 }
 
-function toPublicMember(
-  id: string,
-  handle: string,
-  saved?: Partial<MemberRow> | null,
-  legacyDisplayName?: string
-): PublicMember {
+function toPublicMember(row: MemberRow): PublicMember {
   return {
-    id,
-    handle,
-    display_name: saved?.display_name || legacyDisplayName || handle,
-    rank: saved?.rank || "",
-    role: sanitizeRole(saved?.role),
-    status: sanitizeStatus(saved?.status),
-    joined_at: saved?.joined_at || "",
-    notes: saved?.notes || "",
-    created_at: saved?.created_at || "",
+    id: row.id,
+    handle: row.handle,
+    display_name: row.display_name || row.handle,
+    rank: row.rank,
+    role: sanitizeRole(row.role),
+    status: sanitizeStatus(row.status),
+    joined_at: row.joined_at,
+    notes: row.notes,
+    created_at: row.created_at,
   };
 }
 
-export function resolveMemberByHandle(db: DbContext, handle: string): PublicMember {
-  const key = normalizeKey(handle);
-  const saved = db.one<MemberRow>("SELECT * FROM members WHERE handle_key = ?", key);
-  const legacy = saved
-    ? null
-    : db.one<LegacyUserRow>("SELECT * FROM legacy_users WHERE handle_key = ?", key);
-  const id = saved?.id || legacy?.id || "m_" + sha256Hex(key);
-  return toPublicMember(id, handle, saved, legacy?.display_name);
+export function memberForToken(db: DbContext, hash: string): PublicMember | null {
+  const row = db.one<MemberRow>(
+    `SELECT m.* FROM member_tokens t JOIN members m ON m.id = t.member_id
+     WHERE t.token_hash = ? AND t.revoked_at IS NULL`, hash
+  );
+  return row ? toPublicMember(row) : null;
+}
+
+export function memberById(db: DbContext, id: string): PublicMember | null {
+  const row = db.one<MemberRow>("SELECT * FROM members WHERE id = ?", id);
+  return row ? toPublicMember(row) : null;
+}
+
+export function resolveMemberByHandle(db: DbContext, handle: string): PublicMember | null {
+  const row = db.one<MemberRow>("SELECT * FROM members WHERE handle_key = ?", normalizeKey(handle));
+  return row ? toPublicMember(row) : null;
+}
+
+// For the admin token and role endpoints, which may provision an account.
+export function ensureMember(db: DbContext, handle: string): PublicMember {
+  const existing = resolveMemberByHandle(db, handle);
+  if (existing) return existing;
+  const id = crypto.randomUUID();
+  db.run(`INSERT INTO members (id, handle, handle_key, display_name, created_at, directory_requires_token)
+          VALUES (?, ?, ?, ?, ?, 1)`, id, handle, normalizeKey(handle), handle, new Date().toISOString());
+  return memberById(db, id)!;
 }
 
 type PresenceV2 = {
@@ -129,55 +133,21 @@ type PresenceV2 = {
 };
 
 export function listMembers(db: DbContext, useV2 = false): PublicMember[] {
-  const savedRows = db.all<MemberRow>("SELECT * FROM members WHERE handle != ''");
-  const legacyRows = db.all<LegacyUserRow>("SELECT * FROM legacy_users");
-  const tokenHandles = db.all<{ handle: string }>(
-    "SELECT DISTINCT handle FROM member_tokens WHERE revoked_at IS NULL"
+  // Former token-only profiles remain hidden when all their tokens are revoked.
+  const rows = db.all<MemberRow>(
+    `SELECT * FROM members m WHERE handle != '' AND (directory_requires_token = 0 OR EXISTS (
+       SELECT 1 FROM member_tokens t WHERE t.member_id = m.id AND t.revoked_at IS NULL
+     ))`
   );
-  const presenceRows = db.all<PresenceRow>("SELECT * FROM member_presence");
+  const presenceById = new Map(db.all<PresenceRow>("SELECT * FROM member_presence").map(p => [p.member_id, p]));
+  const byId = new Map(useV2
+    ? db.all<PresenceV2>("SELECT * FROM member_presence_v2").map(p => [p.member_id, p] as const)
+    : []);
 
-  const savedByKey = new Map<string, MemberRow>();
-  const items = new Map<string, PublicMember>();
-  for (const row of savedRows) {
-    savedByKey.set(row.handle_key, row);
-    items.set(row.id, toPublicMember(row.id, row.handle, row));
-  }
-
-  const legacyByKey = new Map<string, LegacyUserRow>();
-  for (const row of legacyRows) {
-    legacyByKey.set(row.handle_key, row);
-  }
-
-  for (const { handle } of tokenHandles) {
-    const trimmed = typeof handle === "string" ? handle.trim() : "";
-    if (!trimmed) continue;
-    const key = normalizeKey(trimmed);
-    const saved = savedByKey.get(key) ?? null;
-    const legacy = saved ? null : (legacyByKey.get(key) ?? null);
-    const id = saved?.id || legacy?.id || "m_" + sha256Hex(key);
-    items.set(id, toPublicMember(id, trimmed, saved, legacy?.display_name));
-  }
-
-  const presenceById = new Map<string, PresenceRow>();
-  const presenceByHandle = new Map<string, PresenceRow>();
-  for (const p of presenceRows) {
-    presenceById.set(p.member_id, p);
-    presenceByHandle.set(p.handle_key, p);
-  }
-
-  const byId = new Map<string, PresenceV2>();
-  const byHandle = new Map<string, PresenceV2>();
-  if (useV2) {
-    for (const row of db.all<PresenceV2>("SELECT * FROM member_presence_v2")) {
-      byId.set(row.member_id, row);
-      byHandle.set(row.handle_key, row);
-    }
-  }
-
-  return [...items.values()].map((profile) => {
-    const key = normalizeKey(profile.handle);
-    const p = presenceById.get(profile.id) ?? presenceByHandle.get(key);
-    const v2 = byId.get(profile.id) ?? byHandle.get(key);
+  return rows.map((row) => {
+    const profile = toPublicMember(row);
+    const p = presenceById.get(profile.id);
+    const v2 = byId.get(profile.id);
     const legacyTime = p ? Date.parse(p.presence_at) : NaN;
     if (v2 && (!Number.isFinite(legacyTime) || Date.parse(v2.presence_at) >= legacyTime)) {
       return {
@@ -220,67 +190,9 @@ export function updateOwnMemberProfile(
     status,
     notes,
   };
-  const key = normalizeKey(updated.handle);
-
-  db.transaction(() => {
-    db.run(
-      `INSERT INTO members (id, handle, handle_key, display_name, rank, role, status, joined_at, notes, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET
-         handle = excluded.handle,
-         handle_key = excluded.handle_key,
-         display_name = excluded.display_name,
-         rank = excluded.rank,
-         status = excluded.status,
-         joined_at = excluded.joined_at,
-         notes = excluded.notes,
-         created_at = excluded.created_at`,
-      updated.id,
-      updated.handle,
-      key,
-      updated.display_name,
-      updated.rank,
-      updated.role,
-      updated.status,
-      updated.joined_at,
-      updated.notes,
-      updated.created_at
-    );
-  });
-
+  db.run(`UPDATE members SET display_name = ?, status = ?, notes = ?, directory_requires_token = 0 WHERE id = ?`,
+    updated.display_name, updated.status, updated.notes, updated.id);
   return updated;
-}
-
-function findKnownMember(
-  db: DbContext,
-  target: { id?: string; handle?: string }
-): PublicMember | null {
-  if (target.id) {
-    const targetId = target.id.trim();
-    if (!targetId) return null;
-    const saved = db.one<MemberRow>("SELECT * FROM members WHERE id = ?", targetId);
-    if (saved) return toPublicMember(saved.id, saved.handle, saved);
-    const legacy = db.one<LegacyUserRow>("SELECT * FROM legacy_users WHERE id = ?", targetId);
-    if (legacy) return resolveMemberByHandle(db, legacy.username);
-    const all = listMembers(db, false);
-    return all.find((m) => m.id === targetId) ?? null;
-  }
-  if (target.handle) {
-    const key = normalizeKey(target.handle);
-    if (!key) return null;
-    const saved = db.one<MemberRow>("SELECT * FROM members WHERE handle_key = ?", key);
-    if (saved) return toPublicMember(saved.id, saved.handle, saved);
-    const legacy = db.one<LegacyUserRow>("SELECT * FROM legacy_users WHERE handle_key = ?", key);
-    if (legacy) return toPublicMember(legacy.id, legacy.username, null, legacy.display_name);
-    const token = db.one<{ handle: string }>(
-      "SELECT handle FROM member_tokens WHERE lower(trim(handle)) = ? AND revoked_at IS NULL LIMIT 1",
-      key
-    );
-    if (token) return resolveMemberByHandle(db, token.handle);
-    // Allow pre-assigning a role to an explicit handle via admin endpoint.
-    return resolveMemberByHandle(db, target.handle.trim());
-  }
-  return null;
 }
 
 export function setMemberRole(
@@ -289,45 +201,24 @@ export function setMemberRole(
   nextRole: MemberRole,
   options?: { allowAdminChanges?: boolean }
 ): PublicMember {
-  const existing = findKnownMember(db, target);
-  if (!existing) {
-    throw notFound("Membre introuvable.");
-  }
-  if (!options?.allowAdminChanges) {
-    if (existing.role === "admin") {
-      throw forbidden("Impossible de modifier le rôle d’un administrateur.");
+  return db.transaction(() => {
+    const existing = target.id
+      ? memberById(db, target.id.trim())
+      : target.handle && options?.allowAdminChanges
+        ? ensureMember(db, cleanText(target.handle, 100, true))
+        : null;
+    if (!existing) throw notFound("Membre introuvable.");
+    if (!options?.allowAdminChanges) {
+      if (existing.role === "admin") {
+        throw forbidden("Impossible de modifier le rôle d’un administrateur.");
+      }
+      if (nextRole === "admin") {
+        throw forbidden("Seule la clé d’administration serveur peut attribuer le rôle admin.");
+      }
     }
-    if (nextRole === "admin") {
-      throw forbidden("Seule la clé d’administration serveur peut attribuer le rôle admin.");
-    }
-  }
-
-  const updated: PublicMember = {
-    ...existing,
-    role: nextRole,
-  };
-  const key = normalizeKey(updated.handle);
-
-  db.transaction(() => {
-    db.run(
-      `INSERT INTO members (id, handle, handle_key, display_name, rank, role, status, joined_at, notes, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET
-         role = excluded.role`,
-      updated.id,
-      updated.handle,
-      key,
-      updated.display_name,
-      updated.rank,
-      updated.role,
-      updated.status,
-      updated.joined_at,
-      updated.notes,
-      updated.created_at
-    );
+    db.run("UPDATE members SET role = ?, directory_requires_token = 0 WHERE id = ?", nextRole, existing.id);
+    return { ...existing, role: nextRole };
   });
-
-  return updated;
 }
 
 export function createMemberWithToken(
@@ -342,23 +233,14 @@ export function createMemberWithToken(
   const rank = cleanText(body.rank ?? "", 80, false);
   const key = normalizeKey(handle);
 
-  const activeToken = db.one<{ handle: string }>(
-    "SELECT handle FROM member_tokens WHERE lower(trim(handle)) = ? AND revoked_at IS NULL LIMIT 1",
-    key
-  );
-  if (activeToken) {
-    throw conflict("member_exists", "Ce membre possède déjà un jeton actif.");
-  }
-
-  const saved = db.one<MemberRow>("SELECT * FROM members WHERE handle_key = ?", key);
-  if (saved && (saved.role === "admin" || saved.role === "moderator")) {
+  const saved = resolveMemberByHandle(db, handle);
+  if (saved?.role === "admin" || saved?.role === "moderator") {
     throw forbidden("Impossible de créer un jeton pour un modérateur ou administrateur existant.");
   }
-
-  const legacy = saved
-    ? null
-    : db.one<LegacyUserRow>("SELECT * FROM legacy_users WHERE handle_key = ?", key);
-  const id = saved?.id || legacy?.id || "m_" + sha256Hex(key);
+  if (saved) {
+    throw conflict("member_exists", "Ce handle appartient déjà à un membre.");
+  }
+  const id = crypto.randomUUID();
 
   const bytes = new Uint8Array(32);
   crypto.getRandomValues(bytes);
@@ -371,40 +253,23 @@ export function createMemberWithToken(
     id,
     handle,
     display_name: displayName,
-    rank: rank || saved?.rank || "",
+    rank,
     role: "member",
     status: "active",
-    joined_at: saved?.joined_at || today,
-    notes: saved?.notes || "",
-    created_at: saved?.created_at || now,
+    joined_at: today,
+    notes: "",
+    created_at: now,
   };
 
   db.transaction(() => {
     db.run(
-      `INSERT INTO member_tokens (token_hash, handle, created_at, revoked_at)
-       VALUES (?, ?, ?, NULL)`,
-      hash,
-      handle,
-      now
+      `INSERT INTO members (id, handle, handle_key, display_name, rank, joined_at, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      id, handle, key, displayName, rank, today, now
     );
     db.run(
-      `INSERT INTO members (id, handle, handle_key, display_name, rank, role, status, joined_at, notes, created_at)
-       VALUES (?, ?, ?, ?, ?, 'member', ?, ?, ?, ?)
-       ON CONFLICT(id) DO UPDATE SET
-         handle = excluded.handle,
-         handle_key = excluded.handle_key,
-         display_name = excluded.display_name,
-         rank = excluded.rank,
-         status = 'active'`,
-      createdMember.id,
-      createdMember.handle,
-      key,
-      createdMember.display_name,
-      createdMember.rank,
-      createdMember.status,
-      createdMember.joined_at,
-      createdMember.notes,
-      createdMember.created_at
+      `INSERT INTO member_tokens (token_hash, member_id, created_at) VALUES (?, ?, ?)`,
+      hash, id, now
     );
   });
 
@@ -439,14 +304,12 @@ export function updateMemberPresence(
   const handleKey = normalizeKey(member.handle);
 
   return db.transaction(() => {
-    const saved =
-      db.one<PresenceRow>("SELECT * FROM member_presence WHERE member_id = ?", member.id) ??
-      db.one<PresenceRow>("SELECT * FROM member_presence WHERE handle_key = ?", handleKey);
+    const saved = db.one<PresenceRow>("SELECT * FROM member_presence WHERE member_id = ?", member.id);
 
     if (saved && Date.parse(saved.presence_at) > ms) {
       return {
         id: saved.member_id,
-        handle: saved.handle,
+        handle: member.handle,
         shard: saved.shard,
         location: saved.location,
         presence_at: saved.presence_at,
@@ -461,9 +324,6 @@ export function updateMemberPresence(
       presence_at: new Date(ms).toISOString(),
     };
 
-    if (saved && saved.member_id !== member.id) {
-      db.run("DELETE FROM member_presence WHERE member_id = ?", saved.member_id);
-    }
 
     db.run(
       `INSERT INTO member_presence (member_id, handle, handle_key, shard, location, presence_at)
@@ -538,20 +398,18 @@ export function updateMemberPresenceV2(
   const key = normalizeKey(member.handle);
   let changed = false;
   const result = db.transaction(() => {
-    const saved =
-      db.one<PresenceV2>("SELECT * FROM member_presence_v2 WHERE member_id = ?", member.id) ??
-      db.one<PresenceV2>("SELECT * FROM member_presence_v2 WHERE handle_key = ?", key);
+    const saved = db.one<PresenceV2>("SELECT * FROM member_presence_v2 WHERE member_id = ?", member.id);
     // A shard-only update keeps the origin of the previous location.
     const telemetry = hasPosition ? body.telemetry === true : saved?.telemetry === 1;
-    const identical = saved && saved.member_id === member.id && (saved.telemetry === 1) === telemetry &&
+    const identical = saved && (saved.telemetry === 1) === telemetry &&
       (!shard || shard === saved.shard) &&
       (!hasPosition || (system === saved.system_name && parent === saved.parent_name &&
         location === saved.location_name));
     // An older client can have moved the pilot since the last V2 snapshot.
     // In that case returning to the same V2 location is a real change.
     const legacy = identical && db.one<{ presence_at: string }>(
-      "SELECT presence_at FROM member_presence WHERE member_id = ? OR handle_key = ? ORDER BY presence_at DESC LIMIT 1",
-      member.id, key
+      "SELECT presence_at FROM member_presence WHERE member_id = ?",
+      member.id
     );
     const unchanged = identical && (!legacy || Date.parse(legacy.presence_at) <= Date.parse(saved.presence_at)
       || Date.parse(legacy.presence_at) > ms);
@@ -576,9 +434,6 @@ export function updateMemberPresenceV2(
       location_name: hasPosition ? location : (saved?.location_name ?? ""),
       presence_at: new Date(ms).toISOString(),
     };
-    if (saved && saved.member_id !== member.id) {
-      db.run("DELETE FROM member_presence_v2 WHERE member_id = ?", saved.member_id);
-    }
     db.run(
       `INSERT INTO member_presence_v2 (member_id, handle_key, shard, system_name, parent_name, location_name, presence_at, telemetry)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)

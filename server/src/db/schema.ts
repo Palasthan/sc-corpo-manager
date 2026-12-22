@@ -1,4 +1,5 @@
-import type { SqlRunner } from "./helpers";
+import { migrateMemberIds } from "./member-ids";
+import { DbContext, type SqlRunner } from "./helpers";
 
 const MIGRATION_V1_STATEMENTS: string[] = [
   `CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -238,7 +239,7 @@ const MIGRATION_V2_STATEMENTS = [
   `CREATE INDEX IF NOT EXISTS idx_member_presence_v2_handle ON member_presence_v2 (handle_key)`,
 ];
 
-export function applyMigrations(runner: SqlRunner): void {
+export function applyMigrations(runner: SqlRunner, through = Infinity): void {
   runner.exec("PRAGMA foreign_keys = ON").toArray();
   runner.exec(MIGRATION_V1_STATEMENTS[0]).toArray();
   const applied = runner.exec<{ version: number }>("SELECT version FROM schema_migrations").toArray();
@@ -267,9 +268,12 @@ export function applyMigrations(runner: SqlRunner): void {
     [6, [
       `ALTER TABLE members ADD COLUMN role TEXT NOT NULL DEFAULT 'member' CHECK (role IN ('member', 'moderator', 'admin'))`,
     ]],
+    [7, []],
   ] as const) {
+    if (version > through) break;
     if (applied.some((row) => row.version === version)) continue;
     runner.transactionSync(() => {
+      if (version === 7) migrateMemberIds(new DbContext(runner));
       for (const stmt of statements) {
         if (
           version === 6 &&

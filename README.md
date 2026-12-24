@@ -186,8 +186,13 @@ Le dock donne accès aux onglets principaux (ainsi qu’à **Modération** pour 
   contrôlent la réception. Ces quatre réglages sont indépendants et activés par défaut.
   Tous les autres membres connectés reçoivent la même phrase, sans le lieu ni la shard.
   Une incapacité suivie d’une mort déclenche deux alertes distinctes.
-- La télémétrie signale les incapacités et les morts. Sans flux actif, le client utilise
-  le conseil d’incapacité du jeu et les lignes `[ActorState] Dead` de `Game.log`.
+- En télémétrie, l’application signale une incapacité quand elle reçoit `ACTOR_DOWNED`
+  ou quand la santé passe d’une valeur positive à zéro. Les deux signaux d’une même
+  chute produisent une seule alerte. Si le jeu signale directement une mort sur la
+  trame où la santé tombe à zéro, seule l’alerte de mort est envoyée.
+  La valeur de santé reste sur le poste du joueur.
+  Sans flux actif, le client utilise le conseil d’incapacité du jeu et les lignes
+  `[ActorState] Dead` de `Game.log`.
   Il compare le nom de l’acteur à celui du personnage local dans le journal.
   Le jeu peut omettre ces messages, en particulier lors de certaines morts.
   Le filtre ignore les doublons d’un même événement pendant trois secondes.

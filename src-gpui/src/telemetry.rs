@@ -40,6 +40,14 @@ pub(crate) struct Alert {
     pub time: jiff::Timestamp,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum LifeState {
+    #[default]
+    Unknown,
+    Alive,
+    Downed,
+}
+
 impl Frame {
     fn in_pu(&self) -> bool {
         self.game
@@ -47,29 +55,58 @@ impl Frame {
             .is_some_and(|g| g.state == 3 && g.game_mode == "SC_Default")
     }
 
-    fn alerts(&self) -> Vec<Alert> {
+    fn health(&self) -> Option<f32> {
+        let hp = self.actor.as_ref()?.vitals.as_ref()?.health.as_ref()?;
+        // Protobuf omits a zero current value. An empty gauge has no valid max.
+        (hp.max.is_finite() && hp.max > 0.0 && hp.current.is_finite() && hp.current >= 0.0)
+            .then_some(hp.current)
+    }
+
+    fn alerts(&self, life: &mut LifeState) -> Vec<Alert> {
+        const ACTOR_SPAWN: i32 = 1;
         const ACTOR_DEAD: i32 = 2;
+        const ACTOR_RESPAWN: i32 = 5;
         const ACTOR_DOWNED: i32 = 6;
-        let Some(events) = self.events.as_ref().filter(|_| self.in_pu()) else {
+        if !self.in_pu() {
+            *life = LifeState::Unknown;
             return Vec::new();
+        }
+        let health = self.health();
+        let mut alerts = Vec::new();
+        let alert = |kind| Alert {
+            kind,
+            time: jiff::Timestamp::now(),
         };
-        // These events refer to the local player, even if the actor has already
-        // disappeared from the death frame. The signed-in account supplies identity.
-        events
-            .events
-            .iter()
-            .filter_map(|event| {
-                let kind = match event.kind {
-                    ACTOR_DEAD => PlayerAlert::Death,
-                    ACTOR_DOWNED => PlayerAlert::Incapacitation,
-                    _ => return None,
-                };
-                Some(Alert {
-                    kind,
-                    time: jiff::Timestamp::now(),
-                })
-            })
-            .collect()
+        // Explicit events still work when the actor is absent from the frame.
+        // Process them first so a direct death at zero HP stays a death only.
+        for event in self.events.iter().flat_map(|frame| &frame.events) {
+            match event.kind {
+                ACTOR_SPAWN | ACTOR_RESPAWN => *life = LifeState::Unknown,
+                ACTOR_DEAD => {
+                    *life = LifeState::Unknown;
+                    alerts.push(alert(PlayerAlert::Death));
+                }
+                ACTOR_DOWNED if *life != LifeState::Downed => {
+                    alerts.push(alert(PlayerAlert::Incapacitation));
+                    // Event-only streams cannot rely on a health reading to rearm.
+                    if health.is_some() || *life == LifeState::Alive {
+                        *life = LifeState::Downed;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if alerts.is_empty()
+            && let Some(hp) = health
+        {
+            if hp > 0.0 {
+                *life = LifeState::Alive;
+            } else if *life == LifeState::Alive {
+                alerts.push(alert(PlayerAlert::Incapacitation));
+                *life = LifeState::Downed;
+            }
+        }
+        alerts
     }
 }
 #[derive(Clone, PartialEq, Message)]
@@ -93,8 +130,22 @@ struct GameDebug {
 }
 #[derive(Clone, PartialEq, Message)]
 struct Actor {
+    #[prost(message, optional, tag = "1")]
+    vitals: Option<ActorVitals>,
     #[prost(message, optional, tag = "2")]
     state: Option<ActorState>,
+}
+#[derive(Clone, PartialEq, Message)]
+struct ActorVitals {
+    #[prost(message, optional, tag = "1")]
+    health: Option<Gauge>,
+}
+#[derive(Clone, PartialEq, Message)]
+struct Gauge {
+    #[prost(float, tag = "1")]
+    current: f32,
+    #[prost(float, tag = "2")]
+    max: f32,
 }
 #[derive(Clone, PartialEq, Message)]
 struct ActorState {
@@ -242,19 +293,25 @@ type Update = (Status, Vec<Alert>);
 
 struct Progress {
     sequence: Option<u64>,
+    life: LifeState,
     first_alerts: Vec<Alert>,
     reading: Option<Reading>,
     deadline: Instant,
 }
 
 impl Progress {
-    fn new(previous_sequence: Option<u64>) -> Self {
+    fn new(previous: Option<(u64, LifeState)>) -> Self {
         Self {
-            sequence: previous_sequence,
+            sequence: previous.map(|(seq, _)| seq),
+            life: previous.map(|(_, life)| life).unwrap_or_default(),
             first_alerts: Vec::new(),
             reading: None,
             deadline: Instant::now() + STALL,
         }
+    }
+
+    fn checkpoint(&self) -> Option<(u64, LifeState)> {
+        self.sequence.map(|seq| (seq, self.life))
     }
 
     fn update(&mut self, frame: Frame, watch: bool) -> Option<Update> {
@@ -268,7 +325,12 @@ impl Progress {
             // On startup or a counter reset, wait for proof the stream is live.
             // Keep transient events with their original reception time.
             self.reading = None;
-            self.first_alerts = if watch { frame.alerts() } else { Vec::new() };
+            self.life = LifeState::Unknown;
+            self.first_alerts = if watch {
+                frame.alerts(&mut self.life)
+            } else {
+                Vec::new()
+            };
             return None;
         }
         self.deadline = Instant::now() + STALL;
@@ -276,13 +338,8 @@ impl Progress {
             return Some((Status::Available, vec![]));
         }
 
-        let alerts = if self.first_alerts.is_empty() {
-            frame.alerts()
-        } else {
-            let mut alerts = std::mem::take(&mut self.first_alerts);
-            alerts.extend(frame.alerts());
-            alerts
-        };
+        let mut alerts = std::mem::take(&mut self.first_alerts);
+        alerts.extend(frame.alerts(&mut self.life));
         let reading = Reading::from_frame(frame);
         if alerts.is_empty() && self.reading.as_ref() == Some(&reading) {
             return None;
@@ -296,12 +353,12 @@ async fn receive(
     key: &str,
     watch: bool,
     tx: &async_channel::Sender<Update>,
-    previous_sequence: &mut Option<u64>,
+    checkpoint: &mut Option<(u64, LifeState)>,
 ) -> Result<(), Status> {
     let mut stream = timeout(STALL, connect(key))
         .await
         .map_err(|_| Status::Inactive)??;
-    let mut progress = Progress::new(*previous_sequence);
+    let mut progress = Progress::new(*checkpoint);
     while !tx.is_closed() {
         if Instant::now() >= progress.deadline {
             return Err(Status::Inactive);
@@ -312,10 +369,9 @@ async fn receive(
             .map_err(grpc_error)?
             .ok_or(Status::Inactive)?;
         let update = progress.update(frame, watch);
-        // Only carry confirmed sequences across retries. A replay of the last
-        // frame cannot trigger a second alert, even after the 10s retry delay.
+        // Keep the health transition and its sequence together across retries.
         if progress.reading.is_some() {
-            *previous_sequence = progress.sequence;
+            *checkpoint = progress.checkpoint();
         }
         if let Some(update) = update
             && (tx.send(update).await.is_err() || !watch)
@@ -337,8 +393,8 @@ pub(crate) fn start(key: String, watch: bool) -> async_channel::Receiver<Update>
             return;
         };
         runtime.block_on(async {
-            let mut previous_sequence = None;
-            while let Err(status) = receive(&key, watch, &tx, &mut previous_sequence).await {
+            let mut checkpoint = None;
+            while let Err(status) = receive(&key, watch, &tx, &mut checkpoint).await {
                 let retry = watch && !matches!(status, Status::Rejected);
                 if tx.send((status, vec![])).await.is_err() || !retry {
                     break;
@@ -369,20 +425,21 @@ pub(crate) mod tests {
             }),
             ..Default::default()
         };
-        assert_eq!(frame.alerts()[0].kind, PlayerAlert::Death);
+        let mut life = LifeState::Unknown;
+        assert_eq!(frame.alerts(&mut life)[0].kind, PlayerAlert::Death);
         frame.events.as_mut().unwrap().events =
             [1, 6, 2, 5].map(|kind| GameEvent { kind }).to_vec();
         let decoded = Frame::decode(frame.encode_to_vec().as_slice()).unwrap();
-        let alerts = decoded.alerts();
+        let alerts = decoded.alerts(&mut life);
         assert_eq!(
             alerts.iter().map(|a| a.kind).collect::<Vec<_>>(),
             [PlayerAlert::Incapacitation, PlayerAlert::Death]
         );
         frame.game.as_mut().unwrap().game_mode = "EA_Duel".into();
-        assert!(frame.alerts().is_empty());
+        assert!(frame.alerts(&mut life).is_empty());
         frame.game.as_mut().unwrap().game_mode = "SC_Default".into();
         frame.game.as_mut().unwrap().state = 1;
-        assert!(frame.alerts().is_empty());
+        assert!(frame.alerts(&mut life).is_empty());
     }
 
     #[test]
@@ -409,6 +466,7 @@ pub(crate) mod tests {
         let frame = Frame {
             header: Some(Header { sequence }),
             actor: Some(Actor {
+                vitals: None,
                 state: Some(ActorState {
                     location: Some(Location {
                         hierarchy: ["Stanton", "Crusader", "Orison"]
@@ -431,15 +489,121 @@ pub(crate) mod tests {
         Frame::decode(frame.encode_to_vec().as_slice()).unwrap()
     }
 
+    fn health_frame(sequence: u64, current: f32, kinds: &[i32]) -> Frame {
+        let mut frame = pu_frame(sequence, kinds);
+        frame.actor.as_mut().unwrap().vitals = Some(ActorVitals {
+            health: Some(Gauge {
+                current,
+                max: 100.0,
+            }),
+        });
+        Frame::decode(frame.encode_to_vec().as_slice()).unwrap()
+    }
+
+    fn kinds(progress: &mut Progress, frame: Frame) -> Vec<PlayerAlert> {
+        progress
+            .update(frame, true)
+            .into_iter()
+            .flat_map(|(_, alerts)| alerts.into_iter().map(|alert| alert.kind))
+            .collect()
+    }
+
+    #[test]
+    fn zero_health_alerts_once_per_fall_even_with_late_or_missing_events() {
+        let mut p = Progress::new(None);
+        assert!(p.update(health_frame(1, 48.0, &[]), true).is_none());
+        assert_eq!(
+            kinds(&mut p, health_frame(5, 0.0, &[])),
+            [PlayerAlert::Incapacitation]
+        );
+        for seq in 6..110 {
+            assert!(p.update(health_frame(seq, 0.0, &[]), true).is_none());
+        }
+        assert!(p.update(health_frame(110, 0.0, &[6]), true).is_none());
+        assert!(p.update(health_frame(111, 6.0, &[]), true).is_none());
+        assert!(p.update(health_frame(112, 100.0, &[]), true).is_none());
+        assert_eq!(
+            kinds(&mut p, health_frame(113, 0.0, &[6])),
+            [PlayerAlert::Incapacitation]
+        );
+        assert_eq!(
+            kinds(&mut p, health_frame(114, 0.0, &[2])),
+            [PlayerAlert::Death]
+        );
+    }
+
+    #[test]
+    fn explicit_events_take_priority_over_a_falling_health_gauge() {
+        let mut p = Progress::new(None);
+        p.update(health_frame(1, 100.0, &[]), true);
+        assert_eq!(
+            kinds(&mut p, health_frame(2, 0.0, &[2])),
+            [PlayerAlert::Death]
+        );
+        assert!(kinds(&mut p, health_frame(3, 0.0, &[])).is_empty());
+        p.update(health_frame(4, 100.0, &[5]), true);
+        assert_eq!(
+            kinds(&mut p, health_frame(5, 12.0, &[6])),
+            [PlayerAlert::Incapacitation]
+        );
+        assert!(kinds(&mut p, health_frame(6, 0.0, &[])).is_empty());
+        p.update(health_frame(7, 100.0, &[]), true);
+        assert_eq!(
+            kinds(&mut p, health_frame(8, 0.0, &[6, 2])),
+            [PlayerAlert::Incapacitation, PlayerAlert::Death]
+        );
+    }
+
+    #[test]
+    fn health_requires_a_valid_transition_in_the_same_pu_session() {
+        let mut p = Progress::new(None);
+        p.update(health_frame(10, 0.0, &[]), true);
+        assert!(kinds(&mut p, health_frame(11, 0.0, &[])).is_empty());
+        p.update(health_frame(12, 100.0, &[]), true);
+        assert!(p.update(pu_frame(13, &[]), true).is_none());
+        let mut empty = health_frame(14, 0.0, &[]);
+        empty
+            .actor
+            .as_mut()
+            .unwrap()
+            .vitals
+            .as_mut()
+            .unwrap()
+            .health = Some(Gauge::default());
+        assert!(p.update(empty, true).is_none());
+        assert!(p.update(health_frame(15, f32::NAN, &[]), true).is_none());
+        let mut arena = health_frame(16, 0.0, &[]);
+        arena.game.as_mut().unwrap().game_mode = "EA_Duel".into();
+        assert!(kinds(&mut p, arena).is_empty());
+        assert!(kinds(&mut p, health_frame(17, 0.0, &[])).is_empty());
+        p.update(health_frame(18, 100.0, &[]), true);
+        assert!(p.update(health_frame(1, 0.0, &[]), true).is_none());
+        assert!(kinds(&mut p, health_frame(2, 0.0, &[])).is_empty());
+    }
+
+    #[test]
+    fn reconnect_keeps_health_without_replaying_a_fall() {
+        let mut p = Progress::new(None);
+        p.update(health_frame(1, 100.0, &[]), true);
+        p.update(health_frame(2, 50.0, &[]), true);
+        let mut retry = Progress::new(p.checkpoint());
+        assert_eq!(
+            kinds(&mut retry, health_frame(3, 0.0, &[])),
+            [PlayerAlert::Incapacitation]
+        );
+        let mut again = Progress::new(retry.checkpoint());
+        assert!(kinds(&mut again, health_frame(4, 0.0, &[6])).is_empty());
+    }
+
     // Exercise the same decode and update path in the desktop delivery test.
     pub(crate) fn stationary_player_updates() -> impl Iterator<Item = Update> {
         let mut progress = Progress::new(None);
         [
-            pu_frame(1, &[]),
-            pu_frame(2, &[]),
-            pu_frame(3, &[6]),
-            pu_frame(3, &[6]),
-            pu_frame(4, &[]),
+            health_frame(1, 100.0, &[]),
+            health_frame(2, 48.0, &[]),
+            health_frame(3, 0.0, &[]),
+            health_frame(3, 0.0, &[]),
+            health_frame(4, 0.0, &[6]),
             pu_frame(5, &[2]),
         ]
         .into_iter()
@@ -448,7 +612,7 @@ pub(crate) mod tests {
 
     #[test]
     fn non_medical_event_at_the_same_place_does_not_refresh_presence() {
-        let mut progress = Progress::new(Some(99));
+        let mut progress = Progress::new(Some((99, LifeState::Unknown)));
         assert!(progress.update(pu_frame(100, &[]), true).is_some());
         assert!(progress.update(pu_frame(101, &[1]), true).is_none());
         let mut frame = pu_frame(102, &[]);
@@ -462,7 +626,7 @@ pub(crate) mod tests {
 
     #[test]
     fn downed_is_immediate_and_unique_with_unchanged_presence() {
-        for baseline in [None, Some(99)] {
+        for baseline in [None, Some((99, LifeState::Unknown))] {
             let mut progress = Progress::new(baseline);
             let normal = progress.update(pu_frame(100, &[]), true);
             assert_eq!(normal.is_some(), baseline.is_some());
@@ -481,12 +645,12 @@ pub(crate) mod tests {
 
     #[test]
     fn reconnect_delivers_new_first_frame_and_ignores_replay() {
-        let mut progress = Progress::new(Some(100));
+        let mut progress = Progress::new(Some((100, LifeState::Unknown)));
         let downed = pu_frame(101, &[6]);
         let (_, alerts) = progress.update(downed.clone(), true).unwrap();
         assert_eq!(alerts.len(), 1);
         assert_eq!(alerts[0].kind, PlayerAlert::Incapacitation);
-        let mut retry = Progress::new(progress.sequence);
+        let mut retry = Progress::new(progress.checkpoint());
         assert!(retry.update(downed, true).is_none());
         let (status, alerts) = retry.update(pu_frame(102, &[]), true).unwrap();
         assert!(matches!(status, Status::Live(_)));
@@ -495,7 +659,7 @@ pub(crate) mod tests {
 
     #[test]
     fn first_frame_alerts_survive_start_and_sequence_reset_only_while_watching() {
-        for baseline in [None, Some(100)] {
+        for baseline in [None, Some((100, LifeState::Unknown))] {
             let mut progress = Progress::new(baseline);
             assert!(progress.update(pu_frame(1, &[6]), true).is_none());
             assert!(progress.update(pu_frame(1, &[6]), true).is_none());

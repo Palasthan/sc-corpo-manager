@@ -173,6 +173,11 @@ pub struct ComponentStock {
 }
 
 impl ComponentStock {
+    #[cfg(windows)]
+    pub(crate) fn editing(&self) -> bool {
+        self.editor.is_some()
+    }
+
     pub fn new(
         data: Entity<Corporation>,
         account: WeakEntity<Connection>,

@@ -349,6 +349,7 @@ pub fn deliver_notification_with_image(
 
 pub fn show_test_notification(settings: &NotificationSettings, accent_rgb: u32) {
     let sample = NotificationEvent {
+        check_for_update: false,
         id: format!("test_{}", Uuid::new_v4()),
         category: "announcement".into(),
         badge: "Corpo Manager · Test".into(),
@@ -401,6 +402,8 @@ pub(crate) enum ServerPush {
     },
     #[serde(skip)]
     Disconnected,
+    #[serde(skip)]
+    CheckForUpdate,
     Hello {
         #[serde(default)]
         types: Vec<NotificationTypeDef>,
@@ -630,6 +633,10 @@ fn run_ws_loop(
                         }
                         seen_ids.push_back(event.id.clone());
 
+                        // Delivery preferences affect the popup, not the signed release check.
+                        if event.check_for_update {
+                            on_push(ServerPush::CheckForUpdate);
+                        }
                         let _ = events.try_send(event);
                     }
                     ServerPush::Other => {}
@@ -1800,6 +1807,7 @@ mod tests {
 
         let mut settings = NotificationSettings::default();
         let event = NotificationEvent {
+            check_for_update: false,
             id: "n1".into(),
             category: "planning_invite".into(),
             badge: "Planning".into(),
@@ -2186,6 +2194,18 @@ mod tests {
             .await
             .unwrap();
         });
+    }
+
+    #[test]
+    fn only_explicit_update_announcements_request_a_check() {
+        for (extra, expected) in [("", false), (r#","check_for_update":true"#, true)] {
+            let frame =
+                format!(r#"{{"type":"notification","id":"n","title":"Mise à jour"{extra}}}"#);
+            let ServerPush::Notification(event) = serde_json::from_str(&frame).unwrap() else {
+                panic!()
+            };
+            assert_eq!(event.check_for_update, expected);
+        }
     }
 
     #[test]

@@ -81,6 +81,7 @@ export const NOTIFICATION_SOUNDS = [
 
 export interface NotificationEvent {
   type: "notification";
+  check_for_update?: true;
   id: string;
   category: string;
   badge: string;

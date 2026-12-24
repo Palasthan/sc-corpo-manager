@@ -126,6 +126,24 @@ impl Connection {
     }
 
     #[cfg(windows)]
+    pub fn update_options(&self) -> (bool, bool) {
+        (
+            self.preferences.download_updates,
+            self.preferences.install_on_exit,
+        )
+    }
+    #[cfg(windows)]
+    pub fn set_update_option(&mut self, download: bool, enabled: bool, cx: &mut Context<Self>) {
+        let mut prefs = self.preferences.clone();
+        if download {
+            prefs.download_updates = enabled
+        } else {
+            prefs.install_on_exit = enabled
+        }
+        self.save_preferences(prefs);
+        cx.notify();
+    }
+    #[cfg(windows)]
     pub fn show_intro_videos(&self) -> bool {
         self.preferences.show_intro_videos
     }

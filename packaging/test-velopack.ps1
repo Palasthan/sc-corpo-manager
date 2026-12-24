@@ -1,0 +1,37 @@
+param(
+    [Parameter(Mandatory)][string]$Version,
+    [string]$PreviousPackage,
+    [string]$OutputDir = "$PSScriptRoot/../src-gpui/target/distribution",
+    [ValidateSet('CorpoManager','CorpoManagerTest')][string]$Id = 'CorpoManager',
+    [switch]$PackagesOnly
+)
+$ErrorActionPreference = 'Stop'
+$full = Get-Item "$OutputDir/$Id-$Version-full.nupkg"
+$setup = Get-Item "$OutputDir/$Id-win-Setup.exe"
+$bridge = Get-Item "$OutputDir/CorpoManager-$Version-windows-x64-setup.exe"
+if ($bridge.Length -gt 256MB) { throw 'Migration incompatible avec le client historique' }
+if ($PreviousPackage) {
+    $delta = Get-Item "$OutputDir/$Id-$Version-delta.nupkg"
+    $patched = Join-Path $PSScriptRoot "../src-gpui/target/patched-$([guid]::NewGuid()).nupkg"
+    & vpk delta patch --base $PreviousPackage --patch $delta.FullName --output $patched
+    if ($LASTEXITCODE -ne 0) { throw 'Reconstruction impossible' }
+    $expected = python "$PSScriptRoot/inventory.py" $full.FullName
+    if ($LASTEXITCODE -ne 0) { throw 'Lecture du paquet complet impossible' }
+    $actual = python "$PSScriptRoot/inventory.py" $patched
+    if ($LASTEXITCODE -ne 0 -or $expected -cne $actual) { throw 'Inventaire du delta incorrect' }
+    Write-Output "Paquet complet $($full.Length) octets, delta $($delta.Length) octets"
+}
+if ($PackagesOnly) { return }
+if ($env:GITHUB_ACTIONS -ne 'true' -or $env:CORPO_TEST_RUNNER -ne 'github-hosted') {
+    throw 'Installation de test réservée au runner Windows éphémère. Utiliser -PackagesOnly en local.'
+}
+$installed = Join-Path $env:RUNNER_TEMP 'Corpo OCR smoke'
+$process = Start-Process $setup.FullName -ArgumentList @('--silent','--installto',"`"$installed`"") -WindowStyle Hidden -Wait -PassThru
+if ($process.ExitCode -ne 0) { throw "Échec de l’installation $($process.ExitCode)" }
+$current = Join-Path $installed 'current'
+$ocr = Join-Path $current 'ocr'
+Get-Item "$installed/Update.exe","$current/corpo-manager.exe","$current/sq.version","$ocr/_internal/assets/phenix_3_notes.wav" -ErrorAction Stop
+if (@(Get-ChildItem "$current/assets/intro*.mp4").Count -lt 1) { throw 'Vidéos absentes' }
+if (@(Get-ChildItem "$ocr/_internal/rapidocr_onnxruntime/models/*.onnx").Count -lt 3) { throw 'Modèles OCR absents' }
+$process = Start-Process "$ocr/MineraiOCR.exe" -ArgumentList '--help' -WindowStyle Hidden -PassThru
+if (!$process.WaitForExit(30000) -or $process.ExitCode -ne 0) { throw 'Échec du lancement OCR' }

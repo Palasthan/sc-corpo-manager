@@ -79,7 +79,7 @@ use crate::{
     tricount::Tricount,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Page {
     Hangar,
     Dashboard,
@@ -150,7 +150,11 @@ struct Shell {
     #[cfg(windows)]
     update: updates::State,
     #[cfg(windows)]
-    startup_update: updates::StartupGate,
+    resume_page: Option<Page>,
+    #[cfg(windows)]
+    update_errors: usize,
+    #[cfg(windows)]
+    next_check: std::time::Instant,
     #[cfg(windows)]
     release_notes: updates::ReleaseNotesState,
     page: Page,
@@ -217,7 +221,11 @@ impl Shell {
             #[cfg(windows)]
             update: updates::State::Idle,
             #[cfg(windows)]
-            startup_update: updates::StartupGate::Open,
+            resume_page: None,
+            #[cfg(windows)]
+            update_errors: 0,
+            #[cfg(windows)]
+            next_check: std::time::Instant::now(),
             #[cfg(windows)]
             release_notes: updates::ReleaseNotesState::Idle,
             page: Page::Dashboard,
@@ -273,9 +281,7 @@ impl Shell {
     #[cfg(windows)]
     fn focus_app(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.focused.focus(window, cx);
-        if self.startup_update == updates::StartupGate::Open
-            && self.account.read(cx).member().is_none()
-        {
+        if self.account.read(cx).member().is_none() {
             self.account
                 .update(cx, |account, cx| account.focus_token(window, cx));
         }
@@ -304,7 +310,7 @@ impl Shell {
         }
         #[cfg(windows)]
         if self.intro.is_some()
-            || self.startup_update != updates::StartupGate::Open
+            || updates::applying()
             || self.checking_release_notes
             || matches!(self.release_notes, updates::ReleaseNotesState::Pending(_))
         {
@@ -390,7 +396,7 @@ impl Shell {
         }
         #[cfg(windows)]
         if self.intro.is_some()
-            || self.startup_update != updates::StartupGate::Open
+            || updates::applying()
             || self.checking_release_notes
             || matches!(self.release_notes, updates::ReleaseNotesState::Pending(_))
         {
@@ -532,6 +538,10 @@ impl Shell {
                 data.update(cx, |data, cx| data.visit(Some(View::Dashboard), cx));
                 let presence = data.read(cx).presence_link.clone();
                 self.corporation = Some(data);
+                #[cfg(windows)]
+                if let Some(page) = self.resume_page.take() {
+                    self.navigate(page, window, cx);
+                }
 
                 let (notif_settings, notif_accent) = {
                     let session = self.account.read(cx);
@@ -568,6 +578,10 @@ impl Shell {
                                             this.account.update(cx, |account, cx| {
                                                 account.set_notification_types(types, cx)
                                             });
+                                        }
+                                        #[cfg(windows)]
+                                        notifications::ServerPush::CheckForUpdate => {
+                                            this.check_for_update(false, cx);
                                         }
                                         notifications::ServerPush::Invalidate {
                                             resources,
@@ -855,8 +869,17 @@ impl Render for Shell {
                     .render(window, self.account.read(cx).animate_background()),
             );
         #[cfg(windows)]
-        if let Some(update_screen) = self.startup_update_screen(cx) {
-            return root.child(update_screen).into_any_element();
+        if matches!(self.update, updates::State::Applying) {
+            return root
+                .child(
+                    div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child("Préparation de la mise à jour…"),
+                )
+                .into_any_element();
         }
         let account = self.account.read(cx);
         let member = account
@@ -1079,6 +1102,9 @@ impl Shell {
 fn main() {
     #[cfg(windows)]
     {
+        if !updates::initialize() {
+            return;
+        }
         let mut arguments = std::env::args_os().skip(1);
         if arguments.next().as_deref() == Some(std::ffi::OsStr::new("--rsi-viewer")) {
             if let Some(address) = arguments
@@ -1120,14 +1146,30 @@ fn main() {
                     let mut shell = Shell::new(window, cx);
                     #[cfg(windows)]
                     {
-                        if shell.account.read(cx).show_intro_videos() {
+                        if let Some(id) = std::env::args().nth(1).and_then(|a| {
+                            uuid::Uuid::parse_str(a.strip_prefix("--corpo-migration=")?).ok()
+                        }) {
+                            window.on_next_frame(move |_, _| {
+                                if let Ok(exe) = std::env::current_exe()
+                                    && let Some(root) = exe.parent().and_then(|dir| dir.parent())
+                                {
+                                    let _ = std::fs::write(
+                                        root.join(format!("migration-{id}")),
+                                        env!("CARGO_PKG_VERSION"),
+                                    );
+                                }
+                            });
+                        }
+                        shell.resume_page = std::env::args().nth(1).and_then(|a| {
+                            a.strip_prefix("--corpo-resume=").and_then(|name| {
+                                serde_json::from_value(serde_json::Value::String(name.into())).ok()
+                            })
+                        });
+                        if shell.resume_page.is_none() && shell.account.read(cx).show_intro_videos()
+                        {
                             shell.intro = intro::Intro::start(window, cx);
                         }
-                        if updates::automatic_updates_enabled() {
-                            cx.background_spawn(async { updates::clean_downloads() })
-                                .detach();
-                            shell.check_for_update(false, window, cx);
-                        }
+                        shell.start_updates(window, cx);
                         shell.load_release_notes(false, window, cx);
                     }
                     shell

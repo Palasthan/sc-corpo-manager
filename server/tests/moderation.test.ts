@@ -114,6 +114,33 @@ describe("Corporation roles & moderation", () => {
     expect(members.find((m: any) => m.id === lin.id).role).toBe("member");
   });
 
+  it("reserves the update signal for admins and broadcasts to every connected session", async () => {
+    const h = createTestHarness();
+    h.seedTokens([{ token: TOKEN_ADA, handle: "Ada" }, { token: TOKEN_LIN, handle: "Lin" }]);
+    const path = "/v1/moderation/client-update";
+    expect((await h.request("POST", path, { token: null })).status).toBe(401);
+    expect((await h.request("POST", path, { token: TOKEN_ADA })).status).toBe(403);
+    await h.request("PATCH", "/v1/admin/members/Lin/role", { token: ADMIN_KEY, body: { role: "moderator" } });
+    expect((await h.request("POST", path, { token: TOKEN_LIN })).status).toBe(403);
+    expect(h.notifications).toHaveLength(0);
+
+    await h.request("POST", "/v1/moderation/notify", {
+      token: TOKEN_LIN, body: { title: "Annonce", check_for_update: true },
+    });
+    expect(h.notifications[0].event.check_for_update).toBeUndefined();
+    await h.request("PATCH", "/v1/admin/members/Ada/role", { token: ADMIN_KEY, body: { role: "admin" } });
+    const sent = await h.request("POST", path, {
+      token: TOKEN_ADA, body: { member_ids: ["unused"], url: "ignored" },
+    });
+    expect(sent.status).toBe(200);
+    expect(sent.json).toMatchObject({ ok: true, delivered: 1 });
+    expect(h.notifications[1]).toMatchObject({
+      targets: "all",
+      event: { type: "notification", id: sent.json.id, category: "announcement", check_for_update: true, sound: false },
+    });
+    expect(h.notifications[1].event).not.toHaveProperty("url");
+  });
+
   it("allows moderators and admins to send customized real-time notifications and rejects regular members", async () => {
     const h = createTestHarness();
     h.seedTokens([

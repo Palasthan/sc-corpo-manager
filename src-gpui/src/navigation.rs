@@ -161,7 +161,7 @@ impl Shell {
             .gap_1()
             .child(logo(expanded, accent))
             .children(
-                Page::dock_entries_for(can_moderate).map(|(page, label, icon)| {
+                Page::dock_entries_for(can_moderate).flat_map(|(page, label, icon)| {
                     let active = self.page == page;
                     let settings = page == Page::Settings;
                     let count = data.filter(|_| expanded).and_then(|data| page.count(data));
@@ -210,7 +210,7 @@ impl Shell {
                                     .child(count.to_string()),
                             )
                         });
-                    div()
+                    let item = div()
                         .when(!settings, |item| item.flex_1().min_h_0())
                         .when(settings, |item| {
                             item.h(px(40.)).flex_shrink_0().my_2().mx(px(if expanded {
@@ -245,7 +245,15 @@ impl Shell {
                                     this.navigate(page, window, cx)
                                 }))
                                 .child(row),
-                        )
+                        );
+                    #[cfg(windows)]
+                    let update = settings
+                        .then(|| self.update_dock(expanded, cx))
+                        .flatten()
+                        .map(|b| div().flex_shrink_0().child(b));
+                    #[cfg(not(windows))]
+                    let update: Option<Div> = None;
+                    update.into_iter().chain(std::iter::once(item))
                 }),
             )
     }

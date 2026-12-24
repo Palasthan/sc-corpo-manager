@@ -49,6 +49,15 @@ pub struct Tricount {
 }
 
 impl Tricount {
+    #[cfg(windows)]
+    pub(crate) fn editing(&self, cx: &App) -> bool {
+        !self.guests.is_empty()
+            || !self.participant_overrides.is_empty()
+            || [&self.label, &self.amount, &self.external_participant]
+                .iter()
+                .any(|field| !field.read(cx).value().is_empty())
+    }
+
     pub fn new(
         data: Entity<Corporation>,
         endpoint: &str,

@@ -93,16 +93,48 @@ pour la même URL peut être restauré.
 
 ## Installer et mettre à jour Corpo Manager
 
-Sur Windows x64, télécharge et lance le fichier `CorpoManager-…-windows-x64-setup.exe`
-depuis [GitHub Releases](https://github.com/Palasthan/sc-corpo-manager/releases/latest).
-L’application s’installe pour ton compte Windows et apparaît dans le menu Démarrer.
-Au premier lancement, configure l’URL du serveur backend communiquée au groupe et saisis ton jeton membre.
+Sur Windows x64, télécharge **`CorpoManager-win-Setup.exe`** depuis
+[GitHub Releases](https://github.com/Palasthan/sc-corpo-manager/releases/latest).
+L’installation est propre à ton compte Windows. Au premier lancement, configure l’URL
+du serveur du groupe et saisis ton jeton membre.
 
-Quand **Mettre à jour** apparaît, clique dessus. Corpo Manager télécharge et vérifie
-l’installateur, termine les écritures en cours, puis se ferme pour appliquer la mise à jour.
-Il redémarre avec tes réglages et ton jeton. Pour relancer une vérification, ouvre **Paramètres**.
-Si l’installation échoue, ferme les autres instances de Corpo Manager, y compris les
-fenêtres 3D RSI, et relance l’installateur de la dernière release.
+**Depuis une ancienne version Inno Setup**, utilise **Mettre à jour** une dernière fois.
+Le fichier `CorpoManager-…-windows-x64-setup.exe` est le programme de migration.
+Il reste disponible à chaque publication pour les membres qui sautent des versions.
+Il vérifie le nouvel installateur et attend le démarrage du nouveau client avant de
+désinstaller l’ancienne copie standard. Les préférences et jetons restent à leur emplacement actuel.
+
+À partir de la v1.3.0, l’application recherche une nouvelle version au lancement puis toutes les
+deux heures. Le téléchargement s’effectue en arrière-plan. Clique sur **Redémarrer** dans
+le dock pour retrouver ton onglet sans intro et consulter les nouveautés. Tu peux aussi
+fermer normalement l’application pour installer la mise à jour sans la rouvrir.
+Les deux automatismes se règlent dans **Paramètres → Mises à jour**.
+
+Si une mise à jour reste en attente, termine tes saisies et captures OCR, ferme les autres
+instances et fenêtres 3D RSI, puis réessaie depuis les paramètres. Si nécessaire, relance
+l’installateur Velopack officiel. En cas d’échec de la migration, conserve l’ancienne copie
+jusqu’au premier démarrage réussi. Les installations Inno personnalisées peuvent nécessiter
+une désinstallation manuelle.
+
+### Préparer une publication Windows
+
+Le workflow de tag `vX.Y.Z` vérifie la version Cargo et produit un brouillon GitHub.
+Le packaging requiert le SDK .NET 8, `dotnet tool install --global vpk --version 1.2.161`,
+Python 3.12 et Node.js. Le SDK .NET est utilisé uniquement pour le packaging.
+Le build local ordinaire sans installation Velopack conserve les mises à jour désactivées.
+
+- Le client et la passerelle sont compilés avec la clé publique Ed25519 `CORPO_UPDATE_PUBLIC_KEY`.
+  La clé privée `CORPO_UPDATE_PRIVATE_KEY` reste dans l’étape de signature du workflow.
+- Le premier paquet est complet. Les suivants utilisent le paquet complet signé de la
+  précédente version stable. Le client revient au paquet complet si le delta est inutilisable.
+- La CI vérifie les ressources, la reconstruction du delta et la migration directe depuis
+  les versions v0.8.0 et v1.2.4 sur des runners Windows éphémères. Le mode `--offline` de la passerelle exige que
+  l’installateur et le catalogue signé correspondant soient dans le même dossier.
+- Vérifie les notes du brouillon avant publication. Garde tous les artefacts, y compris les
+  deux manifestes signés et la passerelle. Pour corriger une version défectueuse, publie
+  un correctif avec un numéro supérieur. Publie le brouillon en version stable marquée
+  **Latest** avant de prévenir les membres. Les anciens clients consultent uniquement cette
+  release. Un client Velopack qui a sauté une version récupère le paquet complet.
 
 ## Utilisation
 
@@ -214,6 +246,10 @@ Le dock donne accès aux onglets principaux (ainsi qu’à **Modération** pour 
   en temps réel personnalisées (titre, texte, couleur, icône Lucide, son et destinataires),
   de créer un membre avec génération immédiate de son jeton, et — pour les administrateurs —
   d’attribuer ou révoquer le rôle de modérateur.
+  Après publication d’une version stable, un administrateur peut cliquer sur **Notifier tous les clients connectés**.
+  Les clients Velopack vérifient alors la version signée et la téléchargent selon leurs préférences.
+  Si le téléchargement automatique est désactivé, le dock propose **Télécharger**.
+  Le compteur indique les sessions auxquelles le serveur a envoyé l’annonce.
 
 Les déclarations en attente dans Tricount, Fonderie, Stockage et Salvage peuvent être réessayées
 avec le même compte et le même serveur après redémarrage.
@@ -314,7 +350,7 @@ et les jetons révoqués restent révoqués.
 | `src-core/` | Stockage, jetons et analyse des journaux du jeu, avec ressources embarquées |
 | `server/` | Backend REST v4 Cloudflare Workers (Hono + TypeScript + Durable Object SQLite) |
 | `minerai-ocr/` | Compagnon Python OCR pour la capture des infobulles de minerais |
-| `packaging/` | Scripts de génération et de signature de l’installateur Windows (Inno Setup) |
+| `packaging/` | Packaging Velopack, migration Inno Setup et signature des mises à jour |
 
 ### Vérifications locales
 

@@ -15,7 +15,7 @@ use gpui_kit::{
 use reqwest::{StatusCode, Url};
 use serde::Deserialize;
 
-use super::{REPO, Release, StartupGate, VERSION, client, read_small};
+use super::{REPO, Release, VERSION, client, read_small};
 use crate::{
     Shell,
     theme::{Preferences, heading},
@@ -152,7 +152,7 @@ impl Shell {
     }
 
     pub(crate) fn show_release_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.intro.is_some() || self.startup_update != StartupGate::Open {
+        if self.intro.is_some() || super::applying() {
             return;
         }
         let ReleaseNotesState::Pending(notes) = &self.release_notes else {
@@ -286,8 +286,8 @@ mod tests {
 
     #[test]
     #[ignore = "requires the Windows desktop and a temporary LOCALAPPDATA directory"]
-    fn notes_wait_for_startup_and_escape_records_the_version() {
-        use super::{ReleaseNotes, ReleaseNotesState, StartupGate};
+    fn notes_open_automatically_and_escape_records_the_version() {
+        use super::{ReleaseNotes, ReleaseNotesState};
         use crate::Shell;
         use gpui_kit::{AppContext, Keystroke, WindowOptions, component::WindowExt};
         use std::{
@@ -312,7 +312,6 @@ mod tests {
             let (window, _) = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
                 let shell = cx.new(|cx| {
                     let mut shell = Shell::new(window, cx);
-                    shell.startup_update = StartupGate::Update;
                     shell.release_notes = ReleaseNotesState::Pending(notes);
                     shell
                 });
@@ -323,9 +322,7 @@ mod tests {
             let shell = view.unwrap();
             cx.update_window(window, |_, window, cx| {
                 shell.update(cx, |shell, cx| {
-                    shell.show_release_notes(window, cx);
                     assert!(!window.has_active_dialog(cx));
-                    shell.startup_update = StartupGate::Open;
                     shell.focus_app(window, cx);
                     assert!(window.has_active_dialog(cx));
                 });

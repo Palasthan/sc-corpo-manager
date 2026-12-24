@@ -109,56 +109,43 @@ jobs:
         env:
           OCR_PYTHON_EXECUTABLE: ${{ steps.setup-python.outputs.python-path }}
         run: ./packaging/build-ocr.ps1 -Configuration release -Test -PythonExecutable $env:OCR_PYTHON_EXECUTABLE
-      - name: Build installer
-        shell: pwsh
-        env:
-          OCR_PYTHON_EXECUTABLE: ${{ steps.setup-python.outputs.python-path }}
-        run: ./packaging/build-installer.ps1 -PythonExecutable $env:OCR_PYTHON_EXECUTABLE
-      - name: Smoke test the installed Windows package
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '8.0.x'
+      - name: Build Velopack and migration bridge
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          CORPO_TEST_RUNNER: ${{ runner.environment }}
+          OCR_PYTHON_EXECUTABLE: ${{ steps.setup-python.outputs.python-path }}
         run: |
-          $setup = Get-Item src-gpui/target/distribution/CorpoManager-*-windows-x64-setup.exe
-          $installed = Join-Path $env:RUNNER_TEMP 'Corpo OCR smoke'
-          $arguments = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$installed`"")
-          $previous = gh release list --exclude-drafts --exclude-pre-releases --limit 1 --json tagName --jq '.[0].tagName // empty'
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot identify the previous release' }
-          if ($previous) {
-            $baseline = Join-Path $env:RUNNER_TEMP 'corpo-baseline'
-            gh release download $previous --pattern 'CorpoManager-*-windows-x64-setup.exe' --dir $baseline
-            if ($LASTEXITCODE -ne 0) { throw 'Cannot download the previous installer' }
-            $prior = Get-Item "$baseline/CorpoManager-*-windows-x64-setup.exe"
-            $process = Start-Process $prior.FullName -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
-            if ($process.ExitCode -ne 0) { throw 'Cannot install the baseline' }
-          }
-          $capture = [Threading.Mutex]::new($false, 'Local\CorpoManagerMineraiOCR')
-          try {
-            $blocked = Start-Process $setup.FullName -ArgumentList $arguments -WindowStyle Hidden -PassThru
-            if (!$blocked.WaitForExit(30000)) { $blocked.Kill(); throw 'Installer did not report active capture' }
-            if ($blocked.ExitCode -eq 0) { throw 'Installer overwrote an active capture' }
-          } finally { $capture.Dispose() }
-          $process = Start-Process -FilePath $setup.FullName -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
-          if ($process.ExitCode -ne 0) { throw "Installer exit code $($process.ExitCode)" }
-          $ocr = Join-Path $installed 'ocr'
-          Get-Item (Join-Path $installed 'corpo-manager.exe'), (Join-Path $ocr '_internal/assets/phenix_3_notes.wav') -ErrorAction Stop
-          if (@(Get-ChildItem (Join-Path $installed 'assets/intro*.mp4')).Count -lt 1) { throw 'Missing intro videos' }
-          if (@(Get-ChildItem (Join-Path $ocr '_internal/rapidocr_onnxruntime/models/*.onnx')).Count -lt 3) { throw 'Missing OCR models' }
-          $process = Start-Process -FilePath (Join-Path $ocr 'MineraiOCR.exe') -ArgumentList '--help' -WindowStyle Hidden -PassThru
-          if (!$process.WaitForExit(30000)) { $process.Kill(); throw 'OCR startup timeout' }
-          if ($process.ExitCode -ne 0) { throw "OCR exit code $($process.ExitCode)" }
-      - name: Upload installer for signing
+          dotnet tool install --global vpk --version 1.2.161
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot install vpk' }
+          $last = gh release view --json tagName,assets | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot identify previous stable release' }
+          $previous = $null
+          $full = @($last.assets | Where-Object name -like 'CorpoManager-*-full.nupkg')
+          if ($full.Count -eq 1) {
+            $name = $full[0].name
+            $baseline = Join-Path $env:RUNNER_TEMP 'baseline'
+            gh release download $last.tagName --pattern $name --pattern 'corpo-velopack.*' --dir $baseline
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot download baseline' }
+            node packaging/verify-base.mjs $last.tagName $baseline $name
+            if ($LASTEXITCODE -ne 0) { throw 'Invalid baseline' }
+            $previous = Join-Path $baseline $name
+          } elseif ($env:GITHUB_REF_NAME -ne 'v1.3.0') { throw 'Missing baseline' }
+          ./packaging/build-installer.ps1 -PythonExecutable $env:OCR_PYTHON_EXECUTABLE -PreviousPackage $previous
+          ./packaging/test-velopack.ps1 -Version $env:GITHUB_REF_NAME.Substring(1) -PreviousPackage $previous
+      - name: Upload packages for signing
         uses: actions/upload-artifact@v6
         with:
           name: windows-installer
-          path: src-gpui/target/distribution/CorpoManager-*-windows-x64-setup.exe
+          path: src-gpui/target/distribution/
           if-no-files-found: error
 
-  draft:
+  sign:
     runs-on: ubuntu-latest
     needs: [test-server, test-rust, build]
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v6
       - uses: actions/download-artifact@v7
@@ -170,10 +157,48 @@ jobs:
           CORPO_UPDATE_PUBLIC_KEY: ${{ vars.CORPO_UPDATE_PUBLIC_KEY }}
           CORPO_UPDATE_PRIVATE_KEY: ${{ secrets.CORPO_UPDATE_PRIVATE_KEY }}
         run: node packaging/sign-update.mjs "${GITHUB_REF_NAME#v}" dist
+      - uses: actions/upload-artifact@v6
+        with:
+          name: signed-windows
+          path: dist/
+          if-no-files-found: error
+
+  migration:
+    strategy:
+      fail-fast: false
+      matrix:
+        legacy: ['0.8.0', '1.2.4']
+    runs-on: windows-2025
+    needs: sign
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v7
+        with:
+          name: signed-windows
+          path: dist
+      - name: Migrate a clean Inno installation with signed offline assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CORPO_TEST_RUNNER: ${{ runner.environment }}
+          CORPO_UPDATE_PUBLIC_KEY: ${{ vars.CORPO_UPDATE_PUBLIC_KEY }}
+        run: ./packaging/test-migration.ps1 -Version $env:GITHUB_REF_NAME.Substring(1) -LegacyVersion '${{ matrix.legacy }}'
+
+  draft:
+    runs-on: ubuntu-latest
+    needs: migration
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: signed-windows
+          path: dist
       - name: Create draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes --title "Corpo Manager $version" \
-            "dist/CorpoManager-$version-windows-x64-setup.exe" dist/corpo-manager-update.json dist/corpo-manager-update.sig dist/SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes --title "Corpo Manager $version" \
+            dist/*

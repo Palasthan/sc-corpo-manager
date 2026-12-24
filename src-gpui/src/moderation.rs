@@ -92,6 +92,8 @@ pub struct Moderation {
     all_members: bool,
     selected_member_ids: BTreeSet<String>,
     sending: bool,
+    sending_update: bool,
+    update_feedback: Option<(String, bool)>,
     notify_feedback: Option<(String, bool)>,
     updating_role_id: Option<String>,
     role_feedback: Option<(String, bool)>,
@@ -183,6 +185,8 @@ impl Moderation {
             all_members: true,
             selected_member_ids: BTreeSet::new(),
             sending: false,
+            sending_update: false,
+            update_feedback: None,
             notify_feedback: None,
             updating_role_id: None,
             role_feedback: None,
@@ -278,6 +282,7 @@ impl Moderation {
         let title = self.title_input.read(cx).value().trim().to_owned();
         let body = self.body_input.read(cx).value().trim().to_owned();
         let event = NotificationEvent {
+            check_for_update: false,
             id: format!("mod_preview_{}", Uuid::new_v4()),
             category: "announcement".into(),
             badge: format!("Annonce · {author}"),
@@ -466,6 +471,58 @@ impl Moderation {
         })
         .detach();
         cx.notify();
+    }
+
+    fn notify_client_update(&mut self, cx: &mut Context<Self>) {
+        if self.sending_update || !self.current_member(cx).is_some_and(|m| m.role.is_admin()) {
+            return;
+        }
+        self.sending_update = true;
+        self.update_feedback = None;
+        let api = self.api.clone();
+        let task = cx.background_spawn(async move { api.request_client_update() });
+        cx.spawn(async move |view, cx| {
+            let result = task.await;
+            let _ = view.update(cx, |this, cx| {
+                this.sending_update = false;
+                this.update_feedback = match result {
+                    Ok(response) => Some((
+                        match response.delivered {
+                            0 => "Aucune session connectée.".into(),
+                            1 => "Demande envoyée à 1 session connectée.".into(),
+                            n => format!("Demande envoyée à {n} sessions connectées."),
+                        },
+                        false,
+                    )),
+                    Err(ApiError::InvalidToken) => {
+                        if let Some(account) = this.account.upgrade() {
+                            account.update(cx, |account, cx| account.reject_token(&this.api, cx));
+                        }
+                        None
+                    }
+                    Err(error) => Some((error.message(), true)),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn render_client_update(&self, cx: &Context<Self>) -> Div {
+        card().flex_shrink_0()
+            .child(heading("Administration · Mise à jour de Corpo Manager"))
+            .child(muted("Tous les clients connectés recevront une annonce. Les versions compatibles vérifieront la dernière version stable et la téléchargeront selon leurs réglages, sans redémarrage forcé."))
+            .child(div().child(
+                Button::new("mod-notify-client-update")
+                    .primary()
+                    .label(if self.sending_update { "Envoi en cours…" } else { "Notifier tous les clients connectés" })
+                    .disabled(self.sending_update)
+                    .on_click(cx.listener(|this, _, _, cx| this.notify_client_update(cx))),
+            ))
+            .children(self.update_feedback.iter().map(|(msg, error)| {
+                status_banner("mod-client-update-feedback", msg, *error)
+            }))
     }
 
     fn change_member_role(&mut self, member_id: String, role: MemberRole, cx: &mut Context<Self>) {
@@ -1327,6 +1384,9 @@ impl Render for Moderation {
             .min_h_0()
             .gap_3()
             .overflow_y_scroll()
+            .when(role.is_admin(), |col| {
+                col.child(self.render_client_update(cx))
+            })
             .child(self.render_notification_composer(author, &members, cx))
             .child(self.render_member_creator(cx))
             .when(role.is_admin(), |col| {

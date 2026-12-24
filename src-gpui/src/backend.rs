@@ -645,6 +645,10 @@ impl Authenticated {
         Ok(response.types)
     }
 
+    pub fn request_client_update(&self) -> Result<ModerationNotifyResponse, ApiError> {
+        self.request_json(Method::POST, "/v1/moderation/client-update", None)
+    }
+
     pub fn send_moderation_notification(
         &self,
         request: &ModerationNotifyRequest,
@@ -876,6 +880,8 @@ struct WsTicketResponse {
 
 #[derive(Clone, Deserialize)]
 pub struct NotificationEvent {
+    #[serde(default)]
+    pub check_for_update: bool,
     pub id: String,
     #[serde(default)]
     pub category: String,
@@ -1320,6 +1326,15 @@ pub(crate) mod tests {
         assert_eq!(calls[0].body["system_name"], "Stanton");
         assert!(calls[0].body.get("location").is_none());
         assert_eq!(calls[0].body["shard"], "");
+    }
+
+    #[test]
+    fn admin_update_broadcast_uses_the_moderation_route() {
+        let (api, server) = fixture(vec![json!({"ok":true,"id":"test","delivered":3})]);
+        assert_eq!(api.request_client_update().ok().unwrap().delivered, 3);
+        let requests = server.join().unwrap();
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/v1/moderation/client-update");
     }
 
     #[test]

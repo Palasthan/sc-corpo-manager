@@ -25,6 +25,11 @@ pub struct StockWorkspace {
 }
 
 impl StockWorkspace {
+    #[cfg(windows)]
+    pub(crate) fn editing(&self, cx: &App) -> bool {
+        self.minerals.read(cx).editing() || self.components.read(cx).editing()
+    }
+
     pub fn new(
         data: Entity<Corporation>,
         account: WeakEntity<Connection>,

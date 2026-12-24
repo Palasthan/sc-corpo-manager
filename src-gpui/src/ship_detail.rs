@@ -181,14 +181,52 @@ fn open_rsi(url: &Url, _: &App) -> Result<(), String> {
         std::env::current_exe().map_err(|_| "Impossible de trouver le lanceur RSI.")?;
     // WebView2 needs the non-composited GPUI renderer in its host process.
     // Keep the main application's graphics mode independent from that window.
-    Command::new(executable)
+    let child = Command::new(executable)
         .arg("--rsi-viewer")
         .arg(url.as_str())
         .env("GPUI_DISABLE_DIRECT_COMPOSITION", "true")
         .creation_flags(0x08000000) // CREATE_NO_WINDOW suppresses only the console.
         .spawn()
-        .map(|_| ())
-        .map_err(|error| format!("Impossible d’ouvrir la fenêtre RSI. {error}"))
+        .map_err(|error| format!("Impossible d’ouvrir la fenêtre RSI. {error}"))?;
+    viewers_active();
+    VIEWERS.lock().unwrap().push(child);
+    Ok(())
+}
+
+#[cfg(windows)]
+static VIEWERS: std::sync::Mutex<Vec<std::process::Child>> = std::sync::Mutex::new(Vec::new());
+#[cfg(windows)]
+pub fn viewers_active() -> bool {
+    let mut children = VIEWERS.lock().unwrap();
+    children.retain_mut(|p| !matches!(p.try_wait(), Ok(Some(_))));
+    !children.is_empty()
+}
+
+#[cfg(windows)]
+pub fn close_viewers() {
+    use windows_sys::Win32::{
+        Foundation::{HWND, LPARAM},
+        UI::WindowsAndMessaging::*,
+    };
+    unsafe extern "system" fn close(hwnd: HWND, _: LPARAM) -> i32 {
+        let mut pid = 0;
+        // SAFETY: EnumWindows supplies the handle and pid is a valid out parameter.
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if VIEWERS
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .any(|child| child.id() == pid && matches!(child.try_wait(), Ok(None)))
+        {
+            // SAFETY: WM_CLOSE has no pointer arguments and permits a graceful shutdown.
+            unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+        }
+        1
+    }
+    if viewers_active() {
+        // SAFETY: the callback borrows no external data.
+        unsafe { EnumWindows(Some(close), 0) };
+    }
 }
 
 #[cfg(not(windows))]

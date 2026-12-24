@@ -198,6 +198,11 @@ pub struct Stock {
 }
 
 impl Stock {
+    #[cfg(windows)]
+    pub(crate) fn editing(&self) -> bool {
+        self.form.is_some() || !self.batch.is_empty()
+    }
+
     pub fn new(
         data: Entity<Corporation>,
         endpoint: &str,

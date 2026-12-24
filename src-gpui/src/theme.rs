@@ -150,6 +150,8 @@ pub struct Preferences {
     pub share_incapacitation: bool,
     pub share_death: bool,
     pub show_intro_videos: bool,
+    pub download_updates: bool,
+    pub install_on_exit: bool,
     pub animate_background: bool,
     pub notifications: NotificationSettings,
 }
@@ -164,6 +166,8 @@ impl Default for Preferences {
             share_incapacitation: true,
             share_death: true,
             show_intro_videos: false,
+            download_updates: true,
+            install_on_exit: true,
             animate_background: true,
             notifications: NotificationSettings::default(),
         }
@@ -200,6 +204,7 @@ mod tests {
         let previous: Preferences = serde_json::from_str(r#"{"detect_blueprints":false}"#).unwrap();
         for prefs in [Preferences::default(), previous.clone()] {
             assert!(!prefs.show_intro_videos);
+            assert!(prefs.download_updates && prefs.install_on_exit);
             assert!(prefs.animate_background);
             assert!(prefs.use_telemetry);
             assert!(prefs.share_incapacitation);

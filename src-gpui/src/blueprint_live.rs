@@ -458,6 +458,10 @@ impl LiveBlueprints {
     }
 
     fn schedule_presence(&mut self, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if crate::updates::applying() {
+            return;
+        }
         if self.presence.sending || !self.current_session(cx) {
             return;
         }
@@ -492,9 +496,11 @@ impl LiveBlueprints {
             Some((snapshot.shard.clone(), snapshot.telemetry, Instant::now()));
         let link = data.presence_link.clone();
         let api = self.api.clone();
+        #[cfg(windows)]
+        let write = crate::updates::PendingWrite::new();
         let request = cx.background_spawn(async move {
             #[cfg(windows)]
-            let _write = crate::updates::PendingWrite::new();
+            let _write = write;
             let result = link
                 .send(&snapshot)
                 .map(Ok)
@@ -546,6 +552,7 @@ impl LiveBlueprints {
         };
         let session = account.read(cx);
         let event = crate::backend::NotificationEvent {
+            check_for_update: false,
             id: format!("bp_notif_{}", Uuid::new_v4()),
             category: "blueprint_acquired".into(),
             badge: "Blueprints · Acquisition".into(),
@@ -699,6 +706,10 @@ impl LiveBlueprints {
     }
 
     fn flush(&mut self, cx: &mut Context<Self>) {
+        #[cfg(windows)]
+        if crate::updates::applying() {
+            return;
+        }
         if self.sending || !self.current_session(cx) {
             return;
         }
@@ -707,9 +718,11 @@ impl LiveBlueprints {
         };
         self.sending = true;
         let api = self.api.clone();
+        #[cfg(windows)]
+        let write = crate::updates::PendingWrite::new();
         let request = cx.background_spawn(async move {
             #[cfg(windows)]
-            let _write = crate::updates::PendingWrite::new();
+            let _write = write;
             api.import_blueprints(entry.payload)
         });
         cx.spawn(async move |view, cx| {

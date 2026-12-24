@@ -361,6 +361,22 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
     options.onDirectoryChange?.();
     return c.json(updated, 200);
   });
+  app.post("/v1/moderation/client-update", (c) => {
+    if (c.get("member").role !== "admin") {
+      throw forbidden("Action réservée aux administrateurs de la corporation.");
+    }
+    // Older clients display the announcement and ignore the extra field.
+    const event = createNotification({
+      category: "announcement",
+      badge: "Administration",
+      title: "Mise à jour de Corpo Manager",
+      body: "Vérifie la dernière version dans Paramètres → Mises à jour. Si elle est disponible, télécharge-la puis redémarre quand tu es prêt.",
+      sound: false,
+      icon: "download",
+    });
+    const delivered = emit("all", { ...event, check_for_update: true });
+    return c.json({ ok: true, id: event.id, delivered });
+  });
   app.post("/v1/moderation/notify", async (c) => {
     const actor = c.get("member");
     if (actor.role !== "moderator" && actor.role !== "admin") {

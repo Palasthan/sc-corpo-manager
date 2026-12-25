@@ -37,10 +37,10 @@ Get-Item "$current/ocr.zip","$current/corpo-restart.exe" -ErrorAction Stop
 # first-frame signal, even when it runs with a different working directory.
 $waitDir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "restart-$([guid]::NewGuid())")
 Copy-Item "$current/corpo-restart.exe" $waitDir.FullName
-$id = [guid]::NewGuid().ToString()
-$marker = New-Item -ItemType File -Path (Join-Path $waitDir.FullName $id)
+$markerId = [guid]::NewGuid().ToString()
+$marker = New-Item -ItemType File -Path (Join-Path $waitDir.FullName $markerId)
 try {
-    $wait = Start-Process "$($waitDir.FullName)/corpo-restart.exe" -ArgumentList $id,$Version,'51d8e6' -WindowStyle Hidden -PassThru
+    $wait = Start-Process "$($waitDir.FullName)/corpo-restart.exe" -ArgumentList $markerId,$Version,'51d8e6' -WindowStyle Hidden -PassThru
     if ($wait.WaitForExit(500)) { throw 'Fermeture prématurée de la fenêtre de mise à jour' }
 } finally {
     Remove-Item -LiteralPath $marker.FullName -ErrorAction SilentlyContinue

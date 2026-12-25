@@ -135,7 +135,7 @@ jobs:
             $previous = Join-Path $baseline $name
           } elseif ($env:GITHUB_REF_NAME -ne 'v1.3.0') { throw 'Missing baseline' }
           ./packaging/build-installer.ps1 -PythonExecutable $env:OCR_PYTHON_EXECUTABLE -PreviousPackage $previous
-          ./packaging/test-velopack.ps1 -Version $env:GITHUB_REF_NAME.Substring(1) -PreviousPackage $previous
+          ./packaging/test-velopack.ps1 -Version $env:GITHUB_REF_NAME.Substring(1) -PreviousPackage $previous -PythonExecutable $env:OCR_PYTHON_EXECUTABLE
       - name: Upload packages for signing
         uses: actions/upload-artifact@v6
         with:

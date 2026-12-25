@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)][string]$Version,
     [string]$PreviousPackage,
+    [string]$PythonExecutable = 'python',
     [string]$OutputDir = "$PSScriptRoot/../src-gpui/target/distribution",
     [ValidateSet('CorpoManager','CorpoManagerTest')][string]$Id = 'CorpoManager',
     [switch]$PackagesOnly
@@ -15,10 +16,11 @@ if ($PreviousPackage) {
     $patched = Join-Path $PSScriptRoot "../src-gpui/target/patched-$([guid]::NewGuid()).nupkg"
     & vpk delta patch --base $PreviousPackage --patch $delta.FullName --output $patched
     if ($LASTEXITCODE -ne 0) { throw 'Reconstruction impossible' }
-    $expected = python "$PSScriptRoot/inventory.py" $full.FullName
+    $expected = & $PythonExecutable "$PSScriptRoot/inventory.py" $full.FullName
     if ($LASTEXITCODE -ne 0) { throw 'Lecture du paquet complet impossible' }
-    $actual = python "$PSScriptRoot/inventory.py" $patched
-    if ($LASTEXITCODE -ne 0 -or $expected -cne $actual) { throw 'Inventaire du delta incorrect' }
+    $actual = & $PythonExecutable "$PSScriptRoot/inventory.py" $patched
+    if ($LASTEXITCODE -ne 0) { throw 'Lecture du paquet reconstruit impossible' }
+    if ($expected -cne $actual) { throw 'Inventaire du delta incorrect' }
     Write-Output "Paquet complet $($full.Length) octets, delta $($delta.Length) octets"
 }
 if ($PackagesOnly) { return }

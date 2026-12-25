@@ -398,7 +398,7 @@ impl Connection {
                 .disabled(!state.status.active())
                 .on_click(cx.listener(|this, checked, _, cx| this.set_telemetry(*checked, cx))))
             .when(self.local_telemetry().is_some_and(|r| r.shard.is_empty()), |panel| {
-                panel.child(muted("Pour afficher la shard, active Game Telemetry Debug Info dans le jeu."))
+                panel.child(muted("La shard est recherchée dans Game.log. Pour la recevoir directement dans le flux, active Game Telemetry Debug Info dans le jeu."))
             })
             .child(muted("La position, la shard et les alertes activées sont associées au compte connecté à Corpo Manager. La passphrase reste sur ton PC."))
     }

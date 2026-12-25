@@ -431,7 +431,11 @@ impl PresenceTracker {
     pub(crate) fn on_file_reset(&mut self) {
         self.character = None;
         self.persistent_universe = false;
-        self.clear_session_locations();
+        self.end_session();
+    }
+
+    pub(crate) fn shard(&self) -> &str {
+        &self.snapshot.shard
     }
 
     fn clear_session_locations(&mut self) {
@@ -440,9 +444,16 @@ impl PresenceTracker {
         self.last_jurisdiction.clear();
     }
 
+    fn end_session(&mut self) {
+        self.clear_session_locations();
+        self.snapshot.shard.clear();
+    }
+
+    // Switching position sources does not change the player's shard.
     pub(crate) fn reset_position(&mut self) {
         self.clear_session_locations();
-        self.snapshot = PresenceSnapshot::default();
+        self.snapshot.position = Position::default();
+        self.snapshot.updated_at.clear();
         self.precise = false;
     }
 
@@ -545,10 +556,10 @@ impl PresenceTracker {
             | "ContextEstablisherTaskFinished"
             | "Channel Disconnected"
             | "[ActorState] Dead"
-            | "SHUDEvent_OnNotification" => {}
-            "Join PU"
-            | "Update Shard Id"
-            | "InitializeSlotMetadata_Success"
+            | "SHUDEvent_OnNotification"
+            | "Join PU"
+            | "Update Shard Id" => {}
+            "InitializeSlotMetadata_Success"
             | "RequestLocationInventory"
             | "Show Location Inventory"
             | "Player Selected Quantum Target - Local"
@@ -647,7 +658,7 @@ impl PresenceTracker {
             | "[ActorState] Dead" => return None,
             "Channel Disconnected" => {
                 if details.contains("SC_Default") {
-                    self.clear_session_locations();
+                    self.end_session();
                 }
                 return None;
             }
@@ -672,7 +683,9 @@ impl PresenceTracker {
                 {
                     return None;
                 }
-                if !self.snapshot.shard.is_empty() {
+                if !self.snapshot.shard.is_empty()
+                    || (marker == "Join PU" && !self.snapshot.position.is_empty())
+                {
                     self.reset_position();
                 }
                 self.snapshot.shard = shard.into();

@@ -58,9 +58,11 @@ fn since(value: &str, now: Timestamp) -> String {
 fn preview_telemetry(
     member: &Member,
     reading: &crate::telemetry::Reading,
+    log_shard: &str,
     now: Timestamp,
 ) -> Option<Member> {
-    let shard_changed = !reading.shard.is_empty() && reading.shard != member.shard;
+    let shard = reading.shard_or(log_shard);
+    let shard_changed = !shard.is_empty() && shard != member.shard;
     // Keep the server timestamp once the local position has been acknowledged.
     if reading.position.is_empty()
         || (member.telemetry && !shard_changed && member.position == reading.position)
@@ -72,7 +74,7 @@ fn preview_telemetry(
     row.location = reading.position.label();
     row.telemetry = true;
     if shard_changed {
-        row.shard.clone_from(&reading.shard);
+        shard.clone_into(&mut row.shard);
     }
     row.presence_at = now.to_string();
     Some(row)
@@ -95,7 +97,16 @@ impl Shell {
         let shared = members.unwrap_or_default();
         let local = account.local_telemetry().and_then(|reading| {
             let id = &account.member()?.id;
-            preview_telemetry(shared.iter().find(|m| &m.id == id)?, reading, now)
+            let log_shard = self
+                .live_blueprints
+                .as_ref()
+                .map_or("", |live| live.read(cx).log_shard());
+            preview_telemetry(
+                shared.iter().find(|m| &m.id == id)?,
+                reading,
+                log_shard,
+                now,
+            )
         });
         let rows: Vec<_> = shared
             .iter()
@@ -354,16 +365,22 @@ mod presence_tests {
             position: member.position.clone(),
             ..Default::default()
         };
-        assert!(preview_telemetry(&member, &reading, now).is_none());
+        assert!(preview_telemetry(&member, &reading, "", now).is_none());
+        assert_eq!(
+            preview_telemetry(&member, &reading, "b", now)
+                .unwrap()
+                .shard,
+            "b"
+        );
         reading.shard = "a".into();
-        assert!(preview_telemetry(&member, &reading, now).is_none());
+        assert!(preview_telemetry(&member, &reading, "b", now).is_none());
         reading.shard = "b".into();
-        let preview = preview_telemetry(&member, &reading, now).unwrap();
+        let preview = preview_telemetry(&member, &reading, "c", now).unwrap();
         assert_eq!(preview.shard, "b");
         assert_eq!(preview.presence_at, now.to_string());
         reading.shard.clear();
         reading.position.location_name = "Daymar".into();
-        let preview = preview_telemetry(&member, &reading, now).unwrap();
+        let preview = preview_telemetry(&member, &reading, "", now).unwrap();
         assert_eq!(preview.location, "Daymar");
         assert_eq!(preview.shard, "a");
     }

@@ -29,6 +29,7 @@ pub enum Detection {
 
 pub enum Event {
     Presence(PresenceSnapshot),
+    LogShard(String),
     RefineryCompleted(RefineryCompletion),
     PlayerAlert {
         kind: PlayerAlert,
@@ -144,6 +145,7 @@ fn run(
         // Tail fixes the initial EOF before the first callback. Loading the Wiki
         // earlier would classify acquisitions during the download as old ones.
         let mut presence: Option<PresenceTracker> = None;
+        let mut last_shard = String::new();
         let mut generation = positions.generation();
         let mut startup = None;
         let mut last_error = None;
@@ -180,8 +182,13 @@ fn run(
                             historical: initial,
                         });
                     }
-                    if track
+                    if (track
+                        || matches!(
+                            event.1,
+                            "Join PU" | "Update Shard Id" | "Channel Disconnected"
+                        ))
                         && let Some(snapshot) = tracker.apply(event)
+                        && track
                         && generation == positions.generation()
                     {
                         if initial {
@@ -208,6 +215,14 @@ fn run(
                         && generation == positions.generation()
                     {
                         emit(Event::Presence(snapshot))
+                    }
+                    // Report only the final shard of a scan, even if the file
+                    // contains multiple sessions before telemetry starts.
+                    if let Some(tracker) = &presence
+                        && tracker.shard() != last_shard
+                    {
+                        last_shard = tracker.shard().to_owned();
+                        emit(Event::LogShard(last_shard.clone()));
                     }
                     initial = false;
                     if let Some(lines) = receiver.take() {
@@ -912,13 +927,24 @@ mod tests {
             });
             let recv = || rx.recv_timeout(Duration::from_secs(5));
             let ready = recv();
+            let initial_shard = recv();
             append(&log, format!("{inventory}{death}").as_bytes());
             let alert = recv();
+            append(&log, b"<2026-12-13T21:00:06Z> [Notice] <Update Shard Id> New Shard Id: new. Old Shard Id: old.\n");
+            let moved = recv();
             positions.set_enabled(true);
             append(&log, inventory.as_bytes());
             let resumed = recv();
+            append(
+                &log,
+                b"<2026-12-13T21:00:08Z> [Notice] <Channel Disconnected> SC_Default\n",
+            );
+            let disconnected = recv();
             stop.store(true, Ordering::Release);
             assert!(matches!(ready, Ok(Event::Status(_))));
+            assert!(matches!(initial_shard, Ok(Event::LogShard(s)) if s == "old"));
+            assert!(matches!(moved, Ok(Event::LogShard(s)) if s == "new"));
+            assert!(matches!(disconnected, Ok(Event::LogShard(s)) if s.is_empty()));
             assert!(matches!(
                 alert,
                 Ok(Event::PlayerAlert {
@@ -927,7 +953,7 @@ mod tests {
                 })
             ));
             assert!(
-                matches!(resumed, Ok(Event::Presence(s)) if s.shard.is_empty() && s.position.location_name == "Orison")
+                matches!(resumed, Ok(Event::Presence(s)) if s.shard == "new" && s.position.location_name == "Orison")
             );
         });
     }
@@ -961,6 +987,7 @@ mod tests {
             });
             let first = rx.recv_timeout(Duration::from_secs(5));
             let second = rx.recv_timeout(Duration::from_secs(5));
+            let shard = rx.recv_timeout(Duration::from_secs(5));
             append(&log,b"<2026-12-13T22:00:09.508Z> [Notice] <Update Shard Id> New Shard Id: pub_use1b_13165946_260. Old\n");
             let third = rx.recv_timeout(Duration::from_secs(5));
             stop.store(true, Ordering::Release);
@@ -972,6 +999,7 @@ mod tests {
             assert_eq!(initial.position.location_name, "Orison");
             assert_eq!(initial.position.system_name, "Stanton");
             assert_eq!(initial.shard, "pub_euw1b_13165946_510");
+            assert!(matches!(shard, Ok(Event::LogShard(s)) if s == initial.shard));
             assert!(matches!(third,Ok(Event::Presence(s)) if s.shard=="pub_use1b_13165946_260"));
         });
         assert!(!root.path().join("blueprint-categories.json").exists());

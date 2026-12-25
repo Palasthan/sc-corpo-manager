@@ -66,6 +66,7 @@ struct Acquisition {
 #[derive(Default)]
 struct PresenceQueue {
     live: Option<crate::telemetry::Reading>,
+    log_shard: String,
     pending: Option<(PresenceSnapshot, Instant)>,
     last_sent: Option<PresenceSnapshot>,
     last_post: Option<(String, bool, Instant)>,
@@ -88,12 +89,26 @@ impl PresenceQueue {
             self.pending = None;
         }
         self.live = reading.cloned();
-        if let Some(reading) = reading.filter(|r| !r.position.is_empty()) {
+        self.queue_telemetry(now, realtime);
+    }
+
+    fn sync_log_shard(&mut self, shard: String, now: Instant, realtime: bool) {
+        if self.log_shard == shard {
+            return;
+        }
+        self.log_shard = shard;
+        if self.live.as_ref().is_some_and(|r| r.shard.is_empty()) {
+            self.queue_telemetry(now, realtime);
+        }
+    }
+
+    fn queue_telemetry(&mut self, now: Instant, realtime: bool) {
+        if let Some(reading) = self.live.as_ref().filter(|r| !r.position.is_empty()) {
             self.push(
                 PresenceSnapshot {
                     telemetry: true,
                     position: reading.position.clone(),
-                    shard: reading.shard.clone(),
+                    shard: reading.shard_or(&self.log_shard).to_owned(),
                     updated_at: jiff::Timestamp::now().to_string(),
                 },
                 now,
@@ -239,9 +254,18 @@ impl LiveBlueprints {
             return;
         }
         self.detection = detection;
-        if self.folder != folder && self.presence.live.is_none() {
-            self.presence_timer = None;
-            self.presence.pending = None;
+        if self.folder != folder {
+            self.presence.sync_log_shard(
+                String::new(),
+                Instant::now(),
+                self.corporation.read(cx).presence_synced,
+            );
+            if self.presence.live.is_none() {
+                self.presence_timer = None;
+                self.presence.pending = None;
+            } else {
+                self.schedule_presence(cx);
+            }
         }
         self.listener = None;
         self.history = None;
@@ -271,6 +295,10 @@ impl LiveBlueprints {
         self.listener = Some((monitor, task));
     }
 
+    pub fn log_shard(&self) -> &str {
+        &self.presence.log_shard
+    }
+
     pub fn sync_telemetry(
         &mut self,
         reading: Option<&crate::telemetry::Reading>,
@@ -292,6 +320,14 @@ impl LiveBlueprints {
             return;
         }
         match event {
+            Event::LogShard(shard) => {
+                self.presence.sync_log_shard(
+                    shard,
+                    Instant::now(),
+                    self.corporation.read(cx).presence_synced,
+                );
+                self.schedule_presence(cx);
+            }
             Event::RefineryCompleted(completion) => {
                 if let Some(account) = self.account.upgrade() {
                     let session = account.read(cx);
@@ -992,13 +1028,19 @@ mod tests {
     #[test]
     #[ignore = "requires Windows desktop and LOCALAPPDATA in an isolated temporary directory"]
     fn presence_reaches_member_list_with_blueprint_detection_off() {
-        check_presence_upload(false);
+        check_presence_upload(None);
     }
 
     #[test]
     #[ignore = "requires Windows desktop and LOCALAPPDATA in an isolated temporary directory"]
     fn presence_reaches_member_list_from_telemetry_even_when_logs_disagree() {
-        check_presence_upload(true);
+        check_presence_upload(Some("pub_use1b_1_422"));
+    }
+
+    #[test]
+    #[ignore = "requires Windows desktop and LOCALAPPDATA in an isolated temporary directory"]
+    fn presence_reaches_member_list_with_log_shard_and_telemetry_location() {
+        check_presence_upload(Some(""));
     }
 
     #[test]
@@ -1077,7 +1119,8 @@ mod tests {
             });
     }
 
-    fn check_presence_upload(telemetry: bool) {
+    fn check_presence_upload(telemetry_shard: Option<&'static str>) {
+        let telemetry = telemetry_shard.is_some();
         use crate::corporation::{Corporation, View};
         let local = std::env::var_os("LOCALAPPDATA").unwrap();
         assert!(std::path::Path::new(&local).starts_with(std::env::temp_dir()));
@@ -1100,7 +1143,9 @@ mod tests {
         let member = json!({"id":"pilot-1","handle":"Ada","display_name":"Ada"});
         let (shard, location, parent, system, label) = if telemetry {
             (
-                "pub_use1b_1_422",
+                telemetry_shard
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("pub_euw1b_1_510"),
                 "Rayari Embleton Hub",
                 "Nyx I",
                 "Nyx",
@@ -1137,11 +1182,11 @@ mod tests {
                     });
                     data.update(cx, |d, cx| d.visit(Some(View::Members), cx));
                     live.update(cx, |v, cx| {
-                        if telemetry {
+                        if let Some(telemetry_shard) = telemetry_shard {
                             v.sync_telemetry(
                                 Some(&crate::telemetry::Reading {
                                     state: 3,
-                                    shard: shard.into(),
+                                    shard: telemetry_shard.into(),
                                     position: corpo_core::presence::Position {
                                         system_name: system.into(),
                                         parent_name: parent.into(),
@@ -1496,6 +1541,42 @@ mod presence_tests {
         q.sync_telemetry(None, now, true);
         q.push(log.clone(), now, true);
         assert_eq!(q.pending.unwrap().0, log);
+    }
+
+    #[test]
+    fn log_shard_changes_republish_only_the_telemetry_location_when_debug_is_off() {
+        let now = Instant::now();
+        let mut q = PresenceQueue::default();
+        let mut reading = crate::telemetry::Reading {
+            state: 3,
+            position: corpo_core::presence::Position {
+                location_name: "Station".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        q.sync_telemetry(Some(&reading), now, true);
+        q.sync_log_shard("a".into(), now, true);
+        let (first, _) = q.pending.take().unwrap();
+        assert_eq!(first.shard, "a");
+        assert!(first.telemetry);
+        q.last_sent = Some(first);
+        q.sync_log_shard("b".into(), now, true);
+        let (changed, _) = q.pending.take().unwrap();
+        assert!(!q.redundant(&changed, None));
+        assert_eq!(changed.shard, "b");
+        assert_eq!(changed.position, reading.position);
+        assert!(changed.telemetry);
+        q.sync_log_shard("b".into(), now, true);
+        assert!(q.pending.is_none());
+        reading.shard = "debug".into();
+        q.sync_telemetry(Some(&reading), now, true);
+        assert_eq!(q.pending.take().unwrap().0.shard, "debug");
+        q.sync_log_shard("c".into(), now, true);
+        assert!(q.pending.is_none());
+        reading.shard.clear();
+        q.sync_telemetry(Some(&reading), now, true);
+        assert_eq!(q.pending.take().unwrap().0.shard, "c");
     }
 
     #[test]

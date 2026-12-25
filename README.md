@@ -208,7 +208,9 @@ Le dock donne accès aux onglets principaux (ainsi qu’à **Modération** pour 
   Windows protège la passphrase après un test réussi. **Oublier** efface cette copie.
   La case est cochée par défaut et grisée tant que le flux n’est pas confirmé.
   Une fois la case décochée, seule une vérification manuelle ouvre brièvement le flux.
-  Pour retrouver la shard dans le flux, active aussi **Game Telemetry Debug Info**.
+  Pour recevoir la shard dans le flux, active aussi **Game Telemetry Debug Info**.
+  Si elle manque dans la télémétrie, l’application utilise la shard de la session en cours
+  lue dans `Game.log`, même si le lieu reste inchangé.
   Quand le flux est actif et la case cochée, l’application cesse d’analyser les positions
   de `Game.log`. Si une trame ne contient aucun lieu, la dernière position connue reste
   affichée. La position et les alertes sont associées

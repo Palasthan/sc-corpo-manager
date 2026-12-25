@@ -189,6 +189,14 @@ pub(crate) struct Reading {
 }
 
 impl Reading {
+    pub fn shard_or<'a>(&'a self, log_shard: &'a str) -> &'a str {
+        if self.shard.is_empty() {
+            log_shard
+        } else {
+            &self.shard
+        }
+    }
+
     fn from_frame(frame: Frame) -> Self {
         let game = frame.game.unwrap_or_default();
         let mut reading = Self {
@@ -198,7 +206,11 @@ impl Reading {
         if game.state == 3
             && let Some(actor) = frame.actor.and_then(|a| a.state)
         {
-            reading.shard = game.debug.map(|d| d.shard).unwrap_or_default();
+            reading.shard = game
+                .debug
+                .map(|d| d.shard)
+                .filter(|s| s != "local_shard")
+                .unwrap_or_default();
             if let Some(location) = actor.location {
                 // Outermost first. Keep intermediate levels together for deeper hierarchies.
                 let places = location.hierarchy;

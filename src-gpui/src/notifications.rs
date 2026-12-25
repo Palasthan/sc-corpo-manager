@@ -199,8 +199,46 @@ fn fetch_toast_image_with_timeout(url_str: &str) -> Option<ToastImage> {
     rx.recv_timeout(IMAGE_FETCH_TIMEOUT).ok().flatten()
 }
 
+const REFINERY_COMPLETE: &str = "refinery_complete";
+
+// Keep local Game.log options visible when the server refreshes its catalog.
+pub fn with_local_types(mut types: Vec<NotificationTypeDef>) -> Vec<NotificationTypeDef> {
+    if !types.iter().any(|item| item.id == REFINERY_COMPLETE) {
+        types.push(NotificationTypeDef {
+            id: REFINERY_COMPLETE.into(),
+            label: "Raffinage terminé".into(),
+            description: "Quand une ou plusieurs de tes commandes de raffinage sont terminées."
+                .into(),
+            default_enabled: true,
+        });
+    }
+    types
+}
+
+pub fn refinery_notification(
+    completion: corpo_core::presence::RefineryCompletion,
+) -> NotificationEvent {
+    NotificationEvent {
+        check_for_update: false,
+        id: format!("refinery_{}", Uuid::new_v4()),
+        category: REFINERY_COMPLETE.into(),
+        badge: "Raffinage".into(),
+        title: match completion.orders {
+            Some(1) => "Commande terminée".into(),
+            Some(n) => format!("{n} commandes terminées"),
+            None => "Commandes terminées".into(),
+        },
+        body: completion.station.unwrap_or_default(),
+        color: None,
+        sound: true,
+        sound_name: None,
+        image_url: None,
+        icon: Some("factory".into()),
+    }
+}
+
 pub fn default_notification_types() -> Vec<NotificationTypeDef> {
-    vec![
+    with_local_types(vec![
         NotificationTypeDef {
             id: "planning_invite".into(),
             label: "Invitations aux opérations".into(),
@@ -258,7 +296,7 @@ pub fn default_notification_types() -> Vec<NotificationTypeDef> {
             description: "Annonces générales envoyées par un administrateur.".into(),
             default_enabled: true,
         },
-    ]
+    ])
 }
 
 pub fn parse_hex_color(value: Option<&str>, fallback: u32) -> u32 {
@@ -1798,6 +1836,36 @@ mod tests {
     use std::{net::TcpListener, thread};
 
     use super::*;
+
+    #[test]
+    fn refinery_toast_is_local_and_can_be_muted_after_catalog_refresh() {
+        use corpo_core::presence::RefineryCompletion;
+        let mut types = default_notification_types();
+        types.retain(|t| t.id != REFINERY_COMPLETE);
+        let types = with_local_types(with_local_types(types));
+        assert_eq!(
+            types.iter().filter(|t| t.id == REFINERY_COMPLETE).count(),
+            1
+        );
+        let mut settings = NotificationSettings::default();
+        for (orders, title) in [
+            (Some(1), "Commande terminée"),
+            (Some(3), "3 commandes terminées"),
+            (None, "Commandes terminées"),
+        ] {
+            let event = refinery_notification(RefineryCompletion {
+                orders,
+                station: Some("Test Station".into()),
+            });
+            assert_eq!(event.title, title);
+            assert_eq!(event.body, "Test Station");
+            assert!(toast_icon(event.icon.as_deref().unwrap(), 0xffffff).is_some());
+            assert_eq!(should_deliver(&event, &settings), (true, true));
+            settings.set_type_enabled(REFINERY_COMPLETE, false);
+            assert_eq!(should_deliver(&event, &settings), (false, false));
+            settings.set_type_enabled(REFINERY_COMPLETE, true);
+        }
+    }
 
     #[test]
     fn hex_color_and_delivery_preferences_filter_properly() {

@@ -292,6 +292,16 @@ impl LiveBlueprints {
             return;
         }
         match event {
+            Event::RefineryCompleted(completion) => {
+                if let Some(account) = self.account.upgrade() {
+                    let session = account.read(cx);
+                    crate::notifications::deliver_notification(
+                        &crate::notifications::refinery_notification(completion),
+                        session.notifications(),
+                        session.accent().color(),
+                    );
+                }
+            }
             Event::PlayerAlert {
                 kind,
                 occurred_at,

@@ -56,6 +56,7 @@ pub fn format_shard(raw: &str) -> String {
 struct Dictionary {
     patterns: Vec<Regex>,
     downed: BTreeSet<String>,
+    refinery: Vec<Regex>,
     keys: HashMap<String, String>,
     canonical: HashMap<String, String>,
     places: HashMap<String, String>,
@@ -66,6 +67,7 @@ impl Dictionary {
     fn load(dir: &Path) -> Self {
         let mut dict = Self::default();
         let mut templates = BTreeSet::new();
+        let mut refinery = BTreeSet::new();
         for line in resources::read_presence_resources()
             .unwrap_or_default()
             .lines()
@@ -78,6 +80,9 @@ impl Dictionary {
             };
             match kind {
                 "pattern" => inventory::push_notification_template(value, &mut templates),
+                "refinery" => {
+                    refinery.insert(value.to_owned());
+                }
                 "downed" => {
                     dict.downed
                         .insert(normalized(&inventory::HUD_TAG.replace_all(value, "")));
@@ -127,7 +132,11 @@ impl Dictionary {
                 if value.is_empty() {
                     return;
                 }
-                if key.eq_ignore_ascii_case("Hints_ActorStatusDownedEnter") {
+                if key.eq_ignore_ascii_case("refinery_ui_jobComplete")
+                    || key.eq_ignore_ascii_case("refinery_ui_multipleJobsComplete")
+                {
+                    refinery.insert(value.to_owned());
+                } else if key.eq_ignore_ascii_case("Hints_ActorStatusDownedEnter") {
                     dict.downed
                         .insert(normalized(&inventory::HUD_TAG.replace_all(value, "")));
                 } else if key.eq_ignore_ascii_case("hud_law_EnteredJurisdiction") {
@@ -159,6 +168,10 @@ impl Dictionary {
                 }
             });
         }
+        dict.refinery = refinery
+            .iter()
+            .filter_map(|s| refinery_pattern(s))
+            .collect();
         dict.patterns = templates
             .into_iter()
             .filter_map(|(prefix, suffix)| {
@@ -341,6 +354,51 @@ pub enum PlayerAlert {
     Death,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct RefineryCompletion {
+    pub orders: Option<u32>,
+    pub station: Option<String>,
+}
+
+fn refinery_pattern(template: &str) -> Option<Regex> {
+    static SLOT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"%(?:\d+\$)?(u|l?s)").unwrap());
+    let clean = inventory::HUD_TAG.replace_all(template, "");
+    let clean = clean.trim();
+    // A placeholder alone would match unrelated HUD events.
+    if !SLOT.replace_all(clean, "").contains(char::is_alphabetic) {
+        return None;
+    }
+    let mut pattern = String::from("(?i)^");
+    let mut start = 0;
+    let mut has_station = false;
+    for slot in SLOT.captures_iter(clean) {
+        let span = slot.get(0)?;
+        pattern.push_str(&inventory::notification_text_pattern(
+            &clean[start..span.start()],
+        ));
+        pattern.push_str(if &slot[1] == "u" {
+            r"(?P<count>[0-9]+)"
+        } else {
+            has_station = true;
+            r"(?P<station>.+?)"
+        });
+        start = span.end();
+    }
+    if !has_station {
+        return None;
+    }
+    pattern.push_str(&inventory::notification_text_pattern(&clean[start..]));
+    Regex::new(&format!("{pattern}$")).ok()
+}
+
+fn hud_message(details: &str) -> Option<&str> {
+    let (text, _) = details
+        .trim_start()
+        .strip_prefix("Added notification \"")?
+        .rsplit_once("\" [")?;
+    Some(text)
+}
+
 pub(crate) struct PresenceTracker {
     character: Option<String>,
     persistent_universe: bool,
@@ -504,6 +562,32 @@ impl PresenceTracker {
         Some((time, marker, details))
     }
 
+    pub(crate) fn refinery_completion(&self, details: &str) -> Option<RefineryCompletion> {
+        let clean = inventory::HUD_TAG.replace_all(hud_message(details)?, "");
+        let message = clean.trim().trim_end_matches(':').trim_end();
+        let key = message.strip_prefix('@').unwrap_or(message);
+        let single = key.eq_ignore_ascii_case("refinery_ui_jobComplete");
+        if single || key.eq_ignore_ascii_case("refinery_ui_multipleJobsComplete") {
+            return Some(RefineryCompletion {
+                orders: single.then_some(1),
+                station: None,
+            });
+        }
+        let captures = self
+            .dict
+            .refinery
+            .iter()
+            .find_map(|re| re.captures(message))?;
+        let orders = match captures.name("count") {
+            Some(count) => count.as_str().parse::<u32>().ok().filter(|n| *n > 0)?,
+            None => 1,
+        };
+        Some(RefineryCompletion {
+            orders: Some(orders),
+            station: Some(captures["station"].trim().to_owned()),
+        })
+    }
+
     // Death lines identify an actor explicitly, whereas HUD hints concern the local player.
     pub(crate) fn player_alert(
         &mut self,
@@ -532,11 +616,7 @@ impl PresenceTracker {
                 }
             }
             "SHUDEvent_OnNotification" if self.persistent_universe && self.character.is_some() => {
-                let text = details
-                    .trim_start()
-                    .strip_prefix("Added notification \"")?
-                    .rsplit_once("\" [")?
-                    .0;
+                let text = hud_message(details)?;
                 let text = normalized(&inventory::HUD_TAG.replace_all(text, ""));
                 if self
                     .dict
@@ -684,6 +764,51 @@ mod tests {
         let tracker = PresenceTracker::new(root.path(), root.path());
         tracker.wiki(); // Read the fixture before the temporary directory is dropped.
         tracker
+    }
+
+    #[test]
+    fn refinery_uses_bundled_and_custom_templates_and_accepts_untranslated_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let ini = root.path().join("data/Localization/de");
+        fs::create_dir_all(&ini).unwrap();
+        fs::write(
+            ini.join("global.ini"),
+            concat!(
+                "refinery_ui_jobComplete=Fertig bei <EM1>%ls</EM1>!\n",
+                "refinery_ui_multipleJobsComplete,P=%2$ls hat %1$u Aufträge fertig.\n",
+            ),
+        )
+        .unwrap();
+        let tracker = PresenceTracker::new(root.path(), root.path());
+        let detect = |text: &str| {
+            tracker.refinery_completion(&format!(" Added notification \"{text}: \" [8] to queue."))
+        };
+        for (text, orders) in [
+            ("Commande de raffinage accomplie à Station A", 1),
+            ("2 Refinery Work Orders have been Completed at Station A", 2),
+            ("Fertig bei <EM1>Station A</EM1>!", 1),
+            ("Station A hat 12 Aufträge fertig.", 12),
+        ] {
+            assert_eq!(
+                detect(text),
+                Some(RefineryCompletion {
+                    orders: Some(orders),
+                    station: Some("Station A".into()),
+                })
+            );
+        }
+        assert_eq!(detect("@refinery_ui_jobComplete").unwrap().orders, Some(1));
+        assert_eq!(
+            detect("refinery_ui_multipleJobsComplete").unwrap().orders,
+            None
+        );
+        assert!(detect("0 Refinery Work Orders have been Completed at Station A").is_none());
+        assert!(
+            detect("Received Blueprint: Commande de raffinage accomplie à Station A").is_none()
+        );
+        assert!(detect("Commande de raffinage accomplie à ").is_none());
+        assert!(refinery_pattern("%ls").is_none());
+        assert!(tracker.wiki.get().is_none());
     }
 
     #[test]

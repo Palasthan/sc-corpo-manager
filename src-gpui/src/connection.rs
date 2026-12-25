@@ -119,7 +119,11 @@ impl Connection {
         types: Vec<NotificationTypeDef>,
         cx: &mut Context<Self>,
     ) {
-        if !types.is_empty() && self.notification_types != types {
+        if types.is_empty() {
+            return;
+        }
+        let types = notifications::with_local_types(types);
+        if self.notification_types != types {
             self.notification_types = types;
             cx.notify();
         }

@@ -229,6 +229,10 @@ Le dock donne accès aux onglets principaux (ainsi qu’à **Modération** pour 
   Le jeu peut omettre ces messages, en particulier lors de certaines morts.
   Le filtre ignore les doublons d’un même événement pendant trois secondes.
   Pour le conseil d’incapacité du journal, souvent répété, ce délai passe à trois minutes.
+- **Raffinage terminé** affiche le nom de la station et le nombre de commandes terminées
+  quand le jeu les annonce dans `Game.log`. Cette notification est locale et activée par défaut.
+  Tu peux la désactiver dans **Paramètres → Notifications**. Elle fonctionne aussi avec la
+  télémétrie active ou la détection des blueprints désactivée.
 - **Blueprints** présente le catalogue partagé et les recettes du Wiki. Quand tu enregistres
   ton premier dossier de jeu, **Importer mes blueprints** ouvre l’onglet **Importer depuis le jeu**
   pour analyser tous les journaux disponibles. **Plus tard** ferme cette proposition.

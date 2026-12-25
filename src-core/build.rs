@@ -88,6 +88,11 @@ fn main() -> io::Result<()> {
                 "pattern"
             } else if base_lower == "hints_actorstatusdownedenter" {
                 "downed"
+            } else if matches!(
+                base_lower.as_str(),
+                "refinery_ui_jobcomplete" | "refinery_ui_multiplejobscomplete"
+            ) {
+                "refinery"
             } else if base_lower.starts_with("jurisdictions_name_") {
                 if is_english {
                     "canonical"

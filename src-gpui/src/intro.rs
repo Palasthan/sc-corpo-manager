@@ -655,6 +655,7 @@ mod tests {
         fs::write(dir.path().join("intro_3.mp4"), b"3").unwrap();
         fs::write(dir.path().join("Intro.mp4"), b"1").unwrap();
         fs::write(dir.path().join("Intro_2.mp4"), b"2").unwrap();
+        fs::write(dir.path().join("intro_4.mp4"), b"2").unwrap();
         fs::write(dir.path().join("other.mp4"), b"x").unwrap();
         fs::write(dir.path().join("intro.txt"), b"x").unwrap();
         fs::create_dir(dir.path().join("intro_dir.mp4")).unwrap();
@@ -663,7 +664,7 @@ mod tests {
             .into_iter()
             .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, vec!["Intro.mp4", "Intro_2.mp4", "intro_3.mp4"]);
+        assert_eq!(names, vec!["Intro.mp4", "Intro_2.mp4", "intro_3.mp4", "intro_4.mp4"]);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use std::{
 pub use crate::inventory::Catalog;
 use crate::{
     inventory,
-    presence::{PlayerAlert, PresenceSnapshot, PresenceTracker},
+    presence::{PlayerAlert, PresenceSnapshot, PresenceTracker, RefineryCompletion},
     storage,
 };
 use notify::{EventKind, RecursiveMode, Watcher};
@@ -29,6 +29,7 @@ pub enum Detection {
 
 pub enum Event {
     Presence(PresenceSnapshot),
+    RefineryCompleted(RefineryCompletion),
     PlayerAlert {
         kind: PlayerAlert,
         occurred_at: String,
@@ -166,6 +167,12 @@ fn run(
                 let track = generation.is_multiple_of(2);
                 if let Some(event) = PresenceTracker::event(&text, track) {
                     let tracker = presence.get_or_insert_with(|| PresenceTracker::new(&dir, root));
+                    if !initial
+                        && event.1 == "SHUDEvent_OnNotification"
+                        && let Some(completion) = tracker.refinery_completion(event.2)
+                    {
+                        emit(Event::RefineryCompleted(completion));
+                    }
                     if let Some(kind) = tracker.player_alert(event) {
                         emit(Event::PlayerAlert {
                             kind,
@@ -746,6 +753,62 @@ mod tests {
             ]
             .map(|v| v.as_bytes())
         );
+    }
+
+    #[test]
+    fn refinery_orders_are_live_only_even_with_log_positions_and_blueprints_off() {
+        let root = tempdir().unwrap();
+        let live = root.path().join("LIVE");
+        fs::create_dir(&live).unwrap();
+        let log = live.join("Game.log");
+        let notice = |text: &str, id: u32| {
+            format!(
+                "<2026-01-01T10:00:00.000Z> [Notice] <SHUDEvent_OnNotification> Added notification \"{text}: \" [{id}] to queue. New queue size: 1\n"
+            )
+        };
+        fs::write(
+            &log,
+            notice("Commande de raffinage accomplie à Ancienne", 1),
+        )
+        .unwrap();
+        let first = "A Refinery Work Order has been Completed at Station A";
+        let second = "3 Ordre(s) de raffinage terminé(s) à Station B";
+        let stop = AtomicBool::new(false);
+        let positions = LogPositions::default();
+        positions.set_enabled(false);
+        let (tx, rx) = mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                run(
+                    &live,
+                    root.path(),
+                    Detection::Off,
+                    &stop,
+                    &positions,
+                    &|event| tx.send(event).unwrap(),
+                )
+                .unwrap()
+            });
+            let recv = || rx.recv_timeout(Duration::from_secs(5));
+            let ready = recv();
+            append(&log, format!(
+                "{}<2026-01-01T10:00:00.000Z>    \"{first}: \" [2]\n\
+                <2026-01-01T10:00:00.000Z> [Notice] <UpdateNotificationItem> Notification \"{first}: \" [2], Action: Remove\n{}",
+                notice(first, 2), notice(second, 3)
+            ).as_bytes());
+            let events = [recv(), recv()];
+            stop.store(true, Ordering::Release);
+            assert!(matches!(ready, Ok(Event::Status(_))));
+            for (event, (orders, station)) in
+                events.into_iter().zip([(1, "Station A"), (3, "Station B")])
+            {
+                let Ok(Event::RefineryCompleted(job)) = event else {
+                    panic!("missing completion")
+                };
+                assert_eq!(job.orders, Some(orders));
+                assert_eq!(job.station.as_deref(), Some(station));
+            }
+        });
     }
 
     #[test]

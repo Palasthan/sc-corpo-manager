@@ -31,4 +31,4 @@ try {
 finally {
     $env:CARGO_ENCODED_RUSTFLAGS = $originalFlags
 }
-& (Join-Path $PSScriptRoot 'pack-velopack.ps1') -Version $version -OutputDir $output -PreviousPackage $PreviousPackage
+& (Join-Path $PSScriptRoot 'pack-velopack.ps1') -Version $version -OutputDir $output -PreviousPackage $PreviousPackage -PythonExecutable $PythonExecutable

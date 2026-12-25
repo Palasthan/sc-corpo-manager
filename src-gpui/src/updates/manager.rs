@@ -109,11 +109,24 @@ impl Ready {
         }
         Ok(file)
     }
-    pub fn apply(&self, args: Option<String>) -> Result<(), ()> {
+    pub fn apply(&self, args: Option<String>, accent: u32) -> Result<(), ()> {
         let manager = UpdateManager::new(NoneSource {}, None, None).map_err(|_| ())?;
+        let restart = args.is_some();
+        let mut args: Vec<_> = args.into_iter().collect();
+        // The optional window must never prevent an update.
+        let wait = restart
+            .then(|| super::splash::show(&self.version, accent).ok())
+            .flatten();
+        if let Some(id) = wait {
+            args.push(format!("--corpo-wait={id}"));
+        }
         manager
-            .wait_exit_then_apply_updates(&self.asset, true, args.is_some(), args)
-            .map_err(|_| ())
+            .wait_exit_then_apply_updates(&self.asset, true, restart, args)
+            .map_err(|_| {
+                if let Some(id) = wait {
+                    super::splash::dismiss(id);
+                }
+            })
     }
 }
 

@@ -31,7 +31,24 @@ $installed = Join-Path $env:RUNNER_TEMP 'Corpo OCR smoke'
 $process = Start-Process $setup.FullName -ArgumentList @('--silent','--installto',"`"$installed`"") -WindowStyle Hidden -Wait -PassThru
 if ($process.ExitCode -ne 0) { throw "Échec de l’installation $($process.ExitCode)" }
 $current = Join-Path $installed 'current'
-$ocr = Join-Path $current 'ocr'
+$ocr = Join-Path $installed 'ocr-cache/runtime'
+Get-Item "$current/ocr.zip","$current/corpo-restart.exe" -ErrorAction Stop
+# The restart window must survive replacement of current/ and close on the
+# first-frame signal, even when it runs with a different working directory.
+$waitDir = New-Item -ItemType Directory -Path (Join-Path $env:RUNNER_TEMP "restart-$([guid]::NewGuid())")
+Copy-Item "$current/corpo-restart.exe" $waitDir.FullName
+$id = [guid]::NewGuid().ToString()
+$marker = New-Item -ItemType File -Path (Join-Path $waitDir.FullName $id)
+try {
+    $wait = Start-Process "$($waitDir.FullName)/corpo-restart.exe" -ArgumentList $id,$Version,'51d8e6' -WindowStyle Hidden -PassThru
+    if ($wait.WaitForExit(500)) { throw 'Fermeture prématurée de la fenêtre de mise à jour' }
+} finally {
+    Remove-Item -LiteralPath $marker.FullName -ErrorAction SilentlyContinue
+}
+if (!$wait.WaitForExit(5000) -or $wait.ExitCode -ne 0) { throw 'Fenêtre de mise à jour bloquée' }
+if (Test-Path "$current/ocr") { throw 'OCR décompressé dans le répertoire remplacé par Velopack' }
+$process = Start-Process "$current/corpo-manager.exe" -ArgumentList '--corpo-prepare-ocr' -WindowStyle Hidden -PassThru
+if (!$process.WaitForExit(60000) -or $process.ExitCode -ne 0) { throw 'Échec de la préparation OCR' }
 Get-Item "$installed/Update.exe","$current/corpo-manager.exe","$current/sq.version","$ocr/_internal/assets/phenix_3_notes.wav" -ErrorAction Stop
 if (@(Get-ChildItem "$current/assets/intro*.mp4").Count -lt 1) { throw 'Vidéos absentes' }
 if (@(Get-ChildItem "$ocr/_internal/rapidocr_onnxruntime/models/*.onnx").Count -lt 3) { throw 'Modèles OCR absents' }

@@ -1105,6 +1105,11 @@ fn main() {
         if !updates::initialize() {
             return;
         }
+        if std::env::args_os().nth(1).as_deref()
+            == Some(std::ffi::OsStr::new("--corpo-prepare-ocr"))
+        {
+            std::process::exit(i32::from(stock_ocr::executable().is_err()));
+        }
         let mut arguments = std::env::args_os().skip(1);
         if arguments.next().as_deref() == Some(std::ffi::OsStr::new("--rsi-viewer")) {
             if let Some(address) = arguments
@@ -1165,6 +1170,11 @@ fn main() {
                                 serde_json::from_value(serde_json::Value::String(name.into())).ok()
                             })
                         });
+                        if let Some(id) = std::env::args().nth(2).and_then(|a| {
+                            uuid::Uuid::parse_str(a.strip_prefix("--corpo-wait=")?).ok()
+                        }) {
+                            window.on_next_frame(move |_, _| updates::splash::dismiss(id));
+                        }
                         if shell.resume_page.is_none() && shell.account.read(cx).show_intro_videos()
                         {
                             shell.intro = intro::Intro::start(window, cx);

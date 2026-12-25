@@ -109,7 +109,7 @@ mod bridge {
     }
     fn launch_and_validate(root: &Path, c: &Catalog) -> Result<(), &'static str> {
         let current = root.join("current");
-        for name in ["corpo-manager.exe", "ocr/MineraiOCR.exe"] {
+        for name in ["corpo-manager.exe", "ocr.zip"] {
             let expected = c.files.get(&format!("lib/app/{name}")).ok_or(FAILED)?;
             if &hash(fs::File::open(current.join(name)).map_err(|_| FAILED)?).map_err(|_| FAILED)?
                 != expected
@@ -117,12 +117,7 @@ mod bridge {
                 return Err(FAILED);
             }
         }
-        if !root.join("Update.exe").is_file()
-            || !current
-                .join("ocr/_internal/rapidocr_onnxruntime/models")
-                .is_dir()
-            || !current.join("assets").is_dir()
-        {
+        if !root.join("Update.exe").is_file() || !current.join("assets").is_dir() {
             return Err(FAILED);
         }
         let id = uuid::Uuid::new_v4();

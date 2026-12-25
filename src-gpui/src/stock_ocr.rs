@@ -13,6 +13,11 @@ use uuid::Uuid;
 
 use crate::{stock_data::StockUnit, theme::Preferences};
 
+#[cfg(windows)]
+mod runtime;
+#[cfg(windows)]
+pub(crate) use runtime::executable;
+
 const OUTPUT: &str = "result.json";
 const ROWS: &str = "rows.json";
 static LAUNCHING_OR_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -123,16 +128,6 @@ impl OcrInbox {
     }
 
     pub fn capture(&self) -> Result<CaptureOutcome, String> {
-        let exe = std::env::current_exe()
-            .map_err(|error| format!("Chemin de Corpo Manager indisponible. {error}"))?
-            .with_file_name("ocr")
-            .join("MineraiOCR.exe");
-        if !exe.is_file() {
-            return Err(
-                "Minerai OCR est introuvable. Réinstalle le paquet complet de Corpo Manager."
-                    .into(),
-            );
-        }
         if LAUNCHING_OR_RUNNING.swap(true, Ordering::AcqRel) {
             return Err("Une capture OCR est déjà ouverte.".into());
         }
@@ -143,6 +138,20 @@ impl OcrInbox {
             }
         }
         let _guard = CaptureGuard;
+        #[cfg(windows)]
+        let exe =
+            executable().map_err(|e| format!("Préparation de Minerai OCR impossible. {e}"))?;
+        #[cfg(not(windows))]
+        let exe = std::env::current_exe()
+            .map_err(|error| error.to_string())?
+            .with_file_name("ocr")
+            .join("MineraiOCR.exe");
+        if !exe.is_file() {
+            return Err(
+                "Minerai OCR est introuvable. Réinstalle le paquet complet de Corpo Manager."
+                    .into(),
+            );
+        }
         let dir = self.directory.join(Uuid::new_v4().to_string());
         self.locked(|| fs::create_dir(&dir))?;
         let status = Command::new(&exe)

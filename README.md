@@ -106,9 +106,14 @@ désinstaller l’ancienne copie standard. Les préférences et jetons restent �
 
 À partir de la v1.3.0, l’application recherche une nouvelle version au lancement puis toutes les
 deux heures. Le téléchargement s’effectue en arrière-plan. Clique sur **Redémarrer** dans
-le dock pour retrouver ton onglet sans intro et consulter les nouveautés. Tu peux aussi
+le dock pour retrouver ton onglet sans intro et consulter les nouveautés. Une petite fenêtre
+animée aux couleurs de ton thème indique la version en cours d’installation. Tu peux aussi
 fermer normalement l’application pour installer la mise à jour sans la rouvrir.
 Les deux automatismes se règlent dans **Paramètres → Mises à jour**.
+
+Pour accélérer le redémarrage, Velopack installe le moteur OCR dans une seule archive.
+La première capture après un changement du moteur peut prendre quelques secondes de plus.
+Les captures suivantes réutilisent le moteur local après vérification, même hors connexion.
 
 Si une mise à jour reste en attente, termine tes saisies et captures OCR, ferme les autres
 instances et fenêtres 3D RSI, puis réessaie depuis les paramètres. Si nécessaire, relance

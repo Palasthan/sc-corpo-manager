@@ -2,7 +2,8 @@ param(
     [Parameter(Mandatory)][string]$Version,
     [Parameter(Mandatory)][string]$OutputDir,
     [string]$PreviousPackage,
-    [ValidateSet('CorpoManager','CorpoManagerTest')][string]$Id = 'CorpoManager'
+    [ValidateSet('CorpoManager','CorpoManagerTest')][string]$Id = 'CorpoManager',
+    [string]$PythonExecutable = 'python'
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -12,9 +13,11 @@ $stage = Join-Path $work 'stage'
 $out = Join-Path $work 'packages'
 New-Item -ItemType Directory -Path "$stage/assets",$out -Force | Out-Null
 Copy-Item "$release/corpo-manager.exe" $stage
-Copy-Item "$release/ocr" "$stage/ocr" -Recurse
+Copy-Item "$release/corpo-restart.exe" $stage
 Copy-Item "$root/src-gpui/assets/intro*.mp4" "$stage/assets"
-if (!(Test-Path "$stage/ocr/MineraiOCR.exe") -or !(Test-Path "$stage/assets/intro*.mp4")) { throw 'Ressources manquantes' }
+if (!(Test-Path "$release/ocr/MineraiOCR.exe") -or !(Test-Path "$stage/assets/intro*.mp4")) { throw 'Ressources manquantes' }
+& $PythonExecutable "$PSScriptRoot/bundle-ocr.py" "$release/ocr" "$stage/ocr.zip"
+if ($LASTEXITCODE -ne 0) { throw 'Création du paquet OCR impossible' }
 if ($PreviousPackage) {
     $base = Get-Item -LiteralPath $PreviousPackage
     if ($base.Name -notmatch "^$Id-(\d+\.\d+\.\d+)-full\.nupkg$") { throw 'Paquet précédent invalide' }

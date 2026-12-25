@@ -25,7 +25,9 @@ use std::{
 mod manager;
 mod release_notes;
 mod signed;
+pub(crate) mod splash;
 pub(crate) use release_notes::ReleaseNotesState;
+pub(crate) use signed::hash;
 
 #[derive(serde::Deserialize)]
 struct Release {
@@ -261,7 +263,10 @@ impl Shell {
                             "Termine les opérations et ferme les autres fenêtres de Corpo Manager.",
                         ),
                     );
-                } else if ready.apply(args).is_ok() {
+                } else if ready
+                    .apply(args, s.account.read(cx).accent().color())
+                    .is_ok()
+                {
                     drop(verified_file);
                     cx.quit();
                     return;

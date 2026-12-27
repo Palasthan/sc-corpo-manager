@@ -444,6 +444,7 @@ impl Catalog {
         self.tab == Tab::Import
     }
 
+    #[cfg(all(test, windows))]
     pub(super) fn open_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.select_tab(Tab::Import, window, cx);
     }
@@ -451,11 +452,6 @@ impl Catalog {
     fn select_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
         let changed = self.tab != tab;
         self.tab = tab;
-        if tab == Tab::Import {
-            let _ = self
-                .account
-                .update(cx, |account, cx| account.dismiss_blueprint_import(cx));
-        }
         if tab == Tab::Wiki {
             self.wiki.load_all = true;
             self.load_wiki(window, cx);

@@ -182,7 +182,7 @@ pub struct LiveBlueprints {
     history: Option<Task<()>>,
     cards: VecDeque<Acquisition>,
     search: Entity<InputState>,
-    outbox: Option<PendingQueue<Pending>>,
+    outbox: Option<Arc<PendingQueue<Pending>>>,
     pending: VecDeque<Pending>,
     sending: bool,
     backoff: Duration,
@@ -240,7 +240,7 @@ impl LiveBlueprints {
             history: None,
             search,
             cards: VecDeque::new(),
-            outbox,
+            outbox: outbox.map(Arc::new),
             pending: entries.into(),
             sending: false,
             backoff: Duration::from_secs(3),
@@ -272,6 +272,17 @@ impl LiveBlueprints {
         self.folder = folder.clone();
         let Some(folder) = folder else { return };
         let (tx, rx) = async_channel::unbounded();
+        // Keep the requested mode stable when saving completion, so the live tail isn't restarted.
+        let detection = if detection == Detection::WithHistory
+            && self
+                .account
+                .upgrade()
+                .is_some_and(|a| a.read(cx).needs_blueprint_history(&self.member_id))
+        {
+            Detection::FullHistory
+        } else {
+            detection
+        };
         let monitor = Monitor::start(
             folder,
             detection,
@@ -361,7 +372,11 @@ impl LiveBlueprints {
                     cx.notify();
                 });
             }
-            Event::History { keys, catalog } => self.recover(keys, catalog, cx),
+            Event::History {
+                keys,
+                catalog,
+                full_scan_complete,
+            } => self.recover(keys, catalog, full_scan_complete, cx),
             Event::Acquisition {
                 serial,
                 label,
@@ -409,7 +424,13 @@ impl LiveBlueprints {
         }
     }
 
-    fn recover(&mut self, keys: Vec<String>, catalog: Arc<Catalog>, cx: &mut Context<Self>) {
+    fn recover(
+        &mut self,
+        keys: Vec<String>,
+        catalog: Arc<Catalog>,
+        full_scan_complete: bool,
+        cx: &mut Context<Self>,
+    ) {
         let Some((member_id, handle)) = self.account.upgrade().and_then(|account| {
             account
                 .read(cx)
@@ -419,6 +440,15 @@ impl LiveBlueprints {
             return;
         };
         let api = self.api.clone();
+        if keys.is_empty() {
+            if full_scan_complete {
+                let _ = self
+                    .account
+                    .update(cx, |a, cx| a.mark_blueprint_history(&member_id, cx));
+            }
+            return;
+        }
+        let outbox = self.outbox.clone();
         self.history = Some(cx.spawn(async move |view, cx| {
             let mut delay = Duration::from_secs(3);
             let rows = loop {
@@ -451,9 +481,9 @@ impl LiveBlueprints {
                     }
                 }
             };
-            let _ = view.update(cx, |this, cx| {
+            let Ok(Some(missing)) = view.update(cx, |this, cx| {
                 if !this.current_session(cx) || this.detection != Detection::WithHistory {
-                    return;
+                    return None;
                 }
                 if delay > Duration::from_secs(3) {
                     this.on_event(Event::Status("Surveillance du journal active.".into()), cx);
@@ -470,25 +500,60 @@ impl LiveBlueprints {
                     .chain(pending)
                     .filter_map(|name| catalog.canonical_key(&blueprint_import::recipe_key(name)))
                     .collect();
-                for key in keys {
-                    if known.contains(key.as_str()) {
-                        continue;
-                    }
+                Some(
+                    keys.into_iter()
+                        .filter(|key| !known.contains(key.as_str()))
+                        .collect::<Vec<_>>(),
+                )
+            }) else {
+                return;
+            };
+
+            let mut complete = full_scan_complete;
+            for key in missing {
+                let payload =
                     match blueprint_import::prepare_payload(&catalog, std::slice::from_ref(&key)) {
-                        Ok(payload) => {
-                            this.queue_import(
-                                Pending {
-                                    id: format!("bp_{}", Uuid::new_v4()),
-                                    payload,
-                                    recovered_name: Some(catalog.names[&key].clone()),
-                                },
-                                cx,
-                            );
+                        Ok(payload) => payload,
+                        Err(error) => {
+                            complete = false;
+                            let _ =
+                                view.update(cx, |this, cx| this.on_event(Event::Status(error), cx));
+                            continue;
                         }
-                        Err(error) => this.on_event(Event::Status(error), cx),
-                    }
+                    };
+                let entry = Pending {
+                    id: format!("bp_{}", Uuid::new_v4()),
+                    payload,
+                    recovered_name: Some(catalog.names[&key].clone()),
+                };
+                // Archive imports can involve hundreds of atomic disk writes.
+                let queue = outbox.clone();
+                let (entry, saved) = cx
+                    .background_spawn(async move {
+                        let saved = queue.is_some_and(|q| q.save(&entry).is_ok());
+                        (entry, saved)
+                    })
+                    .await;
+                complete &= saved;
+                if view
+                    .update(cx, |this, cx| {
+                        this.pending.push_back(entry);
+                        this.flush(cx);
+                    })
+                    .is_err()
+                {
+                    return;
                 }
-            });
+            }
+            if complete {
+                let _ = view.update(cx, |this, cx| {
+                    if this.current_session(cx) {
+                        let _ = this
+                            .account
+                            .update(cx, |a, cx| a.mark_blueprint_history(&member_id, cx));
+                    }
+                });
+            }
         }));
     }
 
@@ -1269,11 +1334,15 @@ mod tests {
             notice("Owned") + &notice("Concurrent"),
         )
         .unwrap();
-        fs::write(
-            folder.join("logbackups/last.log"),
-            notice("Surveyor").repeat(2),
-        )
-        .unwrap();
+        let mut archive = fs::File::create(folder.join("logbackups/old.log")).unwrap();
+        std::io::Write::write_all(&mut archive, notice("Surveyor").repeat(2).as_bytes()).unwrap();
+        archive
+            .set_modified(std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1700000000))
+            .unwrap();
+        drop(archive);
+        for n in 0..5 {
+            fs::write(folder.join(format!("logbackups/recent-{n}.log")), "").unwrap();
+        }
         storage::write_json(
             &storage::app_data_dir()
                 .unwrap()
@@ -1350,6 +1419,11 @@ mod tests {
                     cx.update(|cx| {
                         let v = live.read(cx);
                         assert_eq!(v.cards.len(), 1, "{:?}", account.read(cx).journal_status);
+                        assert!(
+                            !Preferences::load()
+                                .unwrap()
+                                .needs_blueprint_history("pilot-1")
+                        );
                         assert_eq!(v.cards[0].name, "Surveyor");
                         assert_eq!(
                             v.cards[0].status,

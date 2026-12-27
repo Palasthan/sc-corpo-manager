@@ -146,6 +146,9 @@ pub struct Preferences {
     pub accent: Accent,
     pub endpoint: String,
     pub detect_blueprints: bool,
+    // Independent of the application version: existing profiles and new installs start empty.
+    pub blueprint_history_scanned:
+        std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     pub use_telemetry: bool,
     pub share_incapacitation: bool,
     pub share_death: bool,
@@ -162,6 +165,7 @@ impl Default for Preferences {
             accent: Accent::default(),
             endpoint: String::new(),
             detect_blueprints: true,
+            blueprint_history_scanned: Default::default(),
             use_telemetry: true,
             share_incapacitation: true,
             share_death: true,
@@ -175,6 +179,20 @@ impl Default for Preferences {
 }
 
 impl Preferences {
+    pub fn needs_blueprint_history(&self, member_id: &str) -> bool {
+        !self
+            .blueprint_history_scanned
+            .get(&self.endpoint)
+            .is_some_and(|members| members.contains(member_id))
+    }
+
+    pub fn mark_blueprint_history(&mut self, member_id: &str) {
+        self.blueprint_history_scanned
+            .entry(self.endpoint.clone())
+            .or_default()
+            .insert(member_id.to_owned());
+    }
+
     pub fn directory() -> io::Result<PathBuf> {
         std::env::var_os("LOCALAPPDATA")
             .filter(|path| !path.is_empty())
@@ -198,6 +216,23 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::Preferences;
+
+    #[test]
+    fn full_blueprint_scan_is_once_per_backend_and_member() {
+        for mut prefs in [
+            Preferences::default(),
+            serde_json::from_str(r#"{"detect_blueprints":true}"#).unwrap(),
+        ] {
+            assert!(prefs.needs_blueprint_history("pilot"));
+            prefs.mark_blueprint_history("pilot");
+            let mut restored: Preferences =
+                serde_json::from_value(serde_json::to_value(prefs).unwrap()).unwrap();
+            assert!(!restored.needs_blueprint_history("pilot"));
+            assert!(restored.needs_blueprint_history("other"));
+            restored.endpoint = "other".into();
+            assert!(restored.needs_blueprint_history("pilot"));
+        }
+    }
 
     #[test]
     fn animation_preferences_default_for_new_and_existing_profiles_and_round_trip() {

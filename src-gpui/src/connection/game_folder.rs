@@ -24,14 +24,6 @@ pub(super) struct GameFolder {
     error: Option<String>,
     task: Option<FolderTask>,
     deferred: bool,
-    initial_import: InitialImport,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum InitialImport {
-    Returning,
-    Pending,
-    Dismissed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -61,11 +53,6 @@ impl GameFolder {
             _ => {}
         })
         .detach();
-        let initial_import = if path.is_empty() {
-            InitialImport::Pending
-        } else {
-            InitialImport::Returning
-        };
         let task = (!path.is_empty()).then(|| {
             Self::check(path, false, cx);
             FolderTask::Restore
@@ -76,7 +63,6 @@ impl GameFolder {
             error,
             task,
             deferred: false,
-            initial_import,
         }
     }
 
@@ -114,23 +100,20 @@ impl Connection {
     pub(crate) fn blueprint_detection(&self) -> Detection {
         if !self.preferences.detect_blueprints {
             Detection::Off
-        } else if self.folder.initial_import == InitialImport::Returning {
-            Detection::WithHistory
         } else {
-            // Dismissing the offer must not start a catch-up scan in this launch.
-            Detection::LiveOnly
+            Detection::WithHistory
         }
     }
 
-    pub(crate) fn offers_blueprint_import(&self) -> bool {
-        self.folder.active.is_some() && self.folder.initial_import == InitialImport::Pending
+    pub(crate) fn needs_blueprint_history(&self, member_id: &str) -> bool {
+        self.preferences.needs_blueprint_history(member_id)
     }
 
-    pub(crate) fn dismiss_blueprint_import(&mut self, cx: &mut Context<Self>) {
-        if self.offers_blueprint_import() {
-            self.folder.initial_import = InitialImport::Dismissed;
-            cx.notify();
-        }
+    pub(crate) fn mark_blueprint_history(&mut self, member_id: &str, cx: &mut Context<Self>) {
+        let mut prefs = self.preferences.clone();
+        prefs.mark_blueprint_history(member_id);
+        self.save_preferences(prefs);
+        cx.notify();
     }
 
     pub(crate) fn game_folder(&self) -> Option<String> {
@@ -236,6 +219,7 @@ impl Connection {
                 .child(browse))
             .children(self.folder.error.iter().map(|message| notice("game-folder-error", message, true)))
             .child(detect)
+            .child(muted("Avec la détection activée, tous les journaux sont analysés une première fois en arrière-plan. Les blueprints reconnus sont ajoutés automatiquement au catalogue."))
             .child(muted("Le journal sert aussi à importer les blueprints et à partager ta shard et ta position avec la corporation, même si la détection est désactivée."))
             .child(Checkbox::new("settings-share-incapacitation")
                 .label("Prévenir la corporation lorsque je suis incapacité")
@@ -357,7 +341,6 @@ mod tests {
                                     }
                                     2 => {
                                         assert!(account.read(cx).needs_game_setup());
-                                        assert!(!account.read(cx).offers_blueprint_import());
                                         assert!(account.read(cx).folder.error.is_some());
                                         assert!(
                                             blueprint_import::blueprint_folder()
@@ -373,25 +356,11 @@ mod tests {
                                             account.read(cx).game_folder().as_deref(),
                                             game.path().to_str()
                                         );
-                                        if step == 3 {
-                                            assert!(account.read(cx).offers_blueprint_import());
-                                            assert_eq!(
-                                                account.read(cx).blueprint_detection(),
-                                                Detection::LiveOnly
-                                            );
-                                            account
-                                                .update(cx, |a, cx| a.dismiss_blueprint_import(cx));
-                                            assert!(!account.read(cx).offers_blueprint_import());
-                                            assert_eq!(
-                                                account.read(cx).blueprint_detection(),
-                                                Detection::LiveOnly
-                                            );
-                                        } else {
-                                            assert!(!account.read(cx).offers_blueprint_import());
-                                            assert_eq!(
-                                                account.read(cx).blueprint_detection(),
-                                                Detection::WithHistory
-                                            );
+                                        assert_eq!(
+                                            account.read(cx).blueprint_detection(),
+                                            Detection::WithHistory
+                                        );
+                                        if step == 4 {
                                             fs::remove_file(&log).unwrap();
                                         }
                                         account = signed_in(window, cx);

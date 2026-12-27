@@ -512,7 +512,7 @@ impl Moderation {
     fn render_client_update(&self, cx: &Context<Self>) -> Div {
         card().flex_shrink_0()
             .child(heading("Administration · Mise à jour de Corpo Manager"))
-            .child(muted("Tous les clients connectés recevront une annonce. Les versions compatibles vérifieront la dernière version stable et la téléchargeront selon leurs réglages, sans redémarrage forcé."))
+            .child(muted("Les clients connectés vérifient la dernière version stable et la téléchargent selon leurs réglages. Les versions compatibles affichent une notification quand la mise à jour est prête à installer."))
             .child(div().child(
                 Button::new("mod-notify-client-update")
                     .primary()

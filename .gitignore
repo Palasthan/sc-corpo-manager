@@ -57,6 +57,7 @@ htmlcov/
 *.vscode/
 *Thumbs.db
 *Desktop.ini
+*specs/
 
 #Node
 *node_modules/

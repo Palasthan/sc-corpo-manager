@@ -240,13 +240,15 @@ Le dock donne accès aux onglets principaux (ainsi qu’à **Modération** pour 
   quand le jeu les annonce dans `Game.log`. Cette notification est locale et activée par défaut.
   Tu peux la désactiver dans **Paramètres → Notifications**. Elle fonctionne aussi avec la
   télémétrie active ou la détection des blueprints désactivée.
-- **Blueprints** présente le catalogue partagé et les recettes du Wiki. Quand tu enregistres
-  ton premier dossier de jeu, **Importer mes blueprints** ouvre l’onglet **Importer depuis le jeu**
-  pour analyser tous les journaux disponibles. **Plus tard** ferme cette proposition.
-  Si la détection est activée, le suivi en direct commence dès la configuration du dossier.
-  À partir du lancement suivant, le client recherche aussi les acquisitions dans `Game.log` et dans les cinq fichiers
-  `.log` les plus récemment modifiés de `logbackups`. Il enregistre les recettes reconnues
-  qui te manquent et affiche la notification habituelle pour chaque ajout confirmé.
+- **Blueprints** présente le catalogue partagé et les recettes du Wiki.
+  À la première installation, indique le dossier `StarCitizen` ou `LIVE` si l’application ne le connaît pas déjà.
+  Si la détection est activée, le client analyse automatiquement en arrière-plan `Game.log` et
+  toutes les archives `.log` de `logbackups` dès que le dossier est validé.
+  Les membres déjà équipés bénéficient du même rattrapage une seule fois après la mise à jour.
+  Une fois le rattrapage terminé pour ton compte sur ce poste, les lancements suivants
+  (mises à jour comprises) se limitent à `Game.log` et aux cinq archives les plus récentes.
+  Le client ajoute les recettes reconnues qui te manquent et affiche la notification habituelle
+  pour chaque ajout confirmé. Le suivi en direct reste actif pendant l’analyse.
   Dans **Importer depuis le jeu**,
   analyse les journaux du dossier enregistré dans les paramètres, associe les recettes à identifier,
   puis partage ta sélection. L’application réutilise le dossier et les associations
@@ -260,7 +262,8 @@ Le dock donne accès aux onglets principaux (ainsi qu’à **Modération** pour 
   Après publication d’une version stable, un administrateur peut cliquer sur **Notifier tous les clients connectés**.
   Les clients Velopack vérifient alors la version signée et la téléchargent selon leurs préférences.
   Si le téléchargement automatique est désactivé, le dock propose **Télécharger**.
-  Le compteur indique les sessions auxquelles le serveur a envoyé l’annonce.
+  La notification apparaît quand le téléchargement et la vérification sont terminés et que
+  l’application peut redémarrer. Le compteur indique les sessions ayant reçu la demande de vérification.
 
 Les déclarations en attente dans Tricount, Fonderie, Stockage et Salvage peuvent être réessayées
 avec le même compte et le même serveur après redémarrage.

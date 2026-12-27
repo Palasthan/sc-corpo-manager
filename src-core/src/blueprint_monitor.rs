@@ -25,6 +25,13 @@ pub enum Detection {
     Off,
     LiveOnly,
     WithHistory,
+    FullHistory,
+}
+
+impl Detection {
+    fn reads_history(self) -> bool {
+        matches!(self, Self::WithHistory | Self::FullHistory)
+    }
 }
 
 pub enum Event {
@@ -38,6 +45,7 @@ pub enum Event {
     },
     Status(String),
     History {
+        full_scan_complete: bool,
         keys: Vec<String>,
         catalog: Arc<Catalog>,
     },
@@ -201,7 +209,7 @@ fn run(
                 if detection != Detection::Off && text.contains("<SHUDEvent_OnNotification>") {
                     if !initial {
                         let _ = send.send(line.to_vec());
-                    } else if detection == Detection::WithHistory {
+                    } else if detection.reads_history() {
                         history.push(line.to_vec());
                     }
                 }
@@ -230,12 +238,14 @@ fn run(
                         let dir = dir.as_path();
                         worker = Some(scope.spawn(move || {
                             identify(dir, root, lines, stopped, emit, |catalog, matcher| {
-                                if detection != Detection::WithHistory {
+                                if !detection.reads_history() {
                                     return;
                                 }
                                 // Keep the live notification worker responsive during archive reads.
                                 scope.spawn(move || {
-                                    let keys = history_keys(
+                                    let full = detection == Detection::FullHistory;
+                                    let (keys, complete) = history_keys(
+                                        full,
                                         dir,
                                         root,
                                         initial_lines,
@@ -243,8 +253,15 @@ fn run(
                                         &matcher,
                                         stopped,
                                     );
-                                    if !keys.is_empty() && !stopped.load(Ordering::Acquire) {
-                                        emit(Event::History { keys, catalog });
+                                    if stopped.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                    if !complete {
+                                        emit(Event::Status("Analyse des blueprints incomplète. Nouvelle tentative au prochain démarrage.".into()));
+                                    }
+                                    let full_scan_complete = full && complete;
+                                    if !keys.is_empty() || full_scan_complete {
+                                        emit(Event::History { keys, catalog, full_scan_complete });
                                     }
                                 });
                             })
@@ -379,32 +396,50 @@ impl Tail {
     }
 }
 
-fn recent_backups(dir: &Path) -> Vec<PathBuf> {
-    let mut files: Vec<_> = fs::read_dir(dir.join("logbackups"))
-        .into_iter()
-        .flatten()
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let path = entry.path();
-            if !path.extension()?.eq_ignore_ascii_case("log") {
-                return None;
-            }
-            let meta = entry.metadata().ok()?;
-            meta.is_file().then_some((meta.modified().ok()?, path))
-        })
-        .collect();
+fn backups(dir: &Path, full: bool) -> (Vec<PathBuf>, bool) {
+    let entries = match fs::read_dir(dir.join("logbackups")) {
+        Ok(entries) => entries,
+        Err(error) => return (Vec::new(), error.kind() == io::ErrorKind::NotFound),
+    };
+    let mut files = Vec::new();
+    let mut complete = true;
+    for entry in entries {
+        let Ok(entry) = entry else {
+            complete = false;
+            continue;
+        };
+        let path = entry.path();
+        if !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("log"))
+        {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            complete = false;
+            continue;
+        };
+        if meta.is_file() {
+            files.push((meta.modified().ok(), path));
+        }
+    }
     files.sort_unstable_by(|a, b| b.cmp(a));
-    files.into_iter().take(5).map(|(_, path)| path).collect()
+    if !full {
+        files.truncate(5);
+    }
+    (files.into_iter().map(|(_, path)| path).collect(), complete)
 }
 
 fn history_keys(
+    full: bool,
     dir: &Path,
     root: &Path,
     initial_lines: Vec<Vec<u8>>,
     catalog: &Catalog,
     matcher: &inventory::NotificationMatcher,
     stopped: &AtomicBool,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
+    let (paths, mut complete) = backups(dir, full);
     let mut labels = Vec::new();
     let mut collect = |line: &[u8]| {
         if let Ok(Some(label)) = inventory::notification(line, matcher) {
@@ -414,16 +449,23 @@ fn history_keys(
     for line in initial_lines {
         collect(&line);
     }
-    for path in recent_backups(dir) {
+    for path in paths {
         if stopped.load(Ordering::Acquire) {
-            return Vec::new();
+            return (Vec::new(), false);
         }
         // Use the same bounded line reader as Game.log, without replaying presence.
-        let _ = Tail::default().refresh(&path, true, |line| {
-            if let Some(line) = line {
-                collect(line);
-            }
-        });
+        let mut tail = Tail::default();
+        if tail
+            .refresh(&path, true, |line| {
+                if let Some(line) = line {
+                    collect(line);
+                }
+            })
+            .is_err()
+            || tail.handle.is_none()
+        {
+            complete = false;
+        }
     }
     let associations = inventory::load_recipe_associations(&root.join("blueprint-aliases.json"));
     let mut resolver = inventory::LazyResolver::new(dir, catalog, None, || {
@@ -435,14 +477,18 @@ fn history_keys(
         if stopped.load(Ordering::Acquire) {
             break;
         }
-        if let Ok(Some(name)) = resolver.resolve(&label, &associations)
+        let Ok(name) = resolver.resolve(&label, &associations) else {
+            complete = false;
+            continue;
+        };
+        if let Some(name) = name
             && let Some(key) = catalog.canonical_key(&inventory::recipe_key(&name))
             && seen.insert(key)
         {
             keys.push(key.to_owned());
         }
     }
-    keys
+    (keys, complete)
 }
 
 fn identify(
@@ -579,6 +625,23 @@ mod tests {
 
     #[test]
     fn startup_recovers_current_and_five_newest_logs_once_without_replaying_presence() {
+        check_history(Detection::WithHistory);
+    }
+
+    #[test]
+    fn full_history_includes_older_logs_without_replaying_presence() {
+        check_history(Detection::FullHistory);
+    }
+
+    #[test]
+    fn missing_backup_folder_is_empty_but_unreadable_archives_require_retry() {
+        let root = tempdir().unwrap();
+        assert_eq!(super::backups(root.path(), true), (Vec::new(), true));
+        fs::write(root.path().join("logbackups"), "").unwrap();
+        assert_eq!(super::backups(root.path(), true), (Vec::new(), false));
+    }
+
+    fn check_history(detection: Detection) {
         let root = tempdir().unwrap();
         let live = root.path().join("LIVE");
         let backups = live.join("logbackups");
@@ -622,7 +685,7 @@ mod tests {
                 run(
                     &live,
                     root.path(),
-                    Detection::WithHistory,
+                    detection,
                     &stopped,
                     &LogPositions::default(),
                     &|e| {
@@ -639,15 +702,22 @@ mod tests {
             let next = recv();
             stopped.store(true, Ordering::Release);
             worker.join().unwrap().unwrap();
-            let Some(Event::History { keys, .. }) = startup else {
+            let Some(Event::History {
+                keys,
+                full_scan_complete,
+                ..
+            }) = startup
+            else {
                 panic!("Missing startup scan")
             };
-            assert_eq!(
-                keys,
-                [
-                    "surveyor", "recipe 5", "recipe 4", "recipe 3", "recipe 2", "recipe 1"
-                ]
-            );
+            assert_eq!(full_scan_complete, detection == Detection::FullHistory);
+            let mut expected = vec![
+                "surveyor", "recipe 5", "recipe 4", "recipe 3", "recipe 2", "recipe 1",
+            ];
+            if full_scan_complete {
+                expected.push("recipe 0");
+            }
+            assert_eq!(keys, expected);
             assert!(
                 matches!(next, Some(Event::Acquisition { key: Some(key), .. }) if key == "recipe 0")
             );

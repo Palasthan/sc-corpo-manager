@@ -260,6 +260,39 @@ pub fn check(auto: bool, events: async_channel::Sender<State>) -> Result<State, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_verified_package_ready_for_restart_triggers_a_toast() {
+        use crate::{notifications::should_deliver, theme::NotificationSettings};
+
+        let version = "2.0.0";
+        let ready = || Ready {
+            version: version.into(),
+            asset: Default::default(),
+            fingerprint: String::new(),
+        };
+        for state in [
+            State::Idle,
+            State::Checking,
+            State::Current,
+            State::Available(version.into()),
+            State::Downloading(version.into(), 100),
+            State::Verifying,
+            State::Failed,
+            State::Ready(ready(), Some("Capture en cours")),
+            State::Applying,
+        ] {
+            assert!(state.ready_notification().is_none());
+        }
+
+        let event = State::Ready(ready(), None).ready_notification().unwrap();
+        assert!(event.body.contains(version) && event.body.contains("Redémarrer"));
+        let mut settings = NotificationSettings::default();
+        assert_eq!(should_deliver(&event, &settings), (true, false));
+        settings.set_type_enabled("announcement", false);
+        assert_eq!(should_deliver(&event, &settings), (false, false));
+    }
+
     #[test]
     fn rejects_changed_missing_and_extra_files_in_rebuilt_archive() {
         use std::io::Write;

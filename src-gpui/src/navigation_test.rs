@@ -120,7 +120,6 @@ fn renders_every_tab_with_an_authenticated_session() {
                     assert!(shell.read(cx).corporation.is_none());
                     account.update(cx, |account, cx| account.defer_game_folder(cx));
                     assert!(!account.read(cx).needs_game_setup());
-                    assert!(!account.read(cx).offers_blueprint_import());
                     cx.update_window(window, |_, window, cx| {
                         account.update(cx, |a, cx| a.set_test_game_folder(game.path(), window, cx));
                     })
@@ -133,13 +132,11 @@ fn renders_every_tab_with_an_authenticated_session() {
                     }
                 }
                 cx.update(|cx| {
-                    assert!(account.read(cx).offers_blueprint_import());
                     cx.update_window(window, |_, window, cx| {
                         shell.update(cx, |shell, cx| {
                             shell.open_blueprint_import(window, cx);
                             assert!(shell.page == Page::Blueprints);
                             assert!(shell.catalog.as_ref().unwrap().read(cx).import_selected());
-                            assert!(!account.read(cx).offers_blueprint_import());
                         });
                     })
                     .unwrap();

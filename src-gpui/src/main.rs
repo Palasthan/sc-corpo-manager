@@ -691,6 +691,7 @@ impl Shell {
         cx.notify();
     }
 
+    #[cfg(all(test, windows))]
     fn open_blueprint_import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.navigate(Page::Blueprints, window, cx);
         if let Some(catalog) = &self.catalog {
@@ -910,40 +911,6 @@ impl Render for Shell {
 }
 
 impl Shell {
-    fn blueprint_import_offer(&self, cx: &Context<Self>) -> Div {
-        card()
-            .flex_row()
-            .items_center()
-            .flex_shrink_0()
-            .border_color(rgb(self.account.read(cx).accent().color()))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(heading("Tes blueprints déjà acquis"))
-                    .child(dashboard::muted(
-                        "Analyse tous les journaux disponibles, puis choisis les blueprints à partager avec la corporation.",
-                    )),
-            )
-            .child(
-                Button::new("defer-blueprint-import")
-                    .ghost()
-                    .label("Plus tard")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.account.update(cx, |account, cx| account.dismiss_blueprint_import(cx));
-                    })),
-            )
-            .child(
-                Button::new("open-blueprint-import")
-                    .primary()
-                    .label("Importer mes blueprints")
-                    .on_click(cx.listener(|this, _, window, cx| this.open_blueprint_import(window, cx))),
-            )
-    }
-
     fn workspace(
         &self,
         member: backend::Member,
@@ -1092,9 +1059,6 @@ impl Shell {
                             ),
                     ),
             )
-            .when(self.account.read(cx).offers_blueprint_import(), |panel| {
-                panel.child(self.blueprint_import_offer(cx))
-            })
             .child(content)
     }
 }

@@ -327,7 +327,11 @@ fn truncate_chars(text: &str, max_chars: usize) -> String {
 }
 
 pub fn should_deliver(event: &NotificationEvent, settings: &NotificationSettings) -> (bool, bool) {
-    if !event.category.is_empty() && !settings.is_type_enabled(&event.category) {
+    // The server includes text for older clients. On this client the message
+    // only requests a check; the verified local package triggers the toast.
+    if event.check_for_update
+        || (!event.category.is_empty() && !settings.is_type_enabled(&event.category))
+    {
         return (false, false);
     }
     let show_popup = settings.popup_enabled;
@@ -671,11 +675,12 @@ fn run_ws_loop(
                         }
                         seen_ids.push_back(event.id.clone());
 
-                        // Delivery preferences affect the popup, not the signed release check.
+                        // Check even when the member has muted announcements.
                         if event.check_for_update {
                             on_push(ServerPush::CheckForUpdate);
+                        } else {
+                            let _ = events.try_send(event);
                         }
-                        let _ = events.try_send(event);
                     }
                     ServerPush::Other => {}
                     other => on_push(other),
@@ -2273,6 +2278,10 @@ mod tests {
                 panic!()
             };
             assert_eq!(event.check_for_update, expected);
+            assert_eq!(
+                should_deliver(&event, &NotificationSettings::default()),
+                (!expected, !expected)
+            );
         }
     }
 

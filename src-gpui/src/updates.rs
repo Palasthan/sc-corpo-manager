@@ -1,5 +1,7 @@
 use crate::{
     Page, Shell,
+    backend::NotificationEvent,
+    notifications::deliver_notification,
     theme::{card, heading},
 };
 use gpui_kit::{
@@ -110,6 +112,34 @@ pub enum State {
     Applying,
     Failed,
 }
+
+struct UpdateReady;
+impl EventEmitter<UpdateReady> for Shell {}
+
+impl State {
+    fn ready_notification(&self) -> Option<NotificationEvent> {
+        let Self::Ready(ready, None) = self else {
+            return None;
+        };
+        Some(NotificationEvent {
+            check_for_update: false,
+            id: format!("update-ready-{}", ready.version),
+            category: "announcement".into(),
+            badge: "Corpo Manager".into(),
+            title: "Mise à jour prête".into(),
+            body: format!(
+                "Clique sur « Redémarrer » pour installer la version {}.",
+                ready.version
+            ),
+            color: None,
+            sound: false,
+            sound_name: None,
+            image_url: None,
+            icon: Some("download".into()),
+        })
+    }
+}
+
 fn retry_delay(errors: usize) -> Duration {
     Duration::from_secs(match errors {
         0 => 7200,
@@ -137,6 +167,30 @@ impl Shell {
             })
             .unwrap_or(true)
         });
+        cx.subscribe_in(&cx.entity(), window, |s, _, _: &UpdateReady, window, cx| {
+            let Some(event) = s.update.ready_notification() else {
+                return;
+            };
+            if s.intro.is_some()
+                || WRITES.load(Ordering::Acquire) > 0
+                || s.restart_blocker(window, cx).is_some()
+            {
+                // A download can finish while the member is editing or capturing.
+                // Recheck local readiness without starting another download.
+                cx.spawn(async move |view, cx| {
+                    cx.background_executor().timer(Duration::from_secs(1)).await;
+                    let _ = view.update(cx, |_, cx| cx.emit(UpdateReady));
+                })
+                .detach();
+                return;
+            }
+            let account = s.account.read(cx);
+            let settings = account.notifications().clone();
+            let accent = account.accent().color();
+            cx.background_spawn(async move { deliver_notification(&event, &settings, accent) })
+                .detach();
+        })
+        .detach();
         self.check_for_update(false, cx);
         cx.spawn(async move |view, cx| {
             loop {
@@ -194,6 +248,9 @@ impl Shell {
                 };
                 s.next_check = Instant::now() + retry_delay(s.update_errors);
                 s.update = result;
+                if matches!(s.update, State::Ready(_, None)) {
+                    cx.emit(UpdateReady);
+                }
                 cx.notify();
             });
         })
@@ -201,11 +258,8 @@ impl Shell {
         cx.notify()
     }
 
-    fn apply(&mut self, restart: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let State::Ready(_, reason) = &mut self.update else {
-            return false;
-        };
-        *reason = if crate::stock_ocr::capture_active() {
+    fn restart_blocker(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<&'static str> {
+        if crate::stock_ocr::capture_active() {
             Some("Termine la capture OCR pour redémarrer.")
         } else if window.has_active_dialog(cx)
             || window.has_active_sheet(cx)
@@ -218,7 +272,15 @@ impl Shell {
             Some("Termine la saisie en cours avant de redémarrer.")
         } else {
             None
+        }
+    }
+
+    fn apply(&mut self, restart: bool, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let blocker = self.restart_blocker(window, cx);
+        let State::Ready(_, reason) = &mut self.update else {
+            return false;
         };
+        *reason = blocker;
         if reason.is_some() {
             cx.notify();
             return false;

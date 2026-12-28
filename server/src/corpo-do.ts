@@ -31,13 +31,12 @@ export class CorpoDatabase extends DurableObject<Env> {
     };
     ctx.blockConcurrencyWhile(async () => {
       applyMigrations(runner);
-      if (
+      const bootstrap =
         !runner.exec("SELECT 1 FROM reputation_scmdb_versions LIMIT 1").toArray().length &&
-        !(await ctx.storage.get("scmdbInitialCheck")) &&
-        ((await ctx.storage.getAlarm()) ?? Infinity) > Date.now() + 3000
-      ) {
-        await ctx.storage.setAlarm(Date.now() + 3000);
-      }
+        !(await ctx.storage.get("scmdbInitialCheck"));
+      // A migration can queue profile rebuilds even with all catalogues already published.
+      const wake = Math.min(nextRefresh(new DbContext(runner)), bootstrap ? Date.now() + 3000 : Infinity);
+      if (((await ctx.storage.getAlarm()) ?? Infinity) > wake) await ctx.storage.setAlarm(wake);
     });
     // Handle keepalive pings without waking the hibernated Durable Object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));

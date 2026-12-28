@@ -6,11 +6,15 @@ Chaque profil contient les observations du membre authentifié. La corporation v
 avec la date de leur dernière mise à jour. Le jeu ne fournit pas son solde initial dans les
 journaux étudiés. Les montants connus sont additionnés à partir de zéro par organisation et
 par catégorie. Chaque fiche regroupe les progressions de l’organisation, par exemple
-« Faction » et « Hauling ». Chacune garde ses points, ses rangs et sa barre de progression.
+« Affinity », « Faction » et « Hauling ». Chacune garde ses points, ses rangs et sa barre de progression.
 Chaque segment correspond à un seuil positif distinct. Les segments turquoise indiquent
 les paliers atteints. Le remplissage bleu du segment en cours et le pourcentage indiquent
 la progression vers le prochain rang.
-La liste masque la catégorie `Affinity` et compte les organisations visibles.
+La liste compte chaque organisation visible une seule fois.
+
+Le client embarque les [logos du Wiki et les images fournies au projet](../src-gpui/assets/reputations/README.md).
+Il les associe au nom du catalogue avant traduction et les réutilise hors ligne.
+En l’absence de logo, la fiche affiche les initiales du nom affiché sur le poste.
 
 Un minimum ne s’applique que pour une réussite personnelle sur une mission non partageable,
 avec la version exacte, le même commanditaire et un prérequis positif correspondant au nom
@@ -28,12 +32,15 @@ identifiant de mission, jusqu’à `MissionEnded` ou, à défaut, `EndMission`. 
 reçue, il ajoute l’auteur indiqué par `MissionShared` sauf si celui-ci est parti. Le joueur
 qui analyse son journal est compté une seule fois. La taille du groupe de jeu n’intervient pas.
 
-Le calcul suppose une répartition égale du montant nominal entre les participants encore
-présents. Seule la part du membre authentifié s’ajoute à son profil. Les fractions sont
+La version du jeu inscrite dans le journal détermine le partage, même si le serveur utilise
+un catalogue voisin. Avant la 4.10.3, chaque participant reçoit la totalité du gain nominal,
+y compris pour un contrat reçu sans effectif connu. À partir de la 4.10.3 incluse, le gain
+est divisé à parts égales entre les participants encore présents à la clôture.
+Seule la part du membre authentifié s’ajoute à son profil. Les fractions sont
 conservées jusqu’à l’arrondi du total par catégorie. Chaque autre joueur doit avoir son
 propre scan. Les journaux ne confirment ni les montants réellement versés ni l’implication
 de chaque participant. Une arrivée ou un départ manquant peut fausser l’estimation.
-Une mission reçue sans effectif déterminable reste exclue. Les anciennes observations
+Depuis la 4.10.3, une mission reçue sans effectif déterminable reste exclue. Les anciennes observations
 sans indication de partage et sans effectif gardent le montant nominal jusqu’à leur relecture.
 
 Si la compilation exacte manque, la compilation la plus proche de la même série majeure
@@ -62,6 +69,10 @@ Les points des deux sources ne se cumulent jamais pour une même mission. Le ser
 utilise les échelles de chaque catégorie et fournit les clés de traduction des noms
 et des rangs. Le client les cherche dans le `global.ini` local, puis utilise ses libellés de secours.
 
+Si l’échelle historique manque pour une catégorie chiffrée, le serveur utilise la dernière
+échelle SCMDB publiée pour cette même catégorie. Ce rang estimatif est signalé comme
+partiel. Le calcul des gains et des minimums historiques reste indépendant de cette échelle.
+
 Pour les versions antérieures, un identifiant de variante inconnu du Wiki peut être
 rapproché de son parent uniquement si SCMDB fournit une relation explicite et unique.
 Le calcul réutilise alors les points du parent dans le catalogue historique. Il ne
@@ -72,7 +83,9 @@ quand leurs identifiants diffèrent entre les deux sources.
 ## Exploitation
 
 Déployer le Worker avant le client. Les migrations SQLite 10 et 11 sont additives.
-La première activation du Durable Object après migration déclenche la collecte SCMDB.
+La migration 12 programme le recalcul des profils existants à partir des événements déjà
+synchronisés. Une alarme traite un membre à la fois, sans nouvelle lecture des journaux.
+La première activation du Durable Object sans catalogue SCMDB déclenche sa collecte.
 La tâche de 04 h 13 UTC interroge [les versions du Wiki](https://api.star-citizen.wiki/api/game-versions)
 et [les versions de SCMDB](https://scmdb.net/data/versions.json) une fois par jour
 et met en file les catalogues LIVE depuis la série 4.10. Une alarme du Durable Object traite

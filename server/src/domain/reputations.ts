@@ -71,6 +71,11 @@ export function closest(version: string, available: string[]) {
   return available.filter((v) => v.startsWith(family)).sort((a, b) => distance(a) - distance(b))[0];
 }
 
+function splitsReputation(version: string) {
+  const [major, minor, patch] = version.split("-")[0].split(".").map(Number);
+  return major > 4 || (major === 4 && (minor > 10 || (minor === 10 && patch >= 3)));
+}
+
 export function rebuild(db: DbContext, member: string) {
   const editions = published(db).map((v) => v.version);
   const scmdb = scmdbMetadata(db);
@@ -88,9 +93,10 @@ export function rebuild(db: DbContext, member: string) {
     ignored = 0;
   for (const entry of events) {
     const e: Event = JSON.parse(entry.data);
-    // Older clients cannot distinguish a received share with a known owner from an unknown roster.
+    // Sharing follows the recorded game build, even if the nearest catalogue crosses 4.10.3.
+    const split = splitsReputation(e.version);
     const participants = e.participant_count ?? 1;
-    const ambiguous = (e.shared && e.participant_count === undefined) || e.outcome !== "complete";
+    const ambiguous = (split && e.shared && e.participant_count === undefined) || e.outcome !== "complete";
     const group = e.shared || participants > 1;
     if (ambiguous) ignored++;
     const version = closest(e.version, editions);
@@ -170,7 +176,7 @@ export function rebuild(db: DbContext, member: string) {
         contributed = true;
       }
       if (!ambiguous && reward.amount !== null) {
-        score.points = (score.points ?? 0) + reward.amount / participants;
+        score.points = (score.points ?? 0) + (split ? reward.amount / participants : reward.amount);
         score.minimum = false;
         contributed = true;
       } else if (reward.amount === null) missing = true;
@@ -182,6 +188,16 @@ export function rebuild(db: DbContext, member: string) {
   // Keep fractions across missions and round only the final aggregate for the integer API.
   for (const score of scores.values()) {
     if (score.points !== null) score.points = Math.round(score.points);
+    // Display only. A ladder from another release must never establish a historical minimum.
+    if (!score.ranks.length && score.points !== null) {
+      for (const edition of scmdb.values()) {
+        const fallback = edition.ranks[score.scope];
+        if (!fallback?.length) continue;
+        score.ranks = fallback;
+        score.uncertain = true;
+        break;
+      }
+    }
   }
   const data = {
     scores: [...scores.values()],

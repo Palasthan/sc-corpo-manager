@@ -78,6 +78,45 @@ async function setup() {
   return { member, db };
 }
 describe("SCMDB", () => {
+  it("uses only the matching SCMDB ladder for display without importing its gains or minimum", async () => {
+    const { member, db } = await setup();
+    const promotion = { name: "Contractor", minReputation: 750 };
+    await advance(db, nextJob(db)!, async () =>
+      Response.json({
+        ...source,
+        scopes: { ...source.scopes, f: { scopeName: "FactionReputation", ranks: [rank, promotion] } },
+      }),
+    );
+    const historical = {
+      shareable: false,
+      owner: wikiId,
+      min: { name: "Contractor", min_reputation: 750 },
+      rewards: [
+        { faction_uuid: wikiId, faction: "Agency", scope: "FactionReputation", amount: 25 },
+        { faction_uuid: wikiId, faction: "Agency", scope: "Hauling", amount: 5 },
+      ],
+    };
+    db.run("UPDATE reputation_missions SET data=? WHERE version=?", JSON.stringify(historical), old);
+    syncReputations(db, member, { events: [event(parent, old)] });
+    const [profile] = listReputations(db);
+    expect(profile.scores[0]).toMatchObject({
+      points: 25,
+      minimum: false,
+      uncertain: true,
+      ranks: [{ name: "Applicant" }, { name: "Contractor", min_reputation: 750 }],
+    });
+    expect(profile.scores[1]).toMatchObject({ points: 5, ranks: [] });
+    const ranks = [{ name: "Historical", min_reputation: 0 }];
+    db.run(
+      "INSERT INTO reputation_ladders VALUES (?,?,?)",
+      old,
+      wikiId,
+      JSON.stringify({ scope: "FactionReputation", ranks }),
+    );
+    rebuild(db, member);
+    expect(listReputations(db)[0].scores[0]).toMatchObject({ points: 25, ranks, uncertain: false });
+  });
+
   it("publishes once, prioritizes 5.0 rewards and resolves old variants at their historical rate", async () => {
     const { member, db } = await setup();
     const events = [event(variant, old), event(variant), event(parent), event(other)];

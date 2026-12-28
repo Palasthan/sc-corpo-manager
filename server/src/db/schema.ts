@@ -305,6 +305,7 @@ export function applyMigrations(runner: SqlRunner, through = Infinity): void {
       )`,
       "CREATE INDEX scmdb_variants ON reputation_scmdb_missions(definition,parent) WHERE parent IS NOT NULL",
     ]],
+    [12, ["UPDATE member_reputations SET needs_rebuild=1"]],
   ] as const) {
     if (version > through) break;
     if (applied.some((row) => row.version === version)) continue;

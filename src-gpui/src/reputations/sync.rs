@@ -41,6 +41,21 @@ struct Reward {
     scope: Option<String>,
 }
 
+fn reward_divisor(event: &Event) -> Option<u32> {
+    if event.outcome != "complete" {
+        return None;
+    }
+    let (release, _) = event.version.split_once("-LIVE.")?;
+    let mut parts = release.split('.');
+    let mut number = || parts.next()?.parse::<u32>().ok();
+    let version = (number()?, number()?, number()?);
+    if version < (4, 10, 3) {
+        Some(1)
+    } else {
+        event.participant_count.or((!event.shared).then_some(1))
+    }
+}
+
 fn key(value: impl Serialize) -> String {
     let bytes = serde_json::to_vec(&value).expect("serializable cache key");
     hex::encode(ring::digest::digest(&ring::digest::SHA256, &bytes))
@@ -147,10 +162,10 @@ impl Worker {
 
     fn local_totals(&self, events: &[Event]) -> HashMap<(&str, &str), f64> {
         let mut totals = HashMap::new();
-        for e in events
-            .iter()
-            .filter(|e| e.outcome == "complete" && (!e.shared || e.participant_count.is_some()))
-        {
+        for e in events {
+            let Some(divisor) = reward_divisor(e) else {
+                continue;
+            };
             let Some(m) = self
                 .catalogs
                 .get(&e.version)
@@ -162,8 +177,7 @@ impl Worker {
                 if let (Some(org), Some(scope), Some(amount)) =
                     (r.faction_uuid.as_deref(), r.scope.as_deref(), r.amount)
                 {
-                    *totals.entry((org, scope)).or_default() +=
-                        amount as f64 / f64::from(e.participant_count.unwrap_or(1));
+                    *totals.entry((org, scope)).or_default() += amount as f64 / f64::from(divisor);
                 }
             }
         }
@@ -257,6 +271,33 @@ mod tests {
     use super::*;
     use crate::backend::tests::{MockResponse, fixture};
     use serde_json::json;
+
+    #[test]
+    fn divides_shared_gains_from_4_10_3_inclusive() {
+        let mut event = Event {
+            mission: String::new(),
+            definition: None,
+            version: "4.10.2-LIVE.123".into(),
+            at: String::new(),
+            outcome: "complete".into(),
+            shared: true,
+            participant_count: None,
+        };
+        assert_eq!(reward_divisor(&event), Some(1));
+        event.participant_count = Some(4);
+        assert_eq!(reward_divisor(&event), Some(1));
+        event.outcome = "abandon".into();
+        assert_eq!(reward_divisor(&event), None);
+        event.outcome = "complete".into();
+        for version in ["4.10.3", "4.10.10", "4.11.0", "5.0.0"] {
+            event.version = format!("{version}-LIVE.123");
+            assert_eq!(reward_divisor(&event), Some(4));
+        }
+        event.participant_count = None;
+        assert_eq!(reward_divisor(&event), None);
+        event.shared = false;
+        assert_eq!(reward_divisor(&event), Some(1));
+    }
 
     #[test]
     fn one_catalog_per_version_and_durable_retry_after_restart() {

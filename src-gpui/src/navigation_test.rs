@@ -91,7 +91,7 @@ fn renders_every_tab_with_an_authenticated_session() {
                     "ranks":[{"name":"Applicant","min_reputation":0},{"name":"Contractor","min_reputation":300}]},
                     {"organization":"transport","name":"Transport","scope":"Affinity","guild":false,"points":20,
                     "minimum":false,"uncertain":false,"at":"2026-01-03T00:00:00.000Z","ranks":[]},
-                    {"organization":"example","name":"Example","scope":"Guild","guild":true,"points":null,
+                    {"organization":"example","name":"Mercenary Guild","scope":"Guild","guild":true,"points":null,
                     "minimum":false,"uncertain":true,"at":"2026-01-03T00:00:00.000Z","ranks":[]}
                 ]
             }]),

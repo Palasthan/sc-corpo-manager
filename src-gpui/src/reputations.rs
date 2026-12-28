@@ -13,6 +13,7 @@ use gpui_kit::{
 };
 use serde::Deserialize;
 use std::{collections::HashMap, sync::Arc};
+mod logos;
 mod sync;
 
 #[derive(Deserialize)]
@@ -53,7 +54,7 @@ fn organizations<'a>(
 ) -> Vec<Organization<'a>> {
     let mut groups = HashMap::<&str, Vec<&Score>>::new();
     for score in scores {
-        if score.guild == guild && !score.scope.eq_ignore_ascii_case("Affinity") {
+        if score.guild == guild {
             groups.entry(&score.organization).or_default().push(score);
         }
     }
@@ -268,12 +269,19 @@ impl Reputations {
     }
 
     fn organization(&self, org: Organization<'_>) -> Div {
-        let mut header = div().flex().justify_between().gap_2().child(
-            div()
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(HEADING))
-                .child(org.name.to_owned()),
-        );
+        let mut header = div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(logos::badge(&org.scores[0].name, org.name))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(rgb(HEADING))
+                    .child(org.name.to_owned()),
+            );
         let multiple = org.scores.len() > 1;
         if !multiple {
             header = header.child(self.scope(org.scores[0]));
@@ -531,14 +539,19 @@ mod tests {
             score("one", "FactionReputation"),
             score("three", "Guild"),
         ];
-        for query in ["", "transport", "local", "hauling"] {
+        for query in ["local", "hauling"] {
             let groups = organizations(&scores, &labels, false, query);
             assert_eq!(groups.len(), 1);
             assert_eq!(groups[0].name, "Transport local");
             let scopes: Vec<_> = groups[0].scores.iter().map(|s| s.scope.as_str()).collect();
-            assert_eq!(scopes, ["FactionReputation", "Hauling"]);
+            assert_eq!(scopes, ["Affinity", "FactionReputation", "Hauling"]);
         }
-        assert!(organizations(&scores, &labels, false, "affinity").is_empty());
+        for query in ["", "transport", "affinity"] {
+            let groups = organizations(&scores, &labels, false, query);
+            assert_eq!(groups.len(), 2);
+            assert_eq!(groups[0].scores.len(), 1);
+            assert_eq!(groups[0].scores[0].scope, "Affinity");
+        }
         assert_eq!(organizations(&scores, &labels, true, "").len(), 1);
     }
 

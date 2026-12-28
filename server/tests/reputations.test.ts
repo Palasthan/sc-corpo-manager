@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createTestHarness, TOKEN_ADA, TOKEN_LIN } from "./helpers";
 import { DbContext } from "../src/db/helpers";
+import { applyMigrations } from "../src/db/schema";
 import { advance, discover, nextJob, nextRefresh, published } from "../src/domain/reputation-catalog";
 import { rebuild } from "../src/domain/reputations";
 
@@ -43,8 +44,8 @@ const responses = [
     },
   },
 ];
-function setup() {
-  const h = createTestHarness();
+function setup(through = Infinity) {
+  const h = createTestHarness({}, through);
   h.seedTokens([
     { token: TOKEN_ADA, handle: "Ada" },
     { token: TOKEN_LIN, handle: "Lin" },
@@ -67,6 +68,63 @@ function setup() {
 }
 
 describe("reputations", () => {
+  it("uses the recorded patch for sharing even when the only catalogue is on the other side of 4.10.3", async () => {
+    const { db, post, read } = setup();
+    const catalog = "4.10.3-LIVE.123";
+    db.run(
+      "INSERT INTO reputation_catalog_versions(version,phase,published_at) VALUES (?,'ready','2026-01-01')",
+      catalog,
+    );
+    db.run(
+      "INSERT INTO reputation_missions VALUES (?,?,?)",
+      catalog,
+      definition,
+      JSON.stringify({ shareable: true, rewards: [mission.reputation_gained[0]] }),
+    );
+    const before = { ...event, version: "4.10.2-LIVE.999", participant_count: 4 };
+    const occurrence = (version: string, shared: boolean, participant_count?: number) => ({
+      ...event,
+      mission: crypto.randomUUID(),
+      version,
+      shared,
+      participant_count,
+    });
+    const events = [
+      before,
+      occurrence(before.version, true, 4),
+      occurrence(before.version, true),
+      occurrence(catalog, false, 4),
+      occurrence(catalog, true, 4),
+      occurrence(catalog, true),
+      occurrence("4.10.10-LIVE.123", true, 2),
+      { ...occurrence(before.version, true), outcome: "fail" },
+    ];
+    expect((await post(events)).json.changed).toBe(true);
+    const [profile] = await read();
+    expect(profile).toMatchObject({ counted: 6, ignored: 2, total: 8 });
+    expect(profile.scores[0].points).toBe(3 * 200 + 2 * 50 + 100);
+    expect((await post(events)).json.changed).toBe(false);
+    // The reverse fallback must also keep the patch rule.
+    db.run("UPDATE reputation_catalog_versions SET version=?", before.version);
+    db.run("UPDATE reputation_missions SET version=?", before.version);
+    rebuild(db, profile.member_id);
+    expect((await read())[0].scores[0].points).toBe(800);
+  });
+
+  it("queues existing profiles once on upgrade and rebuilds from stored events without a rescan", async () => {
+    const { db, h, post, read, publish } = setup(11);
+    await publish();
+    await post([{ ...event, participant_count: 4 }]);
+    const [profile] = await read();
+    db.run("UPDATE member_reputations SET data='{}'");
+    applyMigrations(h.runner);
+    expect(Number.isFinite(nextRefresh(db))).toBe(true);
+    rebuild(db, profile.member_id);
+    expect((await read())[0]).toMatchObject({ total: 1, counted: 1, scores: profile.scores });
+    applyMigrations(h.runner);
+    expect(nextRefresh(db)).toBe(Infinity);
+  });
+
   it("publishes only after all pages and never calls Wiki on sync", async () => {
     const { db, h, post, publish, wiki } = setup();
     await publish();

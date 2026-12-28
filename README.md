@@ -156,12 +156,14 @@ Le dock donne accès aux onglets principaux (ainsi qu’à **Modération** pour 
   L’icône de moniteur dans la première colonne signale que le dernier lieu provient
   de la télémétrie. Elle reste visible après déconnexion jusqu’au prochain lieu issu du journal.
 - **Réputations** permet de choisir un membre et de rechercher une organisation dans ses guildes
-  et ses factions. Le client analyse automatiquement `Game.log` et les archives de `LIVE/logbackups`
+  et ses factions. Les logos sont intégrés à l’application. Les initiales du nom affiché
+  les remplacent si nécessaire. Le client analyse automatiquement `Game.log` et les archives de `LIVE/logbackups`
   toutes les 30 secondes, y compris les sessions jouées pendant son absence. Le handle du
   membre doit correspondre au joueur de la mission. Les libellés de `Data/Localization/*/global.ini`
   sont lus sur chaque poste, en privilégiant la langue de `user.cfg`. La recherche accepte aussi
-  les noms anglais. Le gain est estimé à parts égales entre les participants détectés sur la
-  mission à sa clôture. Seule la part du membre connecté est créditée par son scan.
+  les noms anglais. Avant la 4.10.3, chaque participant reçoit le gain complet. À partir de
+  la 4.10.3, le gain est divisé à parts égales entre les participants détectés à la clôture
+  de la mission. Le scan crédite uniquement le membre connecté.
   Le serveur reçoit les identifiants techniques de mission, la version, l’heure, le résultat,
   l’indication de partage et le nombre de participants connu. Les identifiants des coéquipiers,
   les journaux, les positions et les traductions restent sur le poste.

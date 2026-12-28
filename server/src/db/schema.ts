@@ -269,6 +269,42 @@ export function applyMigrations(runner: SqlRunner, through = Infinity): void {
       "ALTER TABLE members DROP COLUMN notes",
       "ALTER TABLE members DROP COLUMN created_at",
     ]],
+    [10, [
+      `CREATE TABLE reputation_catalog_versions (
+        version TEXT PRIMARY KEY, phase TEXT NOT NULL, page INTEGER NOT NULL DEFAULT 1,
+        published_at TEXT, incomplete INTEGER NOT NULL DEFAULT 0,
+        retry_at INTEGER NOT NULL DEFAULT 0
+      )`,
+      `CREATE TABLE reputation_missions (
+        version TEXT NOT NULL, definition TEXT NOT NULL, data TEXT NOT NULL,
+        PRIMARY KEY(version, definition)
+      )`,
+      `CREATE TABLE reputation_ladders (
+        version TEXT NOT NULL, organization TEXT NOT NULL, data TEXT,
+        PRIMARY KEY(version, organization)
+      )`,
+      `CREATE TABLE reputation_events (
+        member_id TEXT NOT NULL REFERENCES members(id) ON DELETE CASCADE,
+        mission TEXT NOT NULL, occurred_at TEXT NOT NULL, data TEXT NOT NULL,
+        PRIMARY KEY(member_id, mission)
+      )`,
+      `CREATE TABLE member_reputations (
+        member_id TEXT PRIMARY KEY REFERENCES members(id) ON DELETE CASCADE,
+        data TEXT NOT NULL, updated_at TEXT NOT NULL,
+        needs_rebuild INTEGER NOT NULL DEFAULT 0
+      )`,
+    ]],
+    [11, [
+      `CREATE TABLE reputation_scmdb_versions (
+        version TEXT PRIMARY KEY, published_at TEXT, metadata TEXT,
+        retry_at INTEGER NOT NULL DEFAULT 0
+      )`,
+      `CREATE TABLE reputation_scmdb_missions (
+        version TEXT NOT NULL, definition TEXT NOT NULL, parent TEXT, data TEXT NOT NULL,
+        PRIMARY KEY(version, definition)
+      )`,
+      "CREATE INDEX scmdb_variants ON reputation_scmdb_missions(definition,parent) WHERE parent IS NOT NULL",
+    ]],
   ] as const) {
     if (version > through) break;
     if (applied.some((row) => row.version === version)) continue;

@@ -155,6 +155,19 @@ Le dock donne accès aux onglets principaux (ainsi qu’à **Modération** pour 
   au même endroit. Fermer le jeu conserve la dernière présence.
   L’icône de moniteur dans la première colonne signale que le dernier lieu provient
   de la télémétrie. Elle reste visible après déconnexion jusqu’au prochain lieu issu du journal.
+- **Réputations** permet de choisir un membre et de rechercher une organisation dans ses guildes
+  et ses factions. Le client analyse automatiquement `Game.log` et les archives de `LIVE/logbackups`
+  toutes les 30 secondes, y compris les sessions jouées pendant son absence. Le handle du
+  membre doit correspondre au joueur de la mission. Les libellés de `Data/Localization/*/global.ini`
+  sont lus sur chaque poste, en privilégiant la langue de `user.cfg`. La recherche accepte aussi
+  les noms anglais. Le gain est estimé à parts égales entre les participants détectés sur la
+  mission à sa clôture. Seule la part du membre connecté est créditée par son scan.
+  Le serveur reçoit les identifiants techniques de mission, la version, l’heure, le résultat,
+  l’indication de partage et le nombre de participants connu. Les identifiants des coéquipiers,
+  les journaux, les positions et les traductions restent sur le poste.
+  Les rangs sont des **estimations**. Les archives absentes, les missions partielles et les
+  changements de version peuvent les fausser. Une activité sans montant ni minimum vérifiable
+  reste de rang inconnu. Voir les [limites et le fonctionnement du catalogue](docs/reputations.md).
 - Dans **Flotte**, déclare un vaisseau et gère le pledge de tes vaisseaux. La catégorie en français et la capacité
   cargo en SCU proviennent du Wiki. La fiche affiche les caractéristiques du Wiki et peut ouvrir
   le visualiseur 3D RSI sous Windows.

@@ -18,6 +18,7 @@ icon_assets!(
         LayoutGrid,
         House,
         Users,
+        Award,
         Rocket,
         CalendarDays,
         Newspaper,
@@ -65,10 +66,11 @@ impl AssetSource for AppAssets {
 }
 
 impl Page {
-    const DOCK: [(Self, &'static str, IconName); 13] = [
+    const DOCK: [(Self, &'static str, IconName); 14] = [
         (Self::Dashboard, "Tableau de bord", IconName::LayoutGrid),
         (Self::Hangar, "Mon hangar", IconName::House),
         (Self::Members, "Membres", IconName::Users),
+        (Self::Reputations, "Réputations", IconName::Award),
         (Self::Fleet, "Flotte", IconName::Rocket),
         (Self::Planning, "Planning", IconName::CalendarDays),
         (Self::News, "News", IconName::Newspaper),

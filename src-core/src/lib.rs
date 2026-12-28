@@ -5,5 +5,6 @@ mod inventory;
 pub mod locations;
 pub mod member_token;
 pub mod presence;
+pub mod reputation;
 mod resources;
 pub mod storage;

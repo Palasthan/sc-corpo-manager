@@ -1,10 +1,6 @@
 import { RECEIPT_TTL_MS } from "./domain/player-alerts";
 import { DurableObject } from "cloudflare:workers";
-import {
-  PresenceSockets,
-  WsTicketStore,
-  canReceive,
-} from "./domain/presence-sockets";
+import { PresenceSockets, WsTicketStore, canReceive } from "./domain/presence-sockets";
 import { DbContext } from "./db/helpers";
 import { createCorpoApp } from "./app";
 import type { SqlCursor, SqlRow, SqlRunner, SqlValue } from "./db/helpers";
@@ -16,6 +12,9 @@ import {
   type SyncInvalidation,
 } from "./domain/notifications";
 import type { Env } from "./index";
+import { advance, discover, nextJob, nextRefresh } from "./domain/reputation-catalog";
+import { rebuild } from "./domain/reputations";
+import { discoverScmdb } from "./domain/scmdb";
 
 export class CorpoDatabase extends DurableObject<Env> {
   private readonly db: DbContext;
@@ -32,19 +31,27 @@ export class CorpoDatabase extends DurableObject<Env> {
     };
     ctx.blockConcurrencyWhile(async () => {
       applyMigrations(runner);
+      if (
+        !runner.exec("SELECT 1 FROM reputation_scmdb_versions LIMIT 1").toArray().length &&
+        !(await ctx.storage.get("scmdbInitialCheck")) &&
+        ((await ctx.storage.getAlarm()) ?? Infinity) > Date.now() + 3000
+      ) {
+        await ctx.storage.setAlarm(Date.now() + 3000);
+      }
     });
     // Handle keepalive pings without waking the hibernated Durable Object.
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
     this.db = new DbContext(runner);
     this.presence = new PresenceSockets(
-      this.db, () => ctx.getWebSockets("presence-v2"),
-      (targets, event) => this.broadcastNotification(targets, event)
+      this.db,
+      () => ctx.getWebSockets("presence-v2"),
+      (targets, event) => this.broadcastNotification(targets, event),
     );
     this.app = createCorpoApp(runner, {
       adminApiKey: env.ADMIN_API_KEY,
       notify: (targets, event) => this.broadcastNotification(targets, event),
       issueWsTicket: (memberId, tokenHash) => this.issueWsTicket(memberId, tokenHash),
-      onPosition: position => this.presence.publish(position),
+      onPosition: (position) => this.presence.publish(position),
       onDirectoryChange: () => this.handleDirectoryChange(),
       onInvalidate: (event) => this.broadcastInvalidation(event),
     });
@@ -52,10 +59,59 @@ export class CorpoDatabase extends DurableObject<Env> {
 
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
+    // Only the scheduled Worker calls this route. The public router forwards /v1/* only.
+    if (url.pathname === "/catalog-refresh" && request.method === "POST") {
+      const results = await Promise.allSettled([discover(this.db), discoverScmdb(this.db)]);
+      if (results.some((r) => r.status === "rejected"))
+        console.warn("Index de réputation partiellement indisponible");
+      const wake = nextRefresh(this.db);
+      if (((await this.ctx.storage.getAlarm()) ?? Infinity) > wake) await this.ctx.storage.setAlarm(wake);
+      return new Response(null, { status: results.every((r) => r.status === "rejected") ? 503 : 204 });
+    }
     if (url.pathname === "/v1/ws") {
       return this.handleWebSocketUpgrade(request, url);
     }
     return this.app.fetch(request);
+  }
+
+  private async refreshCatalog(): Promise<void> {
+    // Recompute one profile per wake so the entire corporation need not fit one CPU slice.
+    const pending = this.db.one<{ member_id: string }>(
+      "SELECT member_id FROM member_reputations WHERE needs_rebuild=1 LIMIT 1",
+    );
+    if (pending) {
+      rebuild(this.db, pending.member_id);
+      if (!this.db.one("SELECT 1 FROM member_reputations WHERE needs_rebuild=1 LIMIT 1"))
+        this.broadcastInvalidation({ resources: ["reputations"] });
+      return;
+    }
+    // Bootstrap an existing installation once. A failed manifest must not be
+    // requested again on every Wiki page or player alert alarm.
+    if (
+      !this.db.one("SELECT 1 FROM reputation_scmdb_versions LIMIT 1") &&
+      !(await this.ctx.storage.get("scmdbInitialCheck"))
+    ) {
+      await this.ctx.storage.put("scmdbInitialCheck", true);
+      try {
+        await discoverScmdb(this.db);
+      } catch {
+        console.warn("Index SCMDB indisponible");
+      }
+    }
+    const job = nextJob(this.db);
+    if (!job) return;
+    try {
+      await advance(this.db, job);
+    } catch {
+      const table = job.phase === "scmdb" ? "reputation_scmdb_versions" : "reputation_catalog_versions";
+      this.db.run(`UPDATE ${table} SET retry_at=? WHERE version=?`, Date.now() + 30 * 60 * 1000, job.version);
+      console.warn(
+        "Catalogue de réputation indisponible, reprise différée.",
+        job.version,
+        job.phase,
+        job.page,
+      );
+    }
   }
 
   webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): void {
@@ -93,7 +149,7 @@ export class CorpoDatabase extends DurableObject<Env> {
         JSON.stringify({
           error: { code: "upgrade_required", message: "Connexion WebSocket attendue." },
         }),
-        { status: 426, headers: { "Content-Type": "application/json" } }
+        { status: 426, headers: { "Content-Type": "application/json" } },
       );
     }
 
@@ -104,7 +160,7 @@ export class CorpoDatabase extends DurableObject<Env> {
         JSON.stringify({
           error: { code: "invalid_token", message: "Ticket WebSocket invalide ou expiré." },
         }),
-        { status: 401, headers: { "Content-Type": "application/json" } }
+        { status: 401, headers: { "Content-Type": "application/json" } },
       );
     }
 
@@ -124,12 +180,14 @@ export class CorpoDatabase extends DurableObject<Env> {
   }
 
   async alarm(): Promise<void> {
+    await this.refreshCatalog();
     const sql = this.ctx.storage.sql;
     sql.exec("DELETE FROM player_alert_receipts WHERE received_at <= ?", Date.now() - RECEIPT_TTL_MS);
-    const next = sql.exec<{ earliest: number | null }>(
-      "SELECT MIN(received_at) AS earliest FROM player_alert_receipts"
-    ).one().earliest;
-    if (next !== null) await this.ctx.storage.setAlarm(next + RECEIPT_TTL_MS);
+    const next = sql
+      .exec<{ earliest: number | null }>("SELECT MIN(received_at) AS earliest FROM player_alert_receipts")
+      .one().earliest;
+    const wake = Math.min(next !== null ? next + RECEIPT_TTL_MS : Infinity, nextRefresh(this.db));
+    if (Number.isFinite(wake)) await this.ctx.storage.setAlarm(wake);
   }
 
   private broadcastNotification(targets: NotificationTargets, event: NotificationEvent): number {
@@ -138,9 +196,11 @@ export class CorpoDatabase extends DurableObject<Env> {
       const excluded = new Set<WebSocket>();
       if (targets !== "all") {
         for (const ws of this.ctx.getWebSockets(`member:${targets.exceptMemberId}`)) excluded.add(ws);
-        this.ctx.waitUntil(this.ctx.storage.getAlarm().then(async alarm => {
-          if (alarm === null) await this.ctx.storage.setAlarm(Date.now() + RECEIPT_TTL_MS);
-        }));
+        this.ctx.waitUntil(
+          this.ctx.storage.getAlarm().then(async (alarm) => {
+            if (alarm === null) await this.ctx.storage.setAlarm(Date.now() + RECEIPT_TTL_MS);
+          }),
+        );
       }
       for (const ws of this.ctx.getWebSockets()) {
         if (!excluded.has(ws)) sockets.add(ws);

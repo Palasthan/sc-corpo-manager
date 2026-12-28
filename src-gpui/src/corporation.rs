@@ -27,6 +27,7 @@ const TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum View {
+    Reputations,
     Dashboard,
     Members,
     Planning,
@@ -45,6 +46,7 @@ pub struct Corporation {
     account: WeakEntity<Connection>,
     target: Option<View>,
     pub members: Option<Snapshot<Member>>,
+    pub reputations: Option<Snapshot<crate::reputations::Profile>>,
     pub presence_link: crate::notifications::PresenceLink,
     pub presence_synced: bool,
     directory_revision: u64,
@@ -69,6 +71,7 @@ impl Corporation {
             account,
             target: None,
             members: None,
+            reputations: None,
             presence_link: Default::default(),
             presence_synced: false,
             directory_revision: 0,
@@ -199,6 +202,12 @@ impl Corporation {
                 }
                 "refinery" => {
                     if let Some(snapshot) = &mut self.refinery {
+                        snapshot.expires = now;
+                    }
+                    touched = true;
+                }
+                "reputations" => {
+                    if let Some(snapshot) = &mut self.reputations {
                         snapshot.expires = now;
                     }
                     touched = true;
@@ -865,6 +874,7 @@ impl Corporation {
                 .is_some_and(|snapshot| snapshot.entries.fresh()),
             Table::Refinery => self.refinery.as_ref().is_some_and(Snapshot::fresh),
             Table::Salvage => self.salvage.as_ref().is_some_and(Snapshot::fresh),
+            Table::Reputations => self.reputations.as_ref().is_some_and(Snapshot::fresh),
             Table::Stock => self.stock.as_ref().is_some_and(Snapshot::fresh),
             Table::ComponentStock => self.component_stock.as_ref().is_some_and(Snapshot::fresh),
         }
@@ -889,6 +899,7 @@ impl Corporation {
             Rows::Expenses(snapshot) => self.tricount = Some(snapshot),
             Rows::Refinery(rows) => self.refinery = Some(Snapshot::new(rows)),
             Rows::Salvage(rows) => self.salvage = Some(Snapshot::new(rows)),
+            Rows::Reputations(rows) => self.reputations = Some(Snapshot::new(rows)),
             Rows::Stock(rows) => self.stock = Some(Snapshot::new(rows)),
             Rows::ComponentStock(rows) => self.component_stock = Some(Snapshot::new(rows)),
         }
@@ -923,6 +934,7 @@ impl<T> Snapshot<T> {
 
 #[derive(Clone, Copy)]
 enum Table {
+    Reputations,
     Members,
     Ships,
     Operations,
@@ -944,6 +956,7 @@ impl Table {
             Self::Expenses => "expenses",
             Self::Refinery => "refinery",
             Self::Salvage => "salvage",
+            Self::Reputations => "reputations",
             Self::Stock => "stock",
             Self::ComponentStock => component_stock_data::TABLE,
         }
@@ -977,6 +990,7 @@ impl Table {
                 Ok(Rows::Operations(operations))
             }
             Self::Participants => Ok(Rows::Participants(rows(self, value)?)),
+            Self::Reputations => Ok(Rows::Reputations(rows(self, value)?)),
             Self::Refinery => {
                 let mut jobs: Vec<RefineryJob> = rows(self, value)?;
                 sort_refinery(&mut jobs);
@@ -1028,6 +1042,7 @@ impl View {
             Self::Tricount => &[Table::Expenses, Table::Members],
             Self::Refinery => &[Table::Refinery],
             Self::Salvage => &[Table::Salvage, Table::Members],
+            Self::Reputations => &[Table::Reputations, Table::Members],
             Self::Stock => &[Table::Stock],
             Self::ComponentStock => &[Table::ComponentStock],
             Self::Hangar => &[
@@ -1050,6 +1065,7 @@ impl View {
 }
 
 enum Rows {
+    Reputations(Vec<crate::reputations::Profile>),
     Members(Vec<Member>),
     Ships(Vec<Ship>),
     Operations(Vec<Operation>),

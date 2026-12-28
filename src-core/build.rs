@@ -35,6 +35,7 @@ fn main() -> io::Result<()> {
     let mut english_commodities = BTreeSet::new();
     let mut bundled_commodities = BTreeSet::new();
     let mut fallback_entries = BTreeSet::new();
+    let mut reputation_labels = String::new();
 
     let mut line = Vec::with_capacity(512);
     for path in &paths {
@@ -84,6 +85,14 @@ fn main() -> io::Result<()> {
 
             let key_lower = key.to_ascii_lowercase();
             let base_lower = base_key.to_ascii_lowercase();
+            if is_english
+                && (base_lower.ends_with("_repui_name")
+                    || base_lower.starts_with("repscope_")
+                    || base_lower.starts_with("repstanding_"))
+                && value.len() <= 120
+            {
+                reputation_labels.push_str(&format!("{base_lower}={value}\n"));
+            }
             let kind = if base_lower == "hud_law_enteredjurisdiction" {
                 "pattern"
             } else if base_lower == "hints_actorstatusdownedenter" {
@@ -154,6 +163,7 @@ fn main() -> io::Result<()> {
     }
 
     let target = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR fourni par Cargo"));
+    fs::write(target.join("reputation.ini"), reputation_labels)?;
 
     // 1. Notification templates (~5 strings, plain static slice).
     let mut templates_rs = String::from("pub const NOTIFICATION_TEMPLATES: &[&str] = &[\n");

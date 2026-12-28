@@ -34,6 +34,7 @@ mod notifications;
 mod planning;
 mod refinery;
 mod refinery_data;
+mod reputations;
 mod salvage;
 mod salvage_data;
 mod ship_detail;
@@ -81,6 +82,7 @@ use crate::{
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum Page {
+    Reputations,
     Hangar,
     Dashboard,
     Members,
@@ -170,6 +172,7 @@ struct Shell {
     hangar_member: Option<String>,
     planning: Option<Entity<Planning>>,
     members_search: Entity<InputState>,
+    reputations: Option<Entity<reputations::Reputations>>,
     members_timer: Option<Task<()>>,
     catalog: Option<Entity<Catalog>>,
     moderation: Option<Entity<moderation::Moderation>>,
@@ -241,6 +244,7 @@ impl Shell {
             hangar_member: None,
             planning: None,
             members_search,
+            reputations: None,
             members_timer: None,
             catalog: None,
             moderation: None,
@@ -523,6 +527,8 @@ impl Shell {
                 )
                 .detach();
                 self.live_blueprints = Some(live);
+                self.reputations =
+                    Some(cx.new(|cx| reputations::Reputations::new(data.clone(), window, cx)));
                 self.catalog = Some(catalog);
                 self.planning = Some(cx.new(|cx| Planning::new(data.clone(), account.clone(), cx)));
                 self.fleet = Some(cx.new(|cx| Fleet::new(data.clone(), account, window, cx)));
@@ -656,6 +662,13 @@ impl Shell {
             let detection = session.blueprint_detection();
             let notif_settings = session.notifications().clone();
             let notif_accent = session.accent().color();
+            if let (Some(view), Some(member)) = (&self.reputations, session.member()) {
+                let endpoint = session.endpoint().to_owned();
+                let member = member.clone();
+                view.update(cx, |v, cx| {
+                    v.watch(api.clone(), endpoint, member, folder.clone(), cx)
+                });
+            }
             if let Some((client, _)) = &self.notifications {
                 client.update_preferences(notif_settings, notif_accent);
             }
@@ -685,6 +698,7 @@ impl Shell {
             self.moderation = None;
             self.members_timer = None;
             self.live_blueprints = None;
+            self.reputations = None;
             self.notifications = None;
             image_cache::clear(cx);
         }
@@ -712,14 +726,14 @@ impl Shell {
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
         self.page = page;
-        self.members_timer = (page == Page::Members).then(|| {
+        self.members_timer = matches!(page, Page::Members | Page::Reputations).then(|| {
             let executor = cx.background_executor().clone();
             cx.spawn(async move |shell, cx| {
                 loop {
                     executor.timer(std::time::Duration::from_secs(60)).await;
                     if shell
                         .update(cx, |this, cx| {
-                            if this.page == Page::Members
+                            if matches!(this.page, Page::Members | Page::Reputations)
                                 && let Some(data) = &this.corporation
                             {
                                 // Refresh age labels locally. Poll only on legacy servers or during outages.
@@ -823,6 +837,7 @@ impl Shell {
             let view = match page {
                 Page::Dashboard => Some(View::Dashboard),
                 Page::Members => Some(View::Members),
+                Page::Reputations => Some(View::Reputations),
                 Page::Fleet => Some(View::Fleet),
                 Page::Tricount => Some(View::Tricount),
                 Page::Refinery => Some(View::Refinery),
@@ -924,6 +939,14 @@ impl Shell {
             Page::Hangar => self.hangar(&member, width, cx),
             Page::Dashboard => self.dashboard(&display_name, cx).into_any_element(),
             Page::Members => self.members(cx).into_any_element(),
+            Page::Reputations => self.reputations.as_ref().map_or_else(
+                || {
+                    card()
+                        .child("Chargement des réputations…")
+                        .into_any_element()
+                },
+                |view| view.clone().into_any_element(),
+            ),
             Page::News => self.news.as_ref().map_or_else(
                 || {
                     card()

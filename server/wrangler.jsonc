@@ -1,6 +1,7 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "corpo-manager-api",
+  "triggers": { "crons": ["13 4 * * *"] },
   "main": "src/index.ts",
   "compatibility_date": "2026-01-01",
   "vars": {

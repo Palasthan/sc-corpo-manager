@@ -71,6 +71,8 @@ import {
   patchSalvageSession,
 } from "./domain/salvage";
 import { createShip, deleteShip, listShips, patchShip } from "./domain/ships";
+import { catalog, published } from "./domain/reputation-catalog";
+import { listReputations, syncReputations } from "./domain/reputations";
 import {
   deleteStockLot,
   depositStockMany,
@@ -108,6 +110,7 @@ type AppVariables = {
 };
 
 const BOOTSTRAP_RESOURCES = new Set([
+  "reputations",
   "members",
   "ships",
   "operations",
@@ -209,6 +212,7 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
     const report = importFromSheetSnapshot(c.get("db"), body, force);
     options.onDirectoryChange?.();
     invalidate([
+      "reputations",
       "ships",
       "operations",
       "participants",
@@ -301,6 +305,9 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
     const out: Record<string, unknown> = {};
     for (const name of names) {
       switch (name) {
+        case "reputations":
+          out.reputations = listReputations(db);
+          break;
         case "members":
           out.members = listMembers(db, c.req.query("presence") === "v2");
           break;
@@ -334,6 +341,17 @@ export function createCorpoApp(runner: SqlRunner, options: AppOptions = {}): Hon
       }
     }
     return c.json(out);
+  });
+
+  app.get("/v1/reputations", (c) => c.json(listReputations(c.get("db"))));
+  app.get("/v1/reputations/catalog/versions", (c) => c.json(published(c.get("db"))));
+  app.get("/v1/reputations/catalog/:version", (c) =>
+    c.json(catalog(c.get("db"), c.req.param("version"))));
+  app.post("/v1/reputations/sync", async (c) => {
+    const actor = c.get("member");
+    const changed = syncReputations(c.get("db"), actor.id, await readJsonObject(c));
+    if (changed) invalidate(["reputations"], actor.id);
+    return c.json({ changed, participant_counts: true });
   });
 
   // Members & Presence

@@ -62,7 +62,7 @@ fn renders_every_tab_with_an_authenticated_session() {
     let profile = json!({ "id": "pilot-1", "handle": "Ada", "display_name": "Ada" });
     let other = json!({ "id": "pilot-2", "handle": "Lin", "display_name": "Lin" });
     // Notification setup, dashboard and hangar requests run concurrently.
-    let (api, server) = fixture_by_path(8, Duration::from_secs(12), move |path| {
+    let (api, server) = fixture_by_path(10, Duration::from_secs(12), move |path| {
         let data = match path.split('?').next().unwrap() {
             "/v1/me" => profile.clone(),
             "/v1/notifications/types" => json!({"types":[]}),
@@ -71,13 +71,30 @@ fn renders_every_tab_with_an_authenticated_session() {
             }
             "/v1/bootstrap" => json!({
                 "members": [profile, other], "ships": [], "operations": [], "participants": [],
-                "expenses": [], "refinery": []
+                "expenses": [], "refinery": [], "reputations": []
             }),
             "/v1/blueprints" => json!([{
                 "name":"Surveyor", "category":"Radar", "count":1,
                 "holders":"OldName", "holder_ids":["pilot-1"]
             }]),
             "/v1/stock" | "/v1/salvage" => json!([]),
+            "/v1/reputations" => json!([{
+                "member_id":"pilot-1","updated_at":"2026-01-03T00:00:00.000Z",
+                "total":2,"counted":1,"unresolved":1,"approximate":0,"ignored":0,
+                "scores":[
+                    {"organization":"transport","name":"Transport","scope":"Hauling","guild":false,"points":350,
+                    "minimum":false,"uncertain":false,"at":"2026-01-03T00:00:00.000Z",
+                    "ranks":[{"name":"Trainee","min_reputation":0},{"name":"Rookie","min_reputation":200},
+                        {"name":"Junior","min_reputation":500},{"name":"Member","min_reputation":950}]},
+                    {"organization":"transport","name":"Transport","scope":"FactionReputation","guild":false,"points":300,
+                    "minimum":false,"uncertain":false,"at":"2026-01-03T00:00:00.000Z",
+                    "ranks":[{"name":"Applicant","min_reputation":0},{"name":"Contractor","min_reputation":300}]},
+                    {"organization":"transport","name":"Transport","scope":"Affinity","guild":false,"points":20,
+                    "minimum":false,"uncertain":false,"at":"2026-01-03T00:00:00.000Z","ranks":[]},
+                    {"organization":"example","name":"Example","scope":"Guild","guild":true,"points":null,
+                    "minimum":false,"uncertain":true,"at":"2026-01-03T00:00:00.000Z","ranks":[]}
+                ]
+            }]),
             _ => panic!("Unexpected request {path}"),
         };
         MockResponse::ok(data)
@@ -176,6 +193,20 @@ fn renders_every_tab_with_an_authenticated_session() {
                         })
                         .unwrap();
                     });
+                    for _ in 0..100 {
+                        if !cx.update(|cx| {
+                            shell
+                                .read(cx)
+                                .corporation
+                                .as_ref()
+                                .unwrap()
+                                .read(cx)
+                                .reading
+                        }) {
+                            break;
+                        }
+                        executor.timer(Duration::from_millis(50)).await;
+                    }
                 }
                 executor.timer(Duration::from_millis(250)).await;
                 cx.update(|cx| {
@@ -188,6 +219,7 @@ fn renders_every_tab_with_an_authenticated_session() {
                     );
                     assert!(data.tricount.is_some() && data.refinery.is_some());
                     assert!(data.stock.is_some() && data.salvage.is_some());
+                    assert!(data.reputations.is_some());
                     let catalog = shell.catalog.as_ref().unwrap().read(cx);
                     assert_eq!(
                         catalog.recipes_for("pilot-1", "Ada").unwrap(),
@@ -209,7 +241,12 @@ fn renders_every_tab_with_an_authenticated_session() {
     assert!(finished.load(Ordering::Relaxed));
     let calls = server.join().unwrap();
     assert_eq!(calls[0].path, "/v1/me");
-    for path in ["/v1/blueprints", "/v1/stock", "/v1/salvage"] {
+    for path in [
+        "/v1/blueprints",
+        "/v1/stock",
+        "/v1/salvage",
+        "/v1/reputations",
+    ] {
         assert!(calls.iter().any(|call| call.path == path));
     }
 }

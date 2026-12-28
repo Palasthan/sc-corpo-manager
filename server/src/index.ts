@@ -23,4 +23,11 @@ worker.notFound((c) =>
   c.json({ error: { code: "not_found", message: "Route introuvable." } }, 404)
 );
 
-export default worker;
+export default {
+  fetch: worker.fetch,
+  async scheduled(_event: ScheduledController, env: Env) {
+    const id = env.CORPO_DB.idFromName(env.CORPO_ID || "default");
+    const response = await env.CORPO_DB.get(id).fetch("https://internal/catalog-refresh", { method: "POST" });
+    if (!response.ok) throw new Error("Échec du rafraîchissement du catalogue");
+  },
+};

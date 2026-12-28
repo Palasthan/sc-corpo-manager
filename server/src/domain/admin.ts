@@ -113,6 +113,8 @@ export function exportDatabase(db: DbContext): Record<string, unknown> {
       stock_deposit_receipts: db.all("SELECT * FROM stock_deposit_receipts"),
       component_stock: db.all("SELECT * FROM component_stock"),
       salvage_sessions: db.all("SELECT * FROM salvage_sessions"),
+      reputation_events: db.all("SELECT * FROM reputation_events"),
+      member_reputations: db.all("SELECT * FROM member_reputations"),
       blueprints: db.all("SELECT * FROM blueprints"),
       blueprint_holders: db.all(
         `SELECT h.recipe_key, h.member_id, COALESCE(m.handle, h.holder_name) AS holder_name,
@@ -183,6 +185,8 @@ export function importFromSheetSnapshot(
         "expense_receipts",
         "refinery_jobs",
         "salvage_sessions",
+        "member_reputations",
+        "reputation_events",
         "member_presence_v2",
         "member_presence",
         "player_alert_receipts",

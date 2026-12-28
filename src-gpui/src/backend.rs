@@ -117,6 +117,7 @@ fn resource_path(table: &str) -> Result<&'static str, ApiError> {
         "refinery" => Ok("/v1/refinery"),
         "stock" => Ok("/v1/stock"),
         "salvage" => Ok("/v1/salvage"),
+        "reputations" => Ok("/v1/reputations"),
         "wishlist_bp" => Ok("/v1/blueprints/wishlist"),
         "component_stock" => Ok("/v1/component-stock"),
         _ => Err(ApiError::Backend(format!("Table inconnue : {table}."))),
@@ -727,7 +728,7 @@ impl Authenticated {
         Ok(url)
     }
 
-    fn request_json<T: DeserializeOwned>(
+    pub(crate) fn request_json<T: DeserializeOwned>(
         &self,
         method: Method,
         path: &str,

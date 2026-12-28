@@ -109,6 +109,7 @@ export type SyncResource =
   | "stock"
   | "component_stock"
   | "salvage"
+  | "reputations"
   | "blueprints"
   | "wishlist_bp";
 

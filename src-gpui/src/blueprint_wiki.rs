@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    sync::Arc,
+    sync::{Arc, LazyLock, Mutex},
     thread,
 };
 
@@ -57,8 +57,9 @@ impl Recipe {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Mission {
+    pub uuid: Option<Uuid>,
     pub title: String,
     pub scope: Option<String>,
     pub chance: Option<f64>,
@@ -66,6 +67,60 @@ pub(super) struct Mission {
     pub systems: Vec<String>,
     pub giver: Option<String>,
     pub cooldown_seconds: Option<u64>,
+    pub conditions: Option<Conditions>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Standing {
+    pub name: String,
+    pub points: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Requirement {
+    Unknown,
+    Unspecified,
+    Ranked {
+        min: Option<Standing>,
+        max: Option<Standing>,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Conditions {
+    pub faction_id: Option<Uuid>,
+    pub faction: Option<String>,
+    pub reputation_scope: Option<String>,
+    pub reputation: Requirement,
+    pub prerequisites: bool,
+    pub once: bool,
+    pub illegal: bool,
+    pub unshareable: bool,
+    pub unreleased: bool,
+}
+
+impl Requirement {
+    fn parse(row: &Value) -> Self {
+        let bound = |key: &str, label: &str| -> Option<Option<Standing>> {
+            let value = row.get(key)?;
+            if value.is_null() && row[label].is_null() {
+                return Some(None);
+            }
+            Some(Some(Standing {
+                name: string(&value["name"]).or_else(|| string(&row[label]))?,
+                points: value["min_reputation"].as_i64()?,
+            }))
+        };
+        match (
+            bound("min_standing", "min_standing_name"),
+            bound("max_standing", "max_standing_name"),
+        ) {
+            (Some(None), Some(None)) => Self::Unspecified,
+            (Some(Some(min)), Some(Some(max))) if min.points > max.points => Self::Unknown,
+            (Some(min), Some(max)) => Self::Ranked { min, max },
+            _ => Self::Unknown,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -181,17 +236,7 @@ pub(super) fn recipe(name: &str, recipe_id: Option<Uuid>) -> Result<Option<Recip
         available_by_default: data["is_available_by_default"].as_bool().unwrap_or(false),
         missions: rows(&data["unlocking_missions"])
             .iter()
-            .map(|mission| Mission {
-                title: string(&mission["title"])
-                    .or_else(|| string(&mission["debug_name"]))
-                    .unwrap_or_else(|| "Mission".into()),
-                scope: string(&mission["reward_scope"]),
-                chance: mission["chance"].as_f64(),
-                url: string(&mission["web_url"]).and_then(|url| wiki_link(&url)),
-                systems: Vec::new(),
-                giver: None,
-                cooldown_seconds: None,
-            })
+            .map(unlocking_mission)
             .collect(),
         ingredients,
         quality,
@@ -199,9 +244,84 @@ pub(super) fn recipe(name: &str, recipe_id: Option<Uuid>) -> Result<Option<Recip
     }))
 }
 
+fn unlocking_mission(mission: &Value) -> Mission {
+    Mission {
+        uuid: id(&mission["uuid"]).or_else(|| linked_id(&mission["web_url"], "/missions/")),
+        title: string(&mission["title"])
+            .or_else(|| string(&mission["debug_name"]))
+            .unwrap_or_else(|| "Mission".into()),
+        scope: string(&mission["reward_scope"]),
+        chance: mission["chance"].as_f64(),
+        url: string(&mission["web_url"]).and_then(|url| wiki_link(&url)),
+        ..Default::default()
+    }
+}
+
+#[derive(Clone)]
+struct MissionDetails {
+    systems: Vec<String>,
+    giver: Option<String>,
+    scope: Option<String>,
+    cooldown: Option<u64>,
+    conditions: Conditions,
+}
+
+impl MissionDetails {
+    fn parse(row: &Value) -> Self {
+        let giver = string(&row["mission_giver"]).or_else(|| string(&row["faction"]["name"]));
+        // The list can have null standings even when the detail has a requirement
+        // on a specific faction and reputation track.
+        let prerequisite = &row["reputation_prerequisite"];
+        let faction = string(&prerequisite["faction"]);
+        let faction_id = id(&prerequisite["faction_uuid"]);
+        let explicit = faction.is_some() || faction_id.is_some();
+        let conditions = Conditions {
+            faction_id: if explicit {
+                faction_id
+            } else {
+                id(&row["faction"]["uuid"])
+            },
+            faction: if explicit {
+                faction
+            } else {
+                string(&row["faction"]["name"]).or_else(|| giver.clone())
+            },
+            reputation_scope: string(&prerequisite["scope"]),
+            reputation: Requirement::parse(if prerequisite.is_null() {
+                row
+            } else {
+                prerequisite
+            }),
+            prerequisites: row["has_prerequisites"] == true
+                || !rows(&row["prerequisite_groups"]).is_empty(),
+            once: row["once_only"] == true,
+            illegal: row["illegal"] == true,
+            unshareable: row["shareable"] == false,
+            unreleased: row["released"] == false || row["not_for_release"] == true,
+        };
+        Self {
+            systems: rows(&row["star_systems"])
+                .iter()
+                .filter_map(string)
+                .collect(),
+            giver,
+            scope: string(&row["reward_scope"]).or_else(|| string(&row["mission_type"])),
+            cooldown: row["cooldown"]["personal_seconds"]
+                .as_u64()
+                .or_else(|| row["cooldown_seconds"].as_u64()),
+            conditions,
+        }
+    }
+}
+
+// Several blueprints share a contract. Keep only the fields used by the card,
+// for the lifetime of the client and only for a specific game version.
+type MissionCache = Mutex<HashMap<(Uuid, String), MissionDetails>>;
+
 pub(super) fn enrich_missions(name: &str, version: Option<&str>, missions: &mut [Mission]) {
+    static CACHE: LazyLock<MissionCache> = LazyLock::new(MissionCache::default);
     if let Ok(client) = wiki_client() {
-        fill_missions(name, version, missions, |url| get(&client, url));
+        fill_missions(name, version, missions, &CACHE, |url| get(&client, url));
     }
 }
 
@@ -209,16 +329,31 @@ fn fill_missions(
     name: &str,
     version: Option<&str>,
     missions: &mut [Mission],
+    cache: &MissionCache,
     mut request: impl FnMut(Url) -> Result<Value, String>,
 ) {
-    let mission_id = |mission: &Mission| {
-        Uuid::parse_str(mission.url.as_ref()?.path().strip_prefix("/missions/")?).ok()
-    };
-    let mut remaining: HashSet<_> = missions.iter().filter_map(mission_id).collect();
+    let mut remaining: HashSet<_> = missions.iter().filter_map(|m| m.uuid).collect();
     let mut details = HashMap::new();
+    if let Some(version) = version {
+        let cache = cache.lock().unwrap();
+        remaining.retain(|uuid| {
+            if let Some(detail) = cache.get(&(*uuid, version.to_owned())) {
+                details.insert(*uuid, detail.clone());
+                return false;
+            }
+            true
+        });
+    }
+    // For a single contract the detailed endpoint costs just one request too.
+    let mut missing = if remaining.len() == 1 {
+        std::mem::take(&mut remaining)
+    } else {
+        HashSet::new()
+    };
     let mut url = api_url("/api/missions");
     url.query_pairs_mut()
         .append_pair("filter[blueprint_name]", name)
+        .append_pair("filter[grouped]", "false")
         .append_pair("page[size]", "100");
     if let Some(version) = version {
         url.query_pairs_mut().append_pair("version", version);
@@ -241,26 +376,58 @@ fn fill_missions(
             if let Some(uuid) = id(&row["uuid"])
                 && remaining.remove(&uuid)
             {
-                details.insert(uuid, row.clone());
+                let info = MissionDetails::parse(row);
+                if !matches!(info.conditions.reputation, Requirement::Ranked { .. }) {
+                    missing.insert(uuid);
+                }
+                details.insert(uuid, info);
             }
         }
         if page >= last {
             break;
         }
     }
-    for mission in missions {
-        let Some(row) = mission_id(mission).and_then(|uuid| details.get(&uuid)) else {
+    for uuid in missing {
+        let mut url = api_url(&format!("/api/missions/{uuid}"));
+        if let Some(version) = version {
+            url.query_pairs_mut().append_pair("version", version);
+        }
+        let response = request(url).ok();
+        let Some(row) = response
+            .as_ref()
+            .map(|r| &r["data"])
+            .filter(|row| id(&row["uuid"]) == Some(uuid))
+        else {
+            if let Some(info) = details.get_mut(&uuid) {
+                info.conditions.reputation = Requirement::Unknown;
+            }
             continue;
         };
-        mission.systems = rows(&row["star_systems"])
-            .iter()
-            .filter_map(string)
-            .collect();
-        mission.giver = string(&row["mission_giver"]).or_else(|| string(&row["faction"]["name"]));
-        if mission.scope.is_none() {
-            mission.scope = string(&row["mission_type"]);
+        let mut info = MissionDetails::parse(row);
+        if let Some(summary) = details.get(&uuid) {
+            info.conditions.prerequisites |= summary.conditions.prerequisites;
         }
-        mission.cooldown_seconds = row["cooldown"]["personal_seconds"].as_u64();
+        if let Some(version) = version
+            && info.conditions.reputation != Requirement::Unknown
+        {
+            cache
+                .lock()
+                .unwrap()
+                .insert((uuid, version.to_owned()), info.clone());
+        }
+        details.insert(uuid, info);
+    }
+    for mission in missions {
+        let Some(info) = mission.uuid.and_then(|uuid| details.get(&uuid)) else {
+            continue;
+        };
+        mission.systems.clone_from(&info.systems);
+        mission.giver.clone_from(&info.giver);
+        mission.conditions = Some(info.conditions.clone());
+        if mission.scope.is_none() {
+            mission.scope.clone_from(&info.scope);
+        }
+        mission.cooldown_seconds = info.cooldown;
     }
 }
 
@@ -481,33 +648,188 @@ mod tests {
     #[test]
     fn adds_mission_metadata_by_uuid_across_pages_without_overwriting_blueprint_rewards() {
         let wanted = "d3375f81-dd66-491c-bb6c-7c3eb3915766";
-        let mut missions = [Mission {
-            title: "Entry Level Courier".into(),
-            scope: Some("Hauling".into()),
-            chance: Some(0.5),
-            url: Some(api_url(&format!("/missions/{wanted}"))),
-            systems: Vec::new(),
-            giver: None,
-            cooldown_seconds: None,
-        }];
-        fill_missions("Colossus", Some("test-LIVE"), &mut missions, |url| {
-            let query: HashMap<_, _> = url.query_pairs().collect();
-            assert_eq!(query["filter[blueprint_name]"], "Colossus");
-            assert_eq!(query["version"], "test-LIVE");
-            let row = if query["page[number]"] == "1" {
-                json!({"title": "Entry Level Courier", "uuid": Uuid::nil(), "mission_giver": "Other"})
-            } else {
-                json!({"uuid": wanted, "mission_giver": "FTL Courier", "mission_type": "Courier",
+        let mut missions = [
+            unlocking_mission(&json!({
+                "title": "Entry Level Courier", "reward_scope": "Hauling", "chance": 0.5,
+                "web_url": api_url(&format!("/missions/{wanted}")).as_str()
+            })),
+            unlocking_mission(&json!({"uuid": Uuid::nil()})),
+        ];
+        fill_missions(
+            "Colossus",
+            Some("test-LIVE"),
+            &mut missions,
+            &MissionCache::default(),
+            |url| {
+                let query: HashMap<_, _> = url.query_pairs().collect();
+                assert_eq!(query["filter[blueprint_name]"], "Colossus");
+                assert_eq!(query["filter[grouped]"], "false");
+                assert_eq!(query["version"], "test-LIVE");
+                let row = if query["page[number]"] == "1" {
+                    json!({"title": "Entry Level Courier", "uuid": Uuid::nil(), "mission_giver": "Other",
+                    "min_standing":{"name":"Applicant","min_reputation":0},"max_standing":null})
+                } else {
+                    json!({"uuid": wanted, "mission_giver": "FTL Courier", "mission_type": "Courier",
+                    "min_standing":{"name":"Jr. Contractor","min_reputation":350},
+                    "max_standing":{"name":"Contractor","min_reputation":750},
+                    "has_prerequisites":true, "once_only":true, "shareable":false,"released":false,
                     "star_systems": ["Nyx"], "cooldown": {"personal_seconds": 65, "abandoned_seconds": 1}})
-            };
-            Ok(json!({"data": [row], "meta": {"last_page": 2}}))
-        });
+                };
+                Ok(json!({"data": [row], "meta": {"last_page": 2}}))
+            },
+        );
         let mission = &missions[0];
         assert_eq!(mission.systems, ["Nyx"]);
         assert_eq!(mission.giver.as_deref(), Some("FTL Courier"));
         assert_eq!(mission.scope.as_deref(), Some("Hauling"));
         assert_eq!(mission.cooldown_seconds, Some(65));
         assert_eq!(mission.chance, Some(0.5));
+        let conditions = mission.conditions.as_ref().unwrap();
+        assert_eq!(conditions.faction.as_deref(), Some("FTL Courier"));
+        assert!(conditions.prerequisites && conditions.once);
+        assert!(conditions.unshareable && conditions.unreleased);
+        assert!(matches!(
+            &conditions.reputation,
+            Requirement::Ranked {
+                min: Some(Standing { points: 350, .. }),
+                max: Some(Standing { points: 750, .. })
+            }
+        ));
+    }
+
+    #[test]
+    fn js400_reads_the_nested_intersec_rank_and_reuses_it_for_other_blueprints() {
+        let uuid = Uuid::new_v4();
+        let faction = Uuid::new_v4();
+        let mission = unlocking_mission(&json!({
+            "title":"Tactical Strike Group Needed",
+            "web_url":api_url(&format!("/missions/{uuid}")).as_str(),
+            "reward_scope":"Assassination"
+        }));
+        let mut missions = [mission.clone()];
+        let cache = MissionCache::default();
+        let mut calls = 0;
+        fill_missions("JS-400", Some("test-LIVE"), &mut missions, &cache, |url| {
+            calls += 1;
+            assert_eq!(url.path(), format!("/api/missions/{uuid}"));
+            assert_eq!(url.query(), Some("version=test-LIVE"));
+            Ok(json!({"data":{
+                "uuid":uuid,"min_standing":null,"max_standing":null,
+                "faction":{"name":"Other","uuid":Uuid::nil()},
+                "prerequisite_groups":[{"required_count":1}],
+                "reputation_prerequisite":{
+                    "faction":"InterSec Defense Solutions","faction_uuid":faction,
+                    "scope":"FactionReputation",
+                    "min_standing":{"name":"Sr. Contractor","min_reputation":1650},
+                    "max_standing":{"name":"Elite Contractor","min_reputation":21150}
+                }
+            }}))
+        });
+        assert_eq!(calls, 1);
+        let c = missions[0].conditions.as_ref().unwrap();
+        assert!(c.prerequisites);
+        assert_eq!(c.faction_id, Some(faction));
+        assert_eq!(c.reputation_scope.as_deref(), Some("FactionReputation"));
+        let labels = Default::default();
+        let assessment = crate::reputations::access::Directory::new(&[], &[], &labels).assess(c);
+        assert_eq!(assessment.organization, "InterSec Defense Solutions");
+        assert_eq!(assessment.requirement, "Rang minimum · Sr. Contractor");
+        let mut shared = [mission.clone()];
+        fill_missions("JS-300", Some("test-LIVE"), &mut shared, &cache, |_| {
+            panic!("cache miss")
+        });
+        assert_eq!(shared[0].conditions, missions[0].conditions);
+        let mut other = [mission];
+        fill_missions("JS-500", Some("other-LIVE"), &mut other, &cache, |_| {
+            Err("offline".into())
+        });
+        assert!(other[0].conditions.is_none());
+    }
+
+    #[test]
+    fn only_missing_standings_need_a_detail_request_after_the_grouped_search() {
+        let first = Uuid::new_v4();
+        let second = Uuid::new_v4();
+        let mut missions =
+            [first, second, second].map(|uuid| unlocking_mission(&json!({"uuid":uuid})));
+        let mut calls = 0;
+        fill_missions(
+            "Test",
+            None,
+            &mut missions,
+            &MissionCache::default(),
+            |url| {
+                calls += 1;
+                if url.path() == "/api/missions" {
+                    return Ok(json!({"data":[
+                        {"uuid":first,"min_standing":{"name":"Applicant","min_reputation":0},"max_standing":null},
+                        {"uuid":second,"min_standing":null,"max_standing":null,"has_prerequisites":true}
+                    ]}));
+                }
+                assert_eq!(url.path(), format!("/api/missions/{second}"));
+                Ok(json!({"data":{"uuid":second,"reputation_prerequisite":{
+                    "faction":"InterSec Defense Solutions",
+                    "min_standing":{"name":"Sr. Contractor","min_reputation":1650},"max_standing":null
+                }}}))
+            },
+        );
+        assert_eq!(calls, 2);
+        let c = missions[1].conditions.as_ref().unwrap();
+        assert!(c.prerequisites);
+        assert!(matches!(
+            c.reputation,
+            Requirement::Ranked {
+                min: Some(Standing { points: 1650, .. }),
+                ..
+            }
+        ));
+        assert_eq!(missions[1].conditions, missions[2].conditions);
+    }
+
+    #[test]
+    fn missing_mission_details_cannot_be_confused_with_no_rank_listed() {
+        assert_eq!(Requirement::parse(&json!({})), Requirement::Unknown);
+        assert_eq!(
+            Requirement::parse(&json!({"min_standing":null,"max_standing":null})),
+            Requirement::Unspecified
+        );
+        assert_eq!(
+            Requirement::parse(&json!({"min_standing":{"name":"Applicant"},"max_standing":null})),
+            Requirement::Unknown
+        );
+        assert_eq!(
+            Requirement::parse(&json!({
+                "min_standing":{"name":"Contractor","min_reputation":750},
+                "max_standing":{"name":"Applicant","min_reputation":0}
+            })),
+            Requirement::Unknown
+        );
+        let uuid = Uuid::new_v4();
+        let mut missions = [unlocking_mission(&json!({"uuid":uuid,"title":"Contract"}))];
+        fill_missions(
+            "Example",
+            None,
+            &mut missions,
+            &MissionCache::default(),
+            |_| Err("offline".into()),
+        );
+        assert!(missions[0].conditions.is_none());
+        fill_missions(
+            "Example",
+            None,
+            &mut missions,
+            &MissionCache::default(),
+            |_| {
+                Ok(json!({"data":{
+                    "uuid":uuid,"faction":{"name":"Covalex"},"mission_giver":"Covalex Independent Contractors",
+                    "min_standing":null, "max_standing":null
+                }}))
+            },
+        );
+        assert_eq!(
+            missions[0].conditions.as_ref().unwrap().faction.as_deref(),
+            Some("Covalex")
+        );
     }
 
     #[test]

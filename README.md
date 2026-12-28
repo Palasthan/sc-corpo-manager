@@ -256,6 +256,13 @@ Le dock donne accès aux onglets principaux (ainsi qu’à **Modération** pour 
   Tu peux la désactiver dans **Paramètres → Notifications**. Elle fonctionne aussi avec la
   télémétrie active ou la détection des blueprints désactivée.
 - **Blueprints** présente le catalogue partagé et les recettes du Wiki.
+  Dans la fiche d’une recette, **Où obtenir le blueprint** affiche en premier les missions
+  pour lesquelles au moins un membre a le rang estimé requis. Les fiches regroupent les
+  variantes aux mêmes conditions et conservent leurs liens Wiki. Seul le rang minimum
+  est affiché. La sélection des membres tient aussi compte du rang maximum inclus lorsqu’il
+  existe. Un rang manquant ou ambigu reste inconnu. Les autres prérequis, dont les
+  missions préalables et les délais de reprise, sont à vérifier en jeu. Les missions
+  signalées comme non publiées par le Wiki apparaissent en dernier.
   À la première installation, indique le dossier `StarCitizen` ou `LIVE` si l’application ne le connaît pas déjà.
   Si la détection est activée, le client analyse automatiquement en arrière-plan `Game.log` et
   toutes les archives `.log` de `logbackups` dès que le dossier est validé.

@@ -146,7 +146,7 @@ fn placeholder(letters: String) -> Div {
         .child(letters)
 }
 
-pub(super) fn badge(catalogue_name: &str, display_name: &str) -> Div {
+pub(crate) fn badge(catalogue_name: &str, display_name: &str) -> Div {
     let frame = div()
         .size(px(42.))
         .flex_shrink_0()

@@ -47,6 +47,7 @@ pub struct Corporation {
     target: Option<View>,
     pub members: Option<Snapshot<Member>>,
     pub reputations: Option<Snapshot<crate::reputations::Profile>>,
+    pub reputation_labels: corpo_core::reputation::Labels,
     pub presence_link: crate::notifications::PresenceLink,
     pub presence_synced: bool,
     directory_revision: u64,
@@ -72,6 +73,7 @@ impl Corporation {
             target: None,
             members: None,
             reputations: None,
+            reputation_labels: Default::default(),
             presence_link: Default::default(),
             presence_synced: false,
             directory_revision: 0,
@@ -1037,12 +1039,11 @@ impl View {
     fn tables(self) -> &'static [Table] {
         match self {
             Self::Members => &[Table::Members],
-            Self::Blueprints => &[Table::Members],
+            Self::Blueprints | Self::Reputations => &[Table::Reputations, Table::Members],
             Self::Fleet => &[Table::Ships, Table::Members],
             Self::Tricount => &[Table::Expenses, Table::Members],
             Self::Refinery => &[Table::Refinery],
             Self::Salvage => &[Table::Salvage, Table::Members],
-            Self::Reputations => &[Table::Reputations, Table::Members],
             Self::Stock => &[Table::Stock],
             Self::ComponentStock => &[Table::ComponentStock],
             Self::Hangar => &[

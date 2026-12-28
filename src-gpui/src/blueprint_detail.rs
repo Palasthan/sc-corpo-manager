@@ -15,12 +15,14 @@ use reqwest::Url;
 use uuid::Uuid;
 
 mod best;
+mod missions;
 use best::Plan;
 
 use crate::{
     backend::Authenticated,
     blueprint_quality::{Effect, Group, Modifier},
     blueprint_wiki::{self, Ingredient, Location, Recipe},
+    corporation::Corporation,
     dashboard::{data_error, muted},
     stock_data::StockLot,
     theme::{card, heading},
@@ -28,6 +30,7 @@ use crate::{
 
 pub(super) fn open(
     api: Arc<Authenticated>,
+    corporation: WeakEntity<Corporation>,
     name: &str,
     id: Option<Uuid>,
     holders: &str,
@@ -37,6 +40,10 @@ pub(super) fn open(
     let title = name.to_owned();
     let name = name.to_owned();
     let detail = cx.new(|cx| {
+        if let Some(data) = corporation.upgrade() {
+            cx.observe(&data, |_: &mut Detail, _, cx| cx.notify())
+                .detach();
+        }
         let request = cx.background_spawn(async move { blueprint_wiki::recipe(&name, id) });
         cx.spawn(async move |view: WeakEntity<Detail>, cx| {
             let result = request.await;
@@ -78,6 +85,7 @@ pub(super) fn open(
         .detach();
         Detail {
             api: Some(api),
+            corporation: Some(corporation),
             holders: holders.to_owned(),
             ..Detail::default()
         }
@@ -106,6 +114,8 @@ pub(super) fn open(
 #[derive(Default)]
 struct Detail {
     api: Option<Arc<Authenticated>>,
+    corporation: Option<WeakEntity<Corporation>>,
+    expanded_missions: HashSet<usize>,
     loading_stock: bool,
     stock_error: Option<String>,
     plan: Option<Plan>,
@@ -259,6 +269,19 @@ impl Detail {
                         .justify_between()
                         .gap_2()
                         .child(heading(title))
+                        .when_some(
+                            recipe.filter(|r| !r.available_by_default && !r.missions.is_empty()),
+                            |row, recipe| {
+                                row.child(
+                                    muted(format!(
+                                        "{} mission{}",
+                                        recipe.missions.len(),
+                                        if recipe.missions.len() == 1 { "" } else { "s" }
+                                    ))
+                                    .text_sm(),
+                                )
+                            },
+                        )
                         .child(Icon::new(chevron).size(px(16.)).flex_shrink_0()),
                 )
                 .on_click(cx.listener(|detail, _, _, cx| {
@@ -288,43 +311,7 @@ impl Detail {
         if recipe.missions.is_empty() {
             return panel.child(muted("Aucune mission de déblocage répertoriée."));
         }
-        panel.children(recipe.missions.iter().enumerate().map(|(index, mission)| {
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .min_w_0()
-                        .child(mission.title.clone())
-                        .when_some(mission_metadata(mission), |row, text| {
-                            row.child(muted(text).text_sm())
-                        })
-                        .when(self.mission_details_loading, |row| {
-                            row.child(
-                                div()
-                                    .id(("blueprint-mission-loading", index))
-                                    .role(Role::Status)
-                                    .aria_label("Chargement des détails de la mission")
-                                    .child(skeleton(144., 12.)),
-                            )
-                        })
-                        .when_some(
-                            mission.chance.filter(|chance| *chance < 1.0),
-                            |row, chance| {
-                                row.child(
-                                    muted(format!("{:.0} % de chance", chance * 100.0)).text_sm(),
-                                )
-                            },
-                        ),
-                )
-                .when_some(mission.url.clone(), |row, url| {
-                    row.child(wiki_link(("blueprint-mission-wiki", index), "Wiki", url))
-                })
-        }))
+        self.mission_list(panel, &recipe.missions, cx)
     }
 
     fn qualities(&self, cx: &App) -> Vec<u16> {
@@ -786,8 +773,18 @@ fn mission_metadata(mission: &blueprint_wiki::Mission) -> Option<String> {
     if !mission.systems.is_empty() {
         parts.push(mission.systems.join(", "));
     }
-    parts.extend(mission.giver.iter().chain(mission.scope.iter()).cloned());
-    if let Some(seconds) = mission.cooldown_seconds {
+    if let Some(giver) = &mission.giver
+        && !giver.starts_with("~mission(")
+        && !mission
+            .conditions
+            .as_ref()
+            .and_then(|c| c.faction.as_ref())
+            .is_some_and(|f| f.eq_ignore_ascii_case(giver))
+    {
+        parts.push(giver.clone());
+    }
+    parts.extend(mission.scope.iter().cloned());
+    if let Some(seconds) = mission.cooldown_seconds.filter(|s| *s > 0) {
         let duration = [
             (seconds / 3600, "h"),
             ((seconds / 60) % 60, "min"),
@@ -798,16 +795,9 @@ fn mission_metadata(mission: &blueprint_wiki::Mission) -> Option<String> {
         .map(|(value, unit)| format!("{value} {unit}"))
         .collect::<Vec<_>>()
         .join(" ");
-        parts.push(format!(
-            "Cooldown : {}",
-            if duration.is_empty() {
-                "0 s"
-            } else {
-                &duration
-            }
-        ));
+        parts.push(format!("Délai de reprise · {duration}"));
     }
-    (!parts.is_empty()).then(|| parts.join(" - "))
+    (!parts.is_empty()).then(|| parts.join(" · "))
 }
 
 fn mining_location(location: &Location) -> Div {
@@ -1138,10 +1128,10 @@ mod tests {
     }
 }
 
-fn wiki_link(id: impl Into<ElementId>, label: &'static str, url: Url) -> Button {
+fn wiki_link(id: impl Into<ElementId>, label: impl Into<SharedString>, url: Url) -> Button {
     Button::new(id)
         .ghost()
-        .label(label)
+        .label(label.into())
         .on_click(move |_, _, cx| cx.open_url(url.as_str()))
 }
 

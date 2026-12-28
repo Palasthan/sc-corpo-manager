@@ -271,6 +271,7 @@ impl Wishlist {
         action_row(
             detail_row(
                 self.api.clone(),
+                self.corporation.clone(),
                 SharedString::from(format!("blueprint-wish-{}", wish.id)),
                 columns(
                     wish.name.clone(),

@@ -137,6 +137,7 @@ fn wiki_category(row: &blueprint_wiki::Entry) -> &str {
 
 pub struct Catalog {
     api: Arc<Authenticated>,
+    corporation: WeakEntity<Corporation>,
     account: WeakEntity<Connection>,
     import: Entity<BlueprintImport>,
     tab: Tab,
@@ -217,6 +218,7 @@ impl Catalog {
         let wishlist_subscription = cx.observe(&wishlist, |_, _, cx| cx.notify());
         Self {
             api,
+            corporation: corporation.downgrade(),
             account,
             import,
             tab: Tab::Corporation,
@@ -671,6 +673,7 @@ impl Catalog {
                                         let row = &catalog.rows[index];
                                         detail_row(
                                             catalog.api.clone(),
+                                            catalog.corporation.clone(),
                                             ("blueprint-corpo", index),
                                             row_columns([
                                                 row.category.clone(),
@@ -808,6 +811,7 @@ impl Catalog {
                                             action_row(
                                                 detail_row(
                                                     catalog.api.clone(),
+                                                    catalog.corporation.clone(),
                                                     ("blueprint-wiki", index),
                                                     wiki_columns([
                                                         name,
@@ -922,6 +926,7 @@ impl Render for Catalog {
 
 pub(super) fn detail_row(
     api: Arc<Authenticated>,
+    corporation: WeakEntity<Corporation>,
     key: impl Into<ElementId>,
     columns: Div,
     name: String,
@@ -937,7 +942,15 @@ pub(super) fn detail_row(
             .accessibility_label(format!("Voir le blueprint · {name}"))
             .child(columns)
             .on_click(move |_, window, cx| {
-                blueprint_detail::open(api.clone(), &name, id, &holders, window, cx)
+                blueprint_detail::open(
+                    api.clone(),
+                    corporation.clone(),
+                    &name,
+                    id,
+                    &holders,
+                    window,
+                    cx,
+                )
             }),
     )
 }

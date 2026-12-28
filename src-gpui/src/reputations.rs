@@ -13,7 +13,8 @@ use gpui_kit::{
 };
 use serde::Deserialize;
 use std::{collections::HashMap, sync::Arc};
-mod logos;
+pub(crate) mod access;
+pub(crate) mod logos;
 mod sync;
 
 #[derive(Deserialize)]
@@ -174,7 +175,6 @@ pub struct Reputations {
     org_filter: Entity<InputState>,
     selected: String,
     owner: String,
-    labels: Labels,
     status: String,
     folder: Option<String>,
     task: Option<Task<()>>,
@@ -206,7 +206,6 @@ impl Reputations {
             folder: None,
             task: None,
             updates: None,
-            labels: Labels::default(),
             status: "Dossier de jeu non configuré".into(),
         }
     }
@@ -227,7 +226,10 @@ impl Reputations {
         self.folder = folder.clone();
         self.task = None;
         self.updates = None;
-        self.labels = Labels::default();
+        self.data.update(cx, |data, cx| {
+            data.reputation_labels = Labels::default();
+            cx.notify();
+        });
         self.status = "Dossier de jeu non configuré".into();
         cx.notify();
         let Some(folder) = folder else { return };
@@ -239,7 +241,10 @@ impl Reputations {
                     .update(cx, |this, cx| {
                         match update {
                             sync::Update::Status(s) => this.status = s,
-                            sync::Update::Labels(labels) => this.labels = labels,
+                            sync::Update::Labels(labels) => this.data.update(cx, |data, cx| {
+                                data.reputation_labels = labels;
+                                cx.notify();
+                            }),
                             sync::Update::Changed => this
                                 .data
                                 .update(cx, |d, cx| d.invalidate(&["reputations".into()], cx)),
@@ -268,7 +273,7 @@ impl Reputations {
         }));
     }
 
-    fn organization(&self, org: Organization<'_>) -> Div {
+    fn organization(labels: &Labels, org: Organization<'_>) -> Div {
         let mut header = div()
             .flex()
             .items_center()
@@ -284,20 +289,20 @@ impl Reputations {
             );
         let multiple = org.scores.len() > 1;
         if !multiple {
-            header = header.child(self.scope(org.scores[0]));
+            header = header.child(Self::scope(labels, org.scores[0]));
         }
         let mut panel = card().p_3().gap_2().child(header);
         for (index, score) in org.scores.into_iter().enumerate() {
             if index > 0 {
                 panel = panel.child(div().h(px(1.)).bg(rgb(TABLE_HEAD)));
             }
-            panel = panel.child(self.score(score, multiple));
+            panel = panel.child(Self::score(labels, score, multiple));
         }
         panel
     }
 
-    fn scope(&self, s: &Score) -> Div {
-        let scope = match self.labels.display(&s.scope, &s.scope) {
+    fn scope(labels: &Labels, s: &Score) -> Div {
+        let scope = match labels.display(&s.scope, &s.scope) {
             "Guild" => "Guilde",
             "FactionReputation" => "Faction",
             "BountyHunter_BountyHuntersGuild" => "Chasse à la prime",
@@ -306,18 +311,15 @@ impl Reputations {
         muted(scope.to_owned())
     }
 
-    fn score(&self, s: &Score, show_scope: bool) -> Div {
+    fn score(labels: &Labels, s: &Score, show_scope: bool) -> Div {
         let mut row = div().flex().flex_col().gap_2();
         if show_scope {
-            row = row.child(self.scope(s));
+            row = row.child(Self::scope(labels, s));
         }
         if let Some(points) = s.points {
             let (rank, next) = position(points, &s.ranks);
             let label = rank
-                .map(|r| {
-                    self.labels
-                        .localized(&r.name, &s.scope, r.name_key.as_deref())
-                })
+                .map(|r| labels.localized(&r.name, &s.scope, r.name_key.as_deref()))
                 .unwrap_or("Rang inconnu");
             let kind = if s.minimum {
                 "Minimum connu"
@@ -347,8 +349,7 @@ impl Reputations {
                 row = row.child(muted(format!(
                     "{} % vers {} · {} REP restantes",
                     (fraction * 100.).floor() as i32,
-                    self.labels
-                        .localized(&target.name, &s.scope, target.name_key.as_deref()),
+                    labels.localized(&target.name, &s.scope, target.name_key.as_deref()),
                     target.min_reputation - points,
                 )));
             }
@@ -440,7 +441,8 @@ impl Render for Reputations {
                 "Les réputations sont estimées à partir des missions trouvées dans les journaux du jeu. Cette estimation peut être imprécise.",
             ));
             for guild in [true, false] {
-                let groups = organizations(&p.scores, &self.labels, guild, &query);
+                let labels = &data.reputation_labels;
+                let groups = organizations(&p.scores, labels, guild, &query);
                 let mut group = div().flex().flex_col().gap_2().mt_4().child(
                     div()
                         .text_color(rgb(0x51d4ca))
@@ -458,8 +460,13 @@ impl Render for Reputations {
                         "Aucun résultat"
                     }));
                 }
-                details = details
-                    .child(group.children(groups.into_iter().map(|org| self.organization(org))));
+                details = details.child(
+                    group.children(
+                        groups
+                            .into_iter()
+                            .map(|org| Self::organization(labels, org)),
+                    ),
+                );
             }
         } else {
             details = details.child(muted(if data.reading {

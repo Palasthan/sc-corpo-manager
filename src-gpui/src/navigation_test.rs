@@ -62,7 +62,8 @@ fn renders_every_tab_with_an_authenticated_session() {
     let profile = json!({ "id": "pilot-1", "handle": "Ada", "display_name": "Ada" });
     let other = json!({ "id": "pilot-2", "handle": "Lin", "display_name": "Lin" });
     // Notification setup, dashboard and hangar requests run concurrently.
-    let (api, server) = fixture_by_path(10, Duration::from_secs(12), move |path| {
+    let mut profile_reads = 0;
+    let (api, server) = fixture_by_path(11, Duration::from_secs(12), move |path| {
         let data = match path.split('?').next().unwrap() {
             "/v1/me" => profile.clone(),
             "/v1/notifications/types" => json!({"types":[]}),
@@ -78,6 +79,10 @@ fn renders_every_tab_with_an_authenticated_session() {
                 "holders":"OldName", "holder_ids":["pilot-1"]
             }]),
             "/v1/stock" | "/v1/salvage" => json!([]),
+            "/v1/reputations" if profile_reads == 0 => {
+                profile_reads += 1;
+                json!([])
+            }
             "/v1/reputations" => json!([{
                 "member_id":"pilot-1","updated_at":"2026-01-03T00:00:00.000Z",
                 "total":2,"counted":1,"unresolved":1,"approximate":0,"ignored":0,
@@ -158,6 +163,30 @@ fn renders_every_tab_with_an_authenticated_session() {
                     })
                     .unwrap();
                 });
+                // Simulate a missed invalidation while the member directory is live.
+                for _ in 0..100 {
+                    if cx.update(|cx| {
+                        shell
+                            .read(cx)
+                            .corporation
+                            .as_ref()
+                            .unwrap()
+                            .read(cx)
+                            .reputations
+                            .is_some()
+                    }) {
+                        break;
+                    }
+                    executor.timer(Duration::from_millis(50)).await;
+                }
+                cx.update(|cx| {
+                    let data = shell.read(cx).corporation.as_ref().unwrap().clone();
+                    data.update(cx, |data, cx| {
+                        assert!(data.reputations.as_ref().unwrap().rows.is_empty());
+                        data.presence_synced = true;
+                        data.refresh_directory(cx);
+                    });
+                });
                 let pages = Page::dock_entries().map(|(page, _, _)| page).chain([
                     Page::Dashboard,
                     Page::Fleet,
@@ -219,7 +248,7 @@ fn renders_every_tab_with_an_authenticated_session() {
                     );
                     assert!(data.tricount.is_some() && data.refinery.is_some());
                     assert!(data.stock.is_some() && data.salvage.is_some());
-                    assert!(data.reputations.is_some());
+                    assert_eq!(data.reputations.as_ref().unwrap().rows.len(), 1);
                     let catalog = shell.catalog.as_ref().unwrap().read(cx);
                     assert_eq!(
                         catalog.recipes_for("pilot-1", "Ada").unwrap(),

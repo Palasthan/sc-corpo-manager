@@ -103,6 +103,125 @@ fn replays_legacy_cursors_once_and_counts_a_received_owner_until_departure() {
 }
 const DEF: &str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
 const HEADER: &str = "BackupNameAttachment=\" Build(1234)\"\n<time> Branch: sc-alpha-5.0.0\n";
+fn login(name: &str) -> String {
+    format!(
+        "<time> [Notice] <AccountLoginCharacterStatus_Character> Character: createdAt 1 - name {name} - state STATE_CURRENT\n"
+    )
+}
+
+#[test]
+fn recovers_an_empty_legacy_index_from_the_only_local_character() {
+    let root = tempfile::tempdir().unwrap();
+    let log = root.path().join("Game.log");
+    let path = root.path().join("cache.json");
+    fs::write(
+        &log,
+        format!(
+            "{HEADER}{}{}{}",
+            login("Ada"),
+            end(ID, "ADA", "Complete"),
+            end(DEF, "Lin", "Complete")
+        ),
+    )
+    .unwrap();
+    let mut h = History::default();
+    h.scan(root.path(), "Other", |_, _| true).unwrap();
+    let mut legacy = serde_json::to_value(&h).unwrap();
+    for key in [
+        "indexed_characters",
+        "characters",
+        "inferred",
+        "saw_mission",
+    ] {
+        legacy.as_object_mut().unwrap().remove(key);
+    }
+    legacy["events"] = serde_json::json!({});
+    legacy["pending"] = serde_json::json!([]);
+    storage::write_json(&path, &legacy).unwrap();
+    let mut h = History::load(&path).unwrap();
+    h.scan(root.path(), "Other", |_, _| true).unwrap();
+    assert!(h.using_character());
+    assert_eq!(h.pending().len(), 1);
+    assert_eq!(h.pending()[0].mission, ID);
+    h.acknowledge(&h.pending());
+    h.save(&path).unwrap();
+    let mut h = History::load(&path).unwrap();
+    h.scan(root.path(), "Other", |_, _| true).unwrap();
+    assert!(h.pending().is_empty());
+    File::options()
+        .append(true)
+        .open(&log)
+        .unwrap()
+        .write_all(end(DEF, "Ada", "Complete").as_bytes())
+        .unwrap();
+    h.scan(root.path(), "Other", |_, _| true).unwrap();
+    assert_eq!(h.pending()[0].mission, DEF);
+}
+
+#[test]
+fn waits_for_all_files_and_blocks_ambiguous_fallback_but_keeps_exact_handle() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("logbackups");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("a.log"),
+        format!("{HEADER}{}{}", login("Ada"), end(ID, "Ada", "Complete")),
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("Game.log"),
+        format!("{HEADER}{}{}", login("Lin"), end(DEF, "Lin", "Complete")),
+    )
+    .unwrap();
+    let mut h = History::default();
+    h.scan(root.path(), "Unrelated", |_, _| true).unwrap();
+    assert!(h.ambiguous_character());
+    assert!(h.pending().is_empty());
+    let mut direct = History::default();
+    direct.scan(root.path(), "Lin", |_, _| true).unwrap();
+    assert!(!direct.ambiguous_character());
+    assert_eq!(direct.pending().len(), 1);
+    assert_eq!(direct.pending()[0].mission, DEF);
+}
+
+#[test]
+fn another_login_blocks_retry_of_an_inferred_mission() {
+    let root = tempfile::tempdir().unwrap();
+    let log = root.path().join("Game.log");
+    fs::write(
+        &log,
+        format!("{HEADER}{}{}", login("Ada"), end(ID, "Ada", "Complete")),
+    )
+    .unwrap();
+    let mut h = History::default();
+    h.scan(root.path(), "Lin", |_, _| true).unwrap();
+    assert_eq!(h.pending().len(), 1);
+    File::options()
+        .append(true)
+        .open(&log)
+        .unwrap()
+        .write_all(format!("{}{}", login("Lin"), end(DEF, "Lin", "Complete")).as_bytes())
+        .unwrap();
+    h.scan(root.path(), "Lin", |_, _| true).unwrap();
+    h.requeue();
+    assert_eq!(h.pending().len(), 1);
+    assert_eq!(h.pending()[0].mission, DEF);
+}
+
+#[test]
+fn a_player_name_alone_does_not_identify_the_scanner() {
+    let root = tempfile::tempdir().unwrap();
+    fs::write(
+        root.path().join("Game.log"),
+        format!("{HEADER}{}", end(ID, "Ada", "Complete")),
+    )
+    .unwrap();
+    let mut h = History::default();
+    h.scan(root.path(), "Other", |_, _| true).unwrap();
+    assert!(h.saw_mission());
+    assert!(h.pending().is_empty());
+}
+
 fn end(id: &str, player: &str, result: &str) -> String {
     format!(
         "<2026-01-01T10:00:00.000Z> [Notice] <EndMission> Ending mission for player. MissionId[{id}] Player[{player}] PlayerId[1] CompletionType[{result}] Reason[Mission Ended]\n"

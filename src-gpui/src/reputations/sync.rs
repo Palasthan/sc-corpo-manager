@@ -73,6 +73,7 @@ pub(super) struct Worker {
     catalogs: HashMap<String, Catalog>,
     last_check: Option<Instant>,
     seen: HashSet<String>,
+    sent_this_session: bool,
 }
 
 impl Worker {
@@ -95,6 +96,7 @@ impl Worker {
             catalogs: HashMap::new(),
             last_check: None,
             seen: HashSet::new(),
+            sent_this_session: false,
         }
     }
 
@@ -184,21 +186,21 @@ impl Worker {
         totals
     }
 
-    pub fn tick(&mut self) {
-        if let Err(message) = self.run() {
+    pub fn tick(&mut self, missing: bool) {
+        if let Err(message) = self.run(missing) {
             let _ = self.updates.try_send(Update::Status(message.into()));
         }
     }
 
-    fn run(&mut self) -> Result<(), &'static str> {
+    fn run(&mut self, missing: bool) -> Result<(), &'static str> {
         let disk = "Index local inaccessible · nouvelle tentative automatique";
         let root = Preferences::directory()
             .map_err(|_| disk)?
             .join("reputations");
-        self.run_at(&root)
+        self.run_at(&root, missing)
     }
 
-    fn run_at(&mut self, root: &Path) -> Result<(), &'static str> {
+    fn run_at(&mut self, root: &Path, missing: bool) -> Result<(), &'static str> {
         let disk = "Index local inaccessible · nouvelle tentative automatique";
         let index = root.join(format!("history-{}.json", self.scope));
         if self.labels.refresh(&self.folder) {
@@ -218,7 +220,17 @@ impl Worker {
             }
             !tx.is_closed()
         });
+        // A successful directory read can reveal a missing profile even though
+        // an older session had acknowledgements. Replay only this account.
+        if missing && !self.sent_this_session && h.mission_count() > 0 && !h.ambiguous_character() {
+            h.requeue();
+        }
         h.save(&index).map_err(|_| disk)?;
+        if h.ambiguous_character() {
+            return Err(
+                "Plusieurs personnages détectés · aucune attribution automatique sans correspondance du pseudo",
+            );
+        }
         let pending = h.pending();
         for e in &pending {
             let family = e.version.split('.').take(2).collect::<Vec<_>>().join(".") + ".";
@@ -252,14 +264,29 @@ impl Worker {
                 return Err("Serveur à mettre à jour · parts de mission conservées sur le poste");
             }
             h.acknowledge(batch);
+            self.sent_this_session = true;
             h.save(&index).map_err(|_| disk)?;
             let _ = tx.try_send(Update::Changed);
         }
         let status = match errors {
             Err(_) => "Dossier de jeu inaccessible".to_owned(),
             Ok(n) if n > 0 => format!("{n} journaux illisibles · reprise automatique"),
+            _ if h.mission_count() == 0 && h.saw_mission() => {
+                "Aucune mission reconnue pour ton pseudo ou ton personnage local".into()
+            }
+            _ if h.mission_count() == 0 => {
+                "Aucune fin de mission trouvée dans les journaux LIVE".into()
+            }
             _ if !cached => "Catalogue local indisponible · calcul serveur conservé".into(),
-            _ => "Surveillance active".into(),
+            _ => format!(
+                "Missions synchronisées · {} · {}",
+                h.mission_count(),
+                if h.using_character() {
+                    "personnage local identifié"
+                } else {
+                    "surveillance active"
+                }
+            ),
         };
         let _ = tx.try_send(Update::Status(status));
         Ok(())
@@ -300,6 +327,49 @@ mod tests {
     }
 
     #[test]
+    fn missing_server_profile_replays_only_the_scanners_own_history_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "aaaaaaaa-2222-3333-4444-555555555555";
+        let log = format!(
+            "Build(123)\nBranch: sc-alpha-5.0.0\n<time> <AccountLoginCharacterStatus_Character> Character: createdAt 1 - name LocalPilot - state STATE_CURRENT\n<2026-01-03T00:00:00.000Z> <EndMission> MissionId[{id}] Player[LocalPilot] PlayerId[1] CompletionType[Complete]\n"
+        );
+        std::fs::write(dir.path().join("Game.log"), log).unwrap();
+        let (tx, _rx) = async_channel::unbounded();
+        let open = |api| {
+            Worker::new(
+                Arc::new(api),
+                "fixture".into(),
+                serde_json::from_value(json!({"id":"pilot-1","handle":"Ada","display_name":"Ada"}))
+                    .unwrap(),
+                dir.path().to_str().unwrap().into(),
+                tx.clone(),
+            )
+        };
+        let (api, server) = fixture(vec![
+            json!([]),
+            json!({"changed":true,"participant_counts":true}),
+        ]);
+        let mut worker = open(api);
+        worker.run_at(dir.path(), false).unwrap();
+        let sent = server.join().unwrap();
+        assert_eq!(sent[1].body["events"][0]["mission"], id);
+        assert!(!sent[1].body.to_string().contains("LocalPilot"));
+        assert!(sent[1].body.get("member_id").is_none());
+        drop(worker);
+        let (api, server) = fixture(vec![
+            json!([]),
+            json!({"changed":true,"participant_counts":true}),
+        ]);
+        let mut restarted = open(api);
+        restarted.run_at(dir.path(), false).unwrap();
+        assert!(!restarted.sent_this_session);
+        restarted.run_at(dir.path(), true).unwrap();
+        restarted.run_at(dir.path(), true).unwrap();
+        let replay = server.join().unwrap();
+        assert_eq!(replay[1].body, sent[1].body);
+    }
+
+    #[test]
     fn one_catalog_per_version_and_durable_retry_after_restart() {
         let dir = tempfile::tempdir().unwrap();
         let version = "5.0.0-LIVE.123";
@@ -331,7 +401,7 @@ mod tests {
             MockResponse::empty(503),
         ]);
         let mut worker = open(api);
-        assert!(worker.run_at(dir.path()).is_err());
+        assert!(worker.run_at(dir.path(), false).is_err());
         let calls = server.join().unwrap();
         assert_eq!(calls[2].body["events"].as_array().unwrap().len(), 200);
         assert_eq!(
@@ -345,7 +415,7 @@ mod tests {
         drop(worker);
         let (api, server) = fixture(vec![editions, json!({"changed":false})]);
         let mut worker = open(api);
-        assert!(worker.run_at(dir.path()).is_err());
+        assert!(worker.run_at(dir.path(), false).is_err());
         server.join().unwrap();
         drop(worker);
         let (api, server) = fixture(vec![
@@ -353,8 +423,8 @@ mod tests {
             json!({"changed":false,"participant_counts":true}),
         ]);
         let mut worker = open(api);
-        worker.run_at(dir.path()).unwrap();
-        worker.run_at(dir.path()).unwrap();
+        worker.run_at(dir.path(), false).unwrap();
+        worker.run_at(dir.path(), false).unwrap();
         let retry = server.join().unwrap();
         assert_eq!(retry[0].path, "/v1/reputations/catalog/versions");
         assert_eq!(retry[1].path, "/v1/reputations/sync");

@@ -34,6 +34,8 @@ struct Cursor {
     fingerprint: u64,
     build: String,
     branch: String,
+    #[serde(default)]
+    character: Option<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -45,6 +47,18 @@ pub struct History {
     rosters: HashMap<String, Roster>,
     #[serde(default)]
     indexed_participants: bool,
+    #[serde(default)]
+    indexed_characters: bool,
+    // Login names stay in the local index. EndMission also mentions other
+    // players, so it is never used to discover a character.
+    #[serde(default)]
+    characters: HashSet<String>,
+    #[serde(default)]
+    inferred: HashSet<String>,
+    #[serde(default)]
+    saw_mission: bool,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    candidates: HashMap<String, Event>,
     events: HashMap<String, Event>,
     pending: HashSet<String>,
     #[serde(skip)]
@@ -81,6 +95,31 @@ fn fingerprint(file: &mut File, offset: u64) -> io::Result<u64> {
 }
 
 impl History {
+    pub fn mission_count(&self) -> usize {
+        if self.characters.len() > 1 {
+            self.events.len().saturating_sub(self.inferred.len())
+        } else {
+            self.events.len()
+        }
+    }
+
+    pub fn using_character(&self) -> bool {
+        !self.inferred.is_empty() && self.inferred.len() == self.events.len()
+    }
+
+    pub fn ambiguous_character(&self) -> bool {
+        self.characters.len() > 1 && self.mission_count() == 0
+    }
+
+    pub fn saw_mission(&self) -> bool {
+        self.saw_mission
+    }
+
+    pub fn requeue(&mut self) {
+        self.pending.extend(self.events.keys().cloned());
+        self.dirty = true;
+    }
+
     pub fn load(path: &Path) -> io::Result<Self> {
         Ok(storage::read_json(path)?.unwrap_or_default())
     }
@@ -97,6 +136,9 @@ impl History {
         let mut events: Vec<_> = self
             .pending
             .iter()
+            // A later login can make a previously inferred match ambiguous
+            // while its batch is still waiting for a retry.
+            .filter(|id| self.characters.len() <= 1 || !self.inferred.contains(*id))
             .filter_map(|id| self.events.get(id).cloned())
             .collect();
         events.sort_by(|a, b| a.at.cmp(&b.at).then(a.mission.cmp(&b.mission)));
@@ -119,9 +161,10 @@ impl History {
     ) -> io::Result<usize> {
         let live = inventory::find_live(folder).map_err(io::Error::other)?;
         // Replay available archives once, retaining events from deleted logs and unacknowledged lots.
-        if !self.indexed_participants {
+        if !self.indexed_participants || !self.indexed_characters {
             self.cursors.clear();
             self.indexed_participants = true;
+            self.indexed_characters = true;
             self.dirty = true;
         }
         let current = inventory::current_log(&live);
@@ -155,6 +198,20 @@ impl History {
             if self.read_file(&p, p == current, handle).is_err() {
                 errors += 1;
             }
+        }
+        // Decide only after reading *all* archives. A second login or a direct
+        // handle match can occur in a later file. Keep candidates across IO errors.
+        if self.characters.len() != 1 || (!self.events.is_empty() && !self.using_character()) {
+            self.candidates.clear();
+        } else if errors == 0 && !self.candidates.is_empty() {
+            for (id, event) in self.candidates.drain() {
+                if !self.events.contains_key(&id) {
+                    self.inferred.insert(id.clone());
+                    self.pending.insert(id.clone());
+                    self.events.insert(id, event);
+                }
+            }
+            self.dirty = true;
         }
         for (id, event) in &mut self.events {
             let definition = self.definitions.get(id);
@@ -237,7 +294,16 @@ impl History {
                 .take_while(|ch| ch.is_ascii_digit() || *ch == '.')
                 .collect();
         }
-        if line.contains("contractDefinitionId") {
+        if line.contains("<AccountLoginCharacterStatus_Character>") {
+            c.character = line
+                .split_once(" - name ")
+                .and_then(|(_, tail)| tail.split_once(" - state STATE_CURRENT"))
+                .map(|(name, _)| name.trim().to_ascii_lowercase())
+                .filter(|name| !name.is_empty());
+            if let Some(name) = &c.character {
+                self.characters.insert(name.clone());
+            }
+        } else if line.contains("contractDefinitionId") {
             if let (Some(id), Some(def)) = (
                 field(line, "missionId [").or_else(|| field(line, "missionId[")),
                 field(line, "contractDefinitionId[")
@@ -270,10 +336,21 @@ impl History {
                     .or_default()
                     .observe(line);
             }
-        } else if line.contains("<EndMission>")
-            && !handle.is_empty()
-            && field(line, "Player[").is_some_and(|s| s.eq_ignore_ascii_case(handle))
-        {
+        } else if line.contains("<EndMission>") {
+            self.saw_mission = true;
+            let Some(player) = field(line, "Player[") else {
+                return;
+            };
+            if c.character
+                .as_deref()
+                .is_some_and(|name| !player.eq_ignore_ascii_case(name))
+            {
+                return;
+            }
+            let direct = !handle.is_empty() && player.eq_ignore_ascii_case(handle);
+            if !direct && (self.characters.len() != 1 || c.character.is_none()) {
+                return;
+            }
             let Some(id) = field(line, "MissionId[").filter(|s| uuid(s)) else {
                 return;
             };
@@ -298,18 +375,24 @@ impl History {
                 .entry(mission.clone())
                 .or_default()
                 .identify(line);
-            self.events.entry(mission.clone()).or_insert_with(|| {
-                self.pending.insert(mission.clone());
-                Event {
-                    mission,
-                    definition: None,
-                    version: format!("{}-LIVE.{}", c.branch, c.build),
-                    at: time.to_owned(),
-                    outcome: outcome.to_owned(),
-                    shared: false,
-                    participant_count: None,
-                }
-            });
+            let event = Event {
+                mission: mission.clone(),
+                definition: None,
+                version: format!("{}-LIVE.{}", c.branch, c.build),
+                at: time.to_owned(),
+                outcome: outcome.to_owned(),
+                shared: false,
+                participant_count: None,
+            };
+            if direct {
+                self.inferred.remove(&mission);
+                self.events.entry(mission.clone()).or_insert_with(|| {
+                    self.pending.insert(mission);
+                    event
+                });
+            } else if !self.events.contains_key(&mission) {
+                self.candidates.entry(mission).or_insert(event);
+            }
         }
     }
 }

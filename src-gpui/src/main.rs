@@ -726,30 +726,26 @@ impl Shell {
                 .update(cx, |input, cx| input.set_value("", window, cx));
         }
         self.page = page;
-        self.members_timer = matches!(page, Page::Members | Page::Reputations).then(|| {
-            let executor = cx.background_executor().clone();
-            cx.spawn(async move |shell, cx| {
-                loop {
-                    executor.timer(std::time::Duration::from_secs(60)).await;
-                    if shell
-                        .update(cx, |this, cx| {
-                            if matches!(this.page, Page::Members | Page::Reputations)
-                                && let Some(data) = &this.corporation
-                            {
-                                // Refresh age labels locally. Poll only on legacy servers or during outages.
-                                if !data.read(cx).presence_synced {
-                                    data.update(cx, |data, cx| data.load(true, cx));
+        self.members_timer = matches!(page, Page::Members | Page::Reputations | Page::Blueprints)
+            .then(|| {
+                let executor = cx.background_executor().clone();
+                cx.spawn(async move |shell, cx| {
+                    loop {
+                        executor.timer(std::time::Duration::from_secs(60)).await;
+                        if shell
+                            .update(cx, |this, cx| {
+                                if let Some(data) = &this.corporation {
+                                    data.update(cx, |data, cx| data.refresh_directory(cx));
+                                    cx.notify();
                                 }
-                                cx.notify();
-                            }
-                        })
-                        .is_err()
-                    {
-                        break;
+                            })
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
-                }
-            })
-        });
+                })
+            });
         if page == Page::Planning
             && let Some(planning) = &self.planning
         {

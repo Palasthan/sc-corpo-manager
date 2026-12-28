@@ -26,7 +26,15 @@ décroissance et les effets non documentés ne sont pas déduits.
 
 ### Missions partagées
 
-Seule une ligne `EndMission` correspondant au handle du membre connecté déclenche une
+Le scan privilégie les fins de mission du handle connecté. Si le handle ne correspond
+à aucune mission, il attend la lecture de toutes les archives et de `Game.log`. Il accepte
+alors un seul personnage identifié par `AccountLoginCharacterStatus_Character` avec
+`STATE_CURRENT`. La ligne `EndMission` doit identifier ce personnage dans la même session.
+Si les journaux identifient plusieurs personnages, seul le handle exact est utilisable.
+Les noms de personnages restent dans l’index du poste. Un nom trouvé uniquement dans
+une fin de mission ne suffit pas pour déduire le personnage local.
+
+Seule une ligne `EndMission` attribuée au membre connecté déclenche une
 observation. Le client regroupe les arrivées `PlayerJoined` et départs `PlayerLeft` par
 identifiant de mission, jusqu’à `MissionEnded` ou, à défaut, `EndMission`. Pour une mission
 reçue, il ajoute l’auteur indiqué par `MissionShared` sauf si celui-ci est parti. Le joueur
@@ -119,3 +127,9 @@ peut rejouer les fichiers encore présents sans doubler les points déjà enregi
 Lors de la première analyse avec le comptage des participants, le client relit une fois
 les fichiers disponibles et renvoie les observations enrichies, y compris celles déjà
 synchronisées. Il conserve les événements dont les journaux ont disparu.
+
+La première analyse avec la détection du personnage local relit également les journaux
+déjà parcourus. Si le serveur renvoie une liste de profils sans celui du membre connecté,
+le client peut renvoyer son historique local déjà confirmé. Les identifiants de mission
+évitent les doublons. Les vues Réputations et Blueprints relisent les profils chaque
+minute pour rattraper une notification manquée, même lorsque la présence est à jour.

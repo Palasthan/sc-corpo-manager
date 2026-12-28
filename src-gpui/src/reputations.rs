@@ -257,12 +257,22 @@ impl Reputations {
                 }
             }
         }));
-        self.task = Some(cx.spawn(async move |_, cx| {
+        self.task = Some(cx.spawn(async move |view, cx| {
             let mut worker = sync::Worker::new(api, endpoint, member, folder, tx);
             loop {
+                let Ok(missing) = view.read_with(cx, |this, cx| {
+                    let data = this.data.read(cx);
+                    !data.reading
+                        && data.error.is_none()
+                        && data.reputations.as_ref().is_some_and(|profiles| {
+                            !profiles.rows.iter().any(|p| p.member_id == this.owner)
+                        })
+                }) else {
+                    break;
+                };
                 worker = cx
                     .background_spawn(async move {
-                        worker.tick();
+                        worker.tick(missing);
                         worker
                     })
                     .await;
@@ -471,8 +481,12 @@ impl Render for Reputations {
         } else {
             details = details.child(muted(if data.reading {
                 "Chargement des réputations…"
+            } else if data.reputations.is_none() || data.error.is_some() {
+                "Les réputations sont momentanément indisponibles."
+            } else if self.selected == self.owner {
+                "Aucun historique reçu par le serveur pour ton compte. Consulte l’état de l’analyse sous la liste des membres."
             } else {
-                "Aucun historique synchronisé pour ce membre."
+                "Ce membre n’a pas encore synchronisé de missions depuis son poste. Son profil apparaîtra automatiquement après son premier envoi."
             }));
         }
         div()
@@ -498,7 +512,7 @@ impl Render for Reputations {
                             .min_w(px(190.))
                             .child(Input::new(&self.member_filter).w_full())
                             .child(list)
-                            .child(muted(self.status.clone()).text_sm()),
+                            .child(muted(format!("Mon poste · {}", self.status)).text_sm()),
                     )
                     .child(
                         card()

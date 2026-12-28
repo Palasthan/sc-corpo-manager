@@ -253,6 +253,18 @@ impl Corporation {
         }
     }
 
+    pub fn refresh_directory(&mut self, cx: &mut Context<Self>) {
+        match self.target {
+            // PresenceSync only contains the directory. A missed reputation
+            // invalidation cannot be recovered from a presence update.
+            Some(View::Blueprints | View::Reputations) => {
+                self.invalidate(&["reputations".into()], cx);
+            }
+            Some(View::Members) if !self.presence_synced => self.load(true, cx),
+            _ => {}
+        }
+    }
+
     pub fn presence_push(
         &mut self,
         push: crate::notifications::ServerPush,
@@ -270,7 +282,12 @@ impl Corporation {
                     self.error = None;
                 }
             }
-            ServerPush::Disconnected => self.presence_synced = false,
+            ServerPush::Disconnected => {
+                self.presence_synced = false;
+                if let Some(snapshot) = &mut self.reputations {
+                    snapshot.expires = Instant::now();
+                }
+            }
             ServerPush::PresenceUpdate { position } => return self.apply_presence(position, cx),
             _ => return,
         }

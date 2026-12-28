@@ -158,8 +158,12 @@ Le dock donne accès aux onglets principaux (ainsi qu’à **Modération** pour 
 - **Réputations** permet de choisir un membre et de rechercher une organisation dans ses guildes
   et ses factions. Les logos sont intégrés à l’application. Les initiales du nom affiché
   les remplacent si nécessaire. Le client analyse automatiquement `Game.log` et les archives de `LIVE/logbackups`
-  toutes les 30 secondes, y compris les sessions jouées pendant son absence. Le handle du
-  membre doit correspondre au joueur de la mission. Les libellés de `Data/Localization/*/global.ini`
+  toutes les 30 secondes, y compris les sessions jouées pendant son absence. Le client cherche
+  les missions du handle connecté. S’il n’en trouve aucune, il accepte le personnage local
+  uniquement si les journaux en identifient un seul et confirment sa participation à la fin de la mission.
+  Chaque membre doit lancer l’application sur son poste pour synchroniser ses propres archives.
+  Les onglets **Réputations** et **Blueprints** vérifient les profils chaque minute en complément
+  des notifications du serveur. Les libellés de `Data/Localization/*/global.ini`
   sont lus sur chaque poste, en privilégiant la langue de `user.cfg`. La recherche accepte aussi
   les noms anglais. Avant la 4.10.3, chaque participant reçoit le gain complet. À partir de
   la 4.10.3, le gain est divisé à parts égales entre les participants détectés à la clôture

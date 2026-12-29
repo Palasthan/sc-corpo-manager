@@ -140,13 +140,16 @@ impl NotificationSettings {
     }
 }
 
+// Increment only when all members need a new full scan, independently of app releases.
+const BLUEPRINT_HISTORY_GENERATION: u32 = 1;
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub accent: Accent,
     pub endpoint: String,
     pub detect_blueprints: bool,
-    // Independent of the application version: existing profiles and new installs start empty.
+    pub blueprint_history_generation: u32,
     pub blueprint_history_scanned:
         std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
     pub use_telemetry: bool,
@@ -165,6 +168,7 @@ impl Default for Preferences {
             accent: Accent::default(),
             endpoint: String::new(),
             detect_blueprints: true,
+            blueprint_history_generation: 0,
             blueprint_history_scanned: Default::default(),
             use_telemetry: true,
             share_incapacitation: true,
@@ -180,13 +184,18 @@ impl Default for Preferences {
 
 impl Preferences {
     pub fn needs_blueprint_history(&self, member_id: &str) -> bool {
-        !self
-            .blueprint_history_scanned
-            .get(&self.endpoint)
-            .is_some_and(|members| members.contains(member_id))
+        self.blueprint_history_generation < BLUEPRINT_HISTORY_GENERATION
+            || !self
+                .blueprint_history_scanned
+                .get(&self.endpoint)
+                .is_some_and(|members| members.contains(member_id))
     }
 
     pub fn mark_blueprint_history(&mut self, member_id: &str) {
+        if self.blueprint_history_generation < BLUEPRINT_HISTORY_GENERATION {
+            self.blueprint_history_scanned.clear();
+            self.blueprint_history_generation = BLUEPRINT_HISTORY_GENERATION;
+        }
         self.blueprint_history_scanned
             .entry(self.endpoint.clone())
             .or_default()
@@ -216,6 +225,27 @@ impl Preferences {
 #[cfg(test)]
 mod tests {
     use super::Preferences;
+
+    #[test]
+    fn previous_scan_does_not_skip_the_new_scan_for_any_member() {
+        let mut prefs: Preferences = serde_json::from_value(serde_json::json!({
+            "endpoint": "first",
+            "blueprint_history_scanned": {"first": ["pilot", "other"], "second": ["pilot"]}
+        }))
+        .unwrap();
+        assert!(prefs.needs_blueprint_history("pilot"));
+        prefs.mark_blueprint_history("pilot");
+
+        let mut restored: Preferences =
+            serde_json::from_value(serde_json::to_value(prefs).unwrap()).unwrap();
+        assert!(!restored.needs_blueprint_history("pilot"));
+        assert!(restored.needs_blueprint_history("other"));
+        restored.mark_blueprint_history("other");
+        assert!(!restored.needs_blueprint_history("pilot"));
+        assert!(!restored.needs_blueprint_history("other"));
+        restored.endpoint = "second".into();
+        assert!(restored.needs_blueprint_history("pilot"));
+    }
 
     #[test]
     fn full_blueprint_scan_is_once_per_backend_and_member() {

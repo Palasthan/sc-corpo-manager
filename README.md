@@ -275,6 +275,9 @@ Le dock donne accès aux onglets principaux (ainsi qu’à **Modération** pour 
   (mises à jour comprises) se limitent à `Game.log` et aux cinq archives les plus récentes.
   Le client ajoute les recettes reconnues qui te manquent et affiche la notification habituelle
   pour chaque ajout confirmé. Le suivi en direct reste actif pendant l’analyse.
+  La notification affiche les matériaux et les quantités du catalogue local quand la liste
+  est complète. Si le Wiki est disponible, le client charge les détails par identifiant de recette.
+  Lorsque plusieurs recettes ont le même nom, ouvre l’onglet **Wiki** pour choisir la bonne fiche.
   Dans **Importer depuis le jeu**,
   analyse les journaux du dossier enregistré dans les paramètres, associe les recettes à identifier,
   puis partage ta sélection. L’application réutilise le dossier et les associations

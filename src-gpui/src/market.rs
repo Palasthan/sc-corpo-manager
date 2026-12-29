@@ -101,6 +101,21 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires access to the public Star Citizen Wiki"]
+    fn live_market_lists_all_pages_and_salvage_prices() {
+        let client = wiki::wiki_client().unwrap();
+        assert!(list_commodity_ids(&client).unwrap().len() > 100);
+        for commodity in ["recycled-material-composite", "construction-materials"] {
+            assert!(
+                get_market(&client, commodity)
+                    .unwrap()
+                    .best_sell_price()
+                    .is_some()
+            );
+        }
+    }
+
+    #[test]
     fn selects_the_highest_price_a_terminal_pays_the_player() {
         let response: MarketResponse = serde_json::from_value(serde_json::json!({
             "data": {"uex_prices": {"purchase": [

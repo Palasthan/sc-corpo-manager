@@ -505,7 +505,9 @@ fn identify(
     let aliases = root.join("blueprint-aliases.json");
     let load_catalog = || {
         recent_cache::<Catalog>(&cache)
-            .filter(|c| !c.names.is_empty())
+            // Refresh older Wiki caches once to pick up the blueprint UUIDs.
+            // load_catalog still falls back to the old cache if the Wiki is offline.
+            .filter(|c| !c.names.is_empty() && (!c.recipes.is_empty() || c.item_ids.is_empty()))
             .unwrap_or_else(|| inventory::load_catalog(&cache))
     };
     let mut catalog = Arc::new(load_catalog());

@@ -230,6 +230,9 @@ impl Detail {
                             .gap_1()
                             .min_w_0()
                             .child(heading(recipe.name.clone()))
+                            .when_some(recipe.notice, |output, message| {
+                                output.child(muted(message))
+                            })
                             .when_some(recipe.craft_time.as_deref(), |output, duration| {
                                 output.child(muted(format!("Temps de fabrication · {duration}")))
                             })
@@ -1041,6 +1044,7 @@ mod tests {
                 theme::load_fonts(cx).unwrap();
                 let recipe = Recipe {
                     name: "Blueprint de test".into(),
+                    notice: None,
                     game_version: None,
                     craft_time: None,
                     image: None,

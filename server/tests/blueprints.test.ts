@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { fetchWikiBlueprintReference } from "../src/domain/blueprints";
 import { ADMIN_KEY, createTestHarness, TOKEN_ADA, TOKEN_LIN } from "./helpers";
 
 describe("Blueprints, wishlist & Wiki normalization", () => {
@@ -86,6 +87,19 @@ describe("Blueprints, wishlist & Wiki normalization", () => {
     ).json;
     expect(remainingWishes).toHaveLength(1);
     expect(remainingWishes[0].name).toBe("Beacon");
+  });
+
+  it("follows only the last page number from a duplicated Wiki pagination link", async () => {
+    const paths: string[] = [];
+    const reference = await fetchWikiBlueprintReference(async input => {
+      paths.push(String(input));
+      const next = paths.length === 1
+        ? "https://api.star-citizen.wiki/api/blueprints?page%5Bnumber%5D=1&page%5Bsize%5D=200&page%5Bnumber%5D=2"
+        : null;
+      return Response.json({ data: [{ output_name: "Item " + paths.length }], links: { next } });
+    });
+    expect(paths[1]).toBe("https://api.star-citizen.wiki/api/blueprints?page%5Bsize%5D=200&page%5Bnumber%5D=2");
+    expect(reference.names.size).toBe(2);
   });
 
   it("normalizes catalog recipe aliases from mocked Wiki reference while keeping all holders", async () => {

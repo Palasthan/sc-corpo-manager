@@ -141,6 +141,27 @@ pub fn scan_blueprints(
     Ok(analysis)
 }
 
+pub use crate::inventory::CachedRecipe;
+
+pub fn cached_recipe(name: &str) -> Result<Option<CachedRecipe>, String> {
+    let Ok(root) = storage::app_data_dir() else {
+        return Ok(None);
+    };
+    let path = root.join("blueprint-categories.json");
+    let mut catalog = storage::read_json::<inventory::Catalog>(&path)
+        .ok()
+        .flatten()
+        .filter(|c| !c.recipes.is_empty())
+        .unwrap_or_else(|| inventory::load_catalog(&path));
+    let key = recipe_key(name);
+    if catalog.ambiguous_recipes.contains(&key) {
+        return Err(
+            "Plusieurs recettes portent ce nom. Sélectionne la fiche dans l’onglet Wiki.".into(),
+        );
+    }
+    Ok(catalog.recipes.remove(&key))
+}
+
 pub fn recipe_key(name: &str) -> String {
     inventory::recipe_key(name)
 }

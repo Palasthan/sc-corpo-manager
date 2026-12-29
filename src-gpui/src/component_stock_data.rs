@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::{
     backend::{ApiError, Authenticated},
     expense_queue::PendingEntry,
-    wiki::{api_url, get, wiki_client},
+    wiki::{api_url, list, wiki_client},
 };
 
 pub const TABLE: &str = "component_stock";
@@ -99,43 +99,22 @@ impl CatalogSource {
     }
 }
 
-#[derive(Deserialize)]
-struct WikiPage {
-    data: Vec<WikiItem>,
-    meta: WikiPageMeta,
-}
-
-#[derive(Deserialize)]
-struct WikiPageMeta {
-    last_page: usize,
-}
-
 pub fn load_catalog(source: CatalogSource) -> Result<Vec<WikiItem>, String> {
     let client = wiki_client()?;
-    let mut items = Vec::new();
-    let mut page = 1;
-    loop {
-        let mut url = api_url(source.path());
-        {
-            let mut query = url.query_pairs_mut();
-            query
-                .append_pair("sort", "name")
-                .append_pair("page[size]", "50")
-                .append_pair("page[number]", &page.to_string());
-            if matches!(source, CatalogSource::Components) {
-                query.append_pair("filter[category]", "vehicle-components");
+    let mut items: Vec<WikiItem> = Vec::new();
+    match source {
+        CatalogSource::Weapons => items = list(&client, api_url(source.path()))?,
+        CatalogSource::Components => {
+            // The category filter fails on paginated requests. These four types
+            // make up the Wiki's vehicle-components category.
+            for kind in ["Cooler", "PowerPlant", "QuantumDrive", "Shield"] {
+                let mut url = api_url(source.path());
+                url.query_pairs_mut().append_pair("filter[type]", kind);
+                items.extend(list::<WikiItem>(&client, url)?);
             }
         }
-        let response: WikiPage = get(&client, url)?;
-        if response.data.is_empty() && page < response.meta.last_page {
-            return Err("Le catalogue du Wiki est incomplet.".into());
-        }
-        items.extend(response.data);
-        if page >= response.meta.last_page {
-            break;
-        }
-        page += 1;
     }
+    items.sort_by_cached_key(|item| item.name.to_lowercase());
     items.retain(WikiItem::is_selectable);
     if items.is_empty() {
         return Err("Le catalogue du Wiki est vide.".into());

@@ -106,11 +106,6 @@ impl RefineryChange {
 }
 
 #[derive(Deserialize)]
-struct Catalogue {
-    data: Vec<Commodity>,
-}
-
-#[derive(Deserialize)]
 struct Material {
     name: String,
     uuid: String,
@@ -118,6 +113,7 @@ struct Material {
 
 #[derive(Deserialize)]
 struct Commodity {
+    kind: Option<String>,
     uuid: String,
     name: String,
     tier: Option<String>,
@@ -133,14 +129,11 @@ pub struct Refinable {
 }
 
 pub fn refinables() -> Result<Vec<Refinable>, String> {
-    let mut url = wiki::api_url("/api/commodities");
-    url.query_pairs_mut()
-        .append_pair("filter[kind]", "mineable")
-        .append_pair("page[size]", "100");
-    let catalogue: Catalogue = wiki::get(&wiki::wiki_client()?, url)?;
+    let catalogue: Vec<Commodity> =
+        wiki::list(&wiki::wiki_client()?, wiki::api_url("/api/commodities"))?;
     let mut rows: Vec<_> = catalogue
-        .data
         .into_iter()
+        .filter(|ore| ore.kind.as_deref() == Some("mineable"))
         .filter_map(|ore| {
             let refined = ore.refined_version?;
             Some(Refinable {

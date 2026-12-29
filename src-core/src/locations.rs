@@ -85,7 +85,7 @@ fn fetch() -> Option<Vec<CachedLocation>> {
     let mut places = Vec::new();
     for page in 1..=100 {
         let response: Page = client
-            .get(format!("https://api.star-citizen.wiki/api/locations?sort=name&page%5Bsize%5D=200&page%5Bnumber%5D={page}"))
+            .get(format!("https://api.star-citizen.wiki/api/locations?page%5Bsize%5D=200&page%5Bnumber%5D={page}"))
             .send()
             .ok()?
             .error_for_status()

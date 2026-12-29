@@ -4,6 +4,7 @@ use std::{
     thread,
 };
 
+use corpo_core::blueprint_import::{self, CachedRecipe};
 use gpui_kit::RenderImage;
 use reqwest::{Url, blocking::Client};
 use serde_json::Value;
@@ -31,6 +32,7 @@ pub(super) struct Page {
 
 pub(super) struct Recipe {
     pub name: String,
+    pub notice: Option<&'static str>,
     pub game_version: Option<String>,
     pub craft_time: Option<String>,
     pub image: Option<Arc<RenderImage>>,
@@ -179,7 +181,44 @@ pub(super) fn page(number: usize) -> Result<Page, String> {
     })
 }
 
+pub(super) fn catalog_recipe_preview(name: &str, summary: CachedRecipe) -> Option<Recipe> {
+    let ingredients = summary.ingredients?;
+    Some(Recipe {
+        name: name.to_owned(),
+        notice: Some("Matériaux du catalogue local."),
+        ingredients: ingredients.iter().map(Ingredient::from_wiki).collect(),
+        game_version: None,
+        craft_time: None,
+        image: None,
+        url: None,
+        available_by_default: false,
+        missions: Vec::new(),
+        quality: QualityData::default(),
+        base_stats: BTreeMap::new(),
+    })
+}
+
 pub(super) fn recipe(name: &str, recipe_id: Option<Uuid>) -> Result<Option<Recipe>, String> {
+    if recipe_id.is_none()
+        && let Some(summary) = blueprint_import::cached_recipe(name)?
+        && let Ok(uuid) = summary.uuid.parse()
+    {
+        let detail = fetch_recipe(name, Some(uuid));
+        if matches!(&detail, Ok(Some(recipe)) if recipe.notice.is_none() && !recipe.ingredients.is_empty())
+        {
+            return detail;
+        }
+        if let Some(preview) = catalog_recipe_preview(name, summary) {
+            return Ok(Some(preview));
+        }
+        if detail.is_ok() {
+            return detail;
+        }
+    }
+    fetch_recipe(name, recipe_id)
+}
+
+fn fetch_recipe(name: &str, recipe_id: Option<Uuid>) -> Result<Option<Recipe>, String> {
     let client = wiki_client()?;
     let url = match recipe_id {
         Some(id) => api_url(&format!("/api/blueprints/{id}")),
@@ -196,6 +235,11 @@ pub(super) fn recipe(name: &str, recipe_id: Option<Uuid>) -> Result<Option<Recip
     let data = &response["data"];
     let output_name = string(&data["output_name"])
         .ok_or("Le Wiki Star Citizen a renvoyé une fiche de fabrication incomplète.")?;
+    if normalized(&blueprint_import::recipe_key(&output_name))
+        != normalized(&blueprint_import::recipe_key(name))
+    {
+        return Err("La fiche du Wiki correspond à une autre variante.".into());
+    }
     let quality = QualityData::from_wiki(&data["aspects"], &data["tiers"]);
     let (image, base_stats, ingredients) = thread::scope(|scope| {
         let output_task = scope.spawn(|| {
@@ -224,11 +268,14 @@ pub(super) fn recipe(name: &str, recipe_id: Option<Uuid>) -> Result<Option<Recip
             ingredients
                 .into_iter()
                 .filter_map(|task| task.join().ok())
-                .collect(),
+                .collect::<Vec<_>>(),
         )
     });
     Ok(Some(Recipe {
         name: output_name,
+        notice: usize_field(&data["ingredient_count"])
+            .filter(|&count| count > ingredients.len())
+            .map(|_| "La liste des matériaux fournie par le Wiki est incomplète."),
         game_version: string(&data["game_version"]),
         craft_time: string(&data["craft_time_label"]),
         image,
@@ -387,6 +434,8 @@ fn fill_missions(
             break;
         }
     }
+    // If the filtered index fails, the blueprint still supplies exact mission IDs.
+    missing.extend(remaining);
     for uuid in missing {
         let mut url = api_url(&format!("/api/missions/{uuid}"));
         if let Some(version) = version {
@@ -833,6 +882,40 @@ mod tests {
     }
 
     #[test]
+    fn acquisition_preview_keeps_material_units_and_quantities_without_the_wiki() {
+        let summary = CachedRecipe {
+            uuid: "1bfb2db6-2be8-4960-ae41-202cd89019a1".into(),
+            ingredients: Some(vec![
+                json!({"name":"Ouratite", "quantity_scu":0.03}),
+                json!({"name":"Component", "quantity":2}),
+            ]),
+        };
+        let preview = catalog_recipe_preview("Testudo Helmet Earthshake", summary).unwrap();
+        assert_eq!(preview.ingredients[0].name, "Ouratite");
+        assert_eq!(preview.ingredients[0].quantity_scu, Some(0.03));
+        assert_eq!(preview.ingredients[1].quantity, Some(2.0));
+    }
+
+    #[test]
+    #[ignore = "requires access to the public Star Citizen Wiki"]
+    fn live_catalog_resolves_testudo_without_name_search() {
+        let state = blueprint_import::ImportState::default();
+        assert!(
+            std::path::Path::new(&std::env::var_os("LOCALAPPDATA").unwrap())
+                .starts_with(std::env::temp_dir())
+        );
+        blueprint_import::scan_blueprints(None, |_| {}, &state).unwrap();
+        let name = "Testudo Helmet Earthshake";
+        let summary = blueprint_import::cached_recipe(name).unwrap().unwrap();
+        let id = summary.uuid.parse().unwrap();
+        let preview = catalog_recipe_preview(name, summary).unwrap();
+        let detail = fetch_recipe(name, Some(id)).unwrap().unwrap();
+        assert!(!preview.ingredients.is_empty());
+        assert_eq!(preview.ingredients.len(), detail.ingredients.len());
+        assert_eq!(detail.name, name);
+    }
+
+    #[test]
     fn quoted_recipe_uses_the_blueprint_query_and_checks_the_variant() {
         let name = r#"Arclight "Midnight" Pistol"#;
         let wanted = "494617be-9487-4919-93ae-d17c059d4639";
@@ -884,20 +967,13 @@ mod tests {
     #[test]
     #[ignore = "requires access to the public Star Citizen Wiki"]
     fn live_quoted_blueprints_resolve_to_the_correct_detail() {
-        let client = wiki_client().unwrap();
         for name in [
             r#"Arclight "Midnight" Pistol"#,
             r#"P8-SC "Midnight" SMG"#,
             "SW16BR1 “Buzzsaw” Repeater",
         ] {
-            let url = find_recipe(name, |url| get(&client, url))
-                .unwrap()
-                .expect(name);
-            let detail: Value = get(&client, url).unwrap();
-            assert_eq!(
-                normalized(detail["data"]["output_name"].as_str().unwrap()),
-                normalized(name)
-            );
+            let detail = recipe(name, None).unwrap().expect(name);
+            assert_eq!(normalized(&detail.name), normalized(name));
         }
     }
 

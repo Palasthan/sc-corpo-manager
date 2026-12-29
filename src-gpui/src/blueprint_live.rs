@@ -44,6 +44,8 @@ struct Pending {
     payload: Value,
     #[serde(default)]
     recovered_name: Option<String>,
+    #[serde(default)]
+    cached_recipe: Option<blueprint_import::CachedRecipe>,
 }
 
 impl PendingEntry for Pending {
@@ -525,6 +527,7 @@ impl LiveBlueprints {
                     id: format!("bp_{}", Uuid::new_v4()),
                     payload,
                     recovered_name: Some(catalog.names[&key].clone()),
+                    cached_recipe: catalog.recipes.get(&key).cloned(),
                 };
                 // Archive imports can involve hundreds of atomic disk writes.
                 let queue = outbox.clone();
@@ -717,11 +720,13 @@ impl LiveBlueprints {
             }
         };
         let name = catalog.names[key].clone();
+        let cached_recipe = catalog.recipes.get(key).cloned();
         let id = id.to_owned();
         let pending = Pending {
             id: id.clone(),
             payload,
             recovered_name: None,
+            cached_recipe: None,
         };
         let saved = self.queue_import(pending, cx);
         if let Some(card) = self.cards.iter_mut().find(|c| c.id == id) {
@@ -733,7 +738,7 @@ impl LiveBlueprints {
                 "Sauvegarde locale indisponible. Enregistrement en attente…"
             }
             .into();
-            self.load_recipe(id, name, toast_body, cx);
+            self.load_recipe(id, name, cached_recipe, toast_body, cx);
         } else if let Some(body) = toast_body {
             self.notify_acquisition(&name, &body, None, cx);
         }
@@ -743,6 +748,7 @@ impl LiveBlueprints {
         &mut self,
         id: String,
         name: String,
+        cached_recipe: Option<blueprint_import::CachedRecipe>,
         toast_body: Option<String>,
         cx: &mut Context<Self>,
     ) {
@@ -763,7 +769,14 @@ impl LiveBlueprints {
             .detach();
         }
         let title_for_toast = name.clone();
-        let request = cx.background_spawn(async move { blueprint_wiki::recipe(&name, None) });
+        let recipe_id = cached_recipe.as_ref().and_then(|r| r.uuid.parse().ok());
+        if let Some(summary) = cached_recipe
+            && let Some(recipe) = blueprint_wiki::catalog_recipe_preview(&name, summary)
+            && let Some(card) = self.cards.iter_mut().find(|c| c.id == id)
+        {
+            card.recipe = Some(Ok(Some(recipe)));
+        }
+        let request = cx.background_spawn(async move { blueprint_wiki::recipe(&name, recipe_id) });
         cx.spawn(async move |view, cx| {
             let recipe = request.await;
             let _ = view.update(cx, |this, cx| {
@@ -778,7 +791,12 @@ impl LiveBlueprints {
                     this.notify_acquisition(&title_for_toast, &body, image, cx);
                 }
                 if let Some(card) = this.cards.iter_mut().find(|c| c.id == id) {
-                    card.recipe = Some(recipe);
+                    // A failed enrichment must never replace a usable local preview.
+                    if card.recipe.is_none()
+                        || matches!(&recipe, Ok(Some(r)) if r.notice.is_none() && !r.ingredients.is_empty())
+                    {
+                        card.recipe = Some(recipe);
+                    }
                     crate::image_cache::flush_gpu_drops(cx);
                     cx.notify();
                 }
@@ -864,7 +882,13 @@ impl LiveBlueprints {
                                 status: message.clone(),
                                 recipe: None,
                             });
-                            this.load_recipe(entry.id.clone(), name, Some(message.clone()), cx);
+                            this.load_recipe(
+                                entry.id.clone(),
+                                name,
+                                entry.cached_recipe,
+                                Some(message.clone()),
+                                cx,
+                            );
                         }
                         // The backend deduplicates possession if cleanup fails or the app exits mid-request.
                         if let Some(outbox) = &this.outbox {
@@ -1028,6 +1052,7 @@ impl Render for LiveBlueprints {
                 }
                 Some(Ok(Some(recipe))) => content
                     .child(heading("Matériaux nécessaires"))
+                    .when_some(recipe.notice, |d, message| d.child(muted(message)))
                     .when(recipe.ingredients.is_empty(), |d| {
                         d.child(muted("Aucun matériau répertorié."))
                     })
@@ -1348,6 +1373,14 @@ mod tests {
                 .unwrap()
                 .join("blueprint-categories.json"),
             &Catalog {
+                recipes: [(
+                    "surveyor".into(),
+                    corpo_core::blueprint_import::CachedRecipe {
+                        uuid: uuid::Uuid::nil().to_string(),
+                        ingredients: Some(vec![json!({"name":"Ouratite", "quantity_scu":0.03})]),
+                    },
+                )]
+                .into(),
                 names: ["Owned", "Concurrent", "Surveyor"]
                     .into_iter()
                     .map(|name| (name.to_lowercase(), name.to_owned()))
@@ -1425,6 +1458,11 @@ mod tests {
                                 .needs_blueprint_history("pilot-1")
                         );
                         assert_eq!(v.cards[0].name, "Surveyor");
+                        let Some(Ok(Some(preview))) = &v.cards[0].recipe else {
+                            panic!("Missing materials from the queued acquisition");
+                        };
+                        assert_eq!(preview.ingredients[0].name, "Ouratite");
+                        assert_eq!(preview.ingredients[0].quantity_scu, Some(0.03));
                         assert_eq!(
                             v.cards[0].status,
                             "Ajouté à tes blueprints. Retiré de ta wishlist."

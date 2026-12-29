@@ -369,6 +369,16 @@ export async function fetchWikiBlueprintReference(
       }
     }
     url = page.links?.next ?? null;
+    // The Wiki sometimes repeats the current page before the requested next page.
+    if (url && /^https:\/\/api\.star-citizen\.wiki\/api\/blueprints\?/u.test(url)) {
+      const next = new URL(url);
+      const numbers = next.searchParams.getAll("page[number]");
+      if (numbers.length > 1) {
+        next.searchParams.delete("page[number]");
+        next.searchParams.append("page[number]", numbers[numbers.length - 1]!);
+        url = next.toString();
+      }
+    }
   }
 
   if (names.size === 0) {

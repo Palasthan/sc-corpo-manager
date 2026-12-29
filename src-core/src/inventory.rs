@@ -54,6 +54,17 @@ pub struct Catalog {
     pub categories: BTreeMap<String, String>,
     #[serde(default)]
     pub item_ids: BTreeMap<String, String>,
+    // Blueprint UUIDs are distinct from the UUIDs of the items they produce.
+    #[serde(default)]
+    pub recipes: BTreeMap<String, CachedRecipe>,
+    #[serde(default)]
+    pub ambiguous_recipes: BTreeSet<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CachedRecipe {
+    pub uuid: String,
+    pub ingredients: Option<Vec<Value>>,
 }
 
 impl Catalog {
@@ -87,6 +98,10 @@ struct PageLinks {
 
 #[derive(Deserialize)]
 struct Blueprint {
+    uuid: Option<String>,
+    #[serde(default)]
+    ingredients: Value,
+    ingredient_count: Option<usize>,
     output_name: Option<String>,
     output_item_uuid: Option<String>,
     output: Option<OutputItem>,
@@ -150,7 +165,25 @@ fn catalog_from_pages(
     let mut visited = HashSet::new();
     let mut next = Some(BLUEPRINTS_URL.to_owned());
     while let Some(raw) = next.take() {
-        let url = Url::parse(&raw).map_err(|error| error.to_string())?;
+        let mut url = Url::parse(&raw).map_err(|error| error.to_string())?;
+        // Some Wiki links contain both the current and next page[number].
+        // Retain the final occurrence before checking for cycles and requesting the page.
+        let page_numbers: Vec<_> = url
+            .query_pairs()
+            .filter(|(k, _)| k == "page[number]")
+            .map(|(_, v)| v.into_owned())
+            .collect();
+        if page_numbers.len() > 1 {
+            let other: Vec<_> = url
+                .query_pairs()
+                .into_owned()
+                .filter(|(k, _)| k != "page[number]")
+                .collect();
+            url.query_pairs_mut()
+                .clear()
+                .extend_pairs(other)
+                .append_pair("page[number]", page_numbers.last().unwrap());
+        }
         if url.scheme() != "https"
             || url.host_str() != Some("api.star-citizen.wiki")
             || url.path() != "/api/blueprints"
@@ -169,6 +202,32 @@ fn catalog_from_pages(
             let name = clean_label(&recipe_name(name), 240, true)?;
             let key = recipe_key(&name);
             let canonical = catalog.names.entry(key.clone()).or_insert(name);
+            if let Some(uuid) = item.uuid.filter(|id| !id.is_empty())
+                && !catalog.ambiguous_recipes.contains(&key)
+            {
+                if catalog
+                    .recipes
+                    .get(&key)
+                    .is_some_and(|known| known.uuid != uuid)
+                {
+                    // A name alone cannot identify two distinct blueprints.
+                    catalog.recipes.remove(&key);
+                    catalog.ambiguous_recipes.insert(key.clone());
+                } else {
+                    let ingredients = match item.ingredients {
+                        Value::Array(rows)
+                            if item.ingredient_count.is_none_or(|n| n == rows.len())
+                                && rows.iter().all(|row| row["name"].is_string()) =>
+                        {
+                            Some(rows)
+                        }
+                        _ => None,
+                    };
+                    catalog
+                        .recipes
+                        .insert(key.clone(), CachedRecipe { uuid, ingredients });
+                }
+            }
             if let Some(item_id) = item.output_item_uuid.filter(|value| !value.is_empty()) {
                 catalog.item_ids.insert(item_id, canonical.clone());
             }
@@ -1243,6 +1302,49 @@ mod tests {
     }
 
     #[test]
+    fn catalog_follows_the_last_page_number_and_stops_on_a_repeated_page() {
+        let next = "https://api.star-citizen.wiki/api/blueprints?page%5Bnumber%5D=2&page%5Bsize%5D=200&page%5Bnumber%5D=3";
+        let mut requested = Vec::new();
+        let result = catalog_from_pages(|url| {
+            requested.push(url.to_string());
+            serde_json::from_value(json!({"data": [], "links":{"next": next}}))
+                .map_err(|e| e.to_string())
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            requested,
+            [
+                BLUEPRINTS_URL,
+                &format!("{BLUEPRINTS_URL}&page%5Bnumber%5D=3")
+            ]
+        );
+    }
+
+    #[test]
+    fn cached_recipes_keep_variants_separate_and_reject_ambiguous_or_partial_data() {
+        let catalog = catalog_from_pages(|_| {
+            serde_json::from_value(json!({"data": [
+                {"output_name":"Testudo Helmet Earthshake", "uuid":"helmet", "ingredient_count":1,
+                 "ingredients":[{"name":"Ouratite","quantity_scu":0.03}]},
+                {"output_name":"Testudo Helmet", "uuid":"base", "ingredient_count":2,"ingredients":[]},
+                {"output_name":"Duplicate", "uuid":"a"},
+                {"output_name":"Duplicate", "uuid":"b"},
+                {"output_name":"Duplicate", "uuid":"c"}
+            ], "links":{"next":null}})).map_err(|error| error.to_string())
+        }).unwrap();
+        let helmet = &catalog.recipes["testudo helmet earthshake"];
+        assert_eq!(helmet.uuid, "helmet");
+        assert_eq!(
+            helmet.ingredients.as_ref().unwrap()[0]["quantity_scu"],
+            0.03
+        );
+        assert!(catalog.recipes["testudo helmet"].ingredients.is_none());
+        assert!(!catalog.recipes.contains_key("duplicate"));
+        assert!(catalog.ambiguous_recipes.contains("duplicate"));
+        assert!(catalog.names.contains_key("duplicate"));
+    }
+
+    #[test]
     fn catalog_reads_all_pages_and_understands_legacy_cache_on_query_failure() {
         let next = "https://api.star-citizen.wiki/api/blueprints?page%5Bnumber%5D=2";
         let mut requested = Vec::new();
@@ -1251,13 +1353,14 @@ mod tests {
             let data = if url.as_str() == BLUEPRINTS_URL {
                 json!({"data": [{"output_name": "Bendix", "output": {"type_label": "Docking Collar"}}], "links": {"next": next}})
             } else {
-                json!({"data": [{"output_name": "Surveyor", "output_item_uuid": "surveyor-id", "output": {"type": "Radar", "type_label": "Radar", "grade": "3"}}], "links": {"next": null}})
+                json!({"data": [{"output_name": "Surveyor", "uuid": "recipe-id", "output_item_uuid": "surveyor-id", "output": {"type": "Radar", "type_label": "Radar", "grade": "3"}}], "links": {"next": null}})
             };
             serde_json::from_value(data).map_err(|error| error.to_string())
         }).unwrap();
         assert_eq!(requested, [BLUEPRINTS_URL, next]);
         assert_eq!(catalog.names["surveyor"], "Surveyor");
         assert_eq!(catalog.item_ids["surveyor-id"], "Surveyor");
+        assert_eq!(catalog.recipes["surveyor"].uuid, "recipe-id");
         assert_eq!(catalog.categories["surveyor industrial c"], "Radar");
         assert!(!catalog.categories.contains_key("surveyor industrial d"));
         let folder = tempdir().unwrap();

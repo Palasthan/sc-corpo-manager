@@ -94,7 +94,6 @@ fn load() -> Result<Vec<(String, String)>, String> {
     load_pages(|page| {
         let mut url = api_url("/api/locations");
         url.query_pairs_mut()
-            .append_pair("sort", "name")
             .append_pair("page[size]", "200")
             .append_pair("page[number]", &page.to_string());
         get(&client, url)

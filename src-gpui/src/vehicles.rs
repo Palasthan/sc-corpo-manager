@@ -1,4 +1,7 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, OnceLock},
+};
 
 use gpui_kit::RenderImage;
 use reqwest::Url;
@@ -9,6 +12,7 @@ use crate::{
     wiki::{api_url, get, is_rsi_url, wiki_client},
 };
 
+#[derive(Clone)]
 pub struct Vehicle {
     pub name: String,
     pub manufacturer: String,
@@ -23,39 +27,77 @@ pub struct Vehicle {
     thumbnail: Option<Url>,
 }
 
-pub fn names() -> Result<Vec<String>, String> {
-    let client = wiki_client()?;
-    let mut url = api_url("/api/vehicles");
-    url.query_pairs_mut()
-        .append_pair("page[size]", "100")
-        .append_pair("page[number]", "1");
-    let first: Value = get(&client, url.clone())?;
-    let pages = first["meta"]["last_page"].as_u64().unwrap_or(1);
-    let mut names = BTreeSet::new();
-    add_names(&mut names, &first)?;
-    for page in 2..=pages {
-        url.query_pairs_mut()
-            .clear()
-            .append_pair("page[size]", "100")
-            .append_pair("page[number]", &page.to_string());
-        add_names(&mut names, &get(&client, url.clone())?)?;
-    }
-    Ok(names.into_iter().collect())
+// The paginated index already includes every field displayed in the fleet.
+struct Model {
+    vehicle: Vehicle,
+    aliases: Vec<String>,
 }
 
-fn add_names(names: &mut BTreeSet<String>, response: &Value) -> Result<(), String> {
-    let rows = response["data"]
-        .as_array()
-        .ok_or("Liste vaisseaux indisponible sur le Wiki.")?;
-    names.extend(
-        rows.iter()
-            .filter_map(|row| row["name"].as_str())
-            .map(str::to_owned),
-    );
-    Ok(())
+static MODELS: OnceLock<Vec<Model>> = OnceLock::new();
+
+fn models() -> Result<&'static [Model], String> {
+    if let Some(models) = MODELS.get() {
+        return Ok(models);
+    }
+    let client = wiki_client()?;
+    let mut models = Vec::new();
+    for number in 1..=100 {
+        let mut url = api_url("/api/vehicles");
+        url.query_pairs_mut()
+            .append_pair("page[size]", "100")
+            .append_pair("page[number]", &number.to_string());
+        let page: Value = get(&client, url)?;
+        let rows = page["data"]
+            .as_array()
+            .filter(|rows| !rows.is_empty())
+            .ok_or("Liste de vaisseaux indisponible sur le Wiki.")?;
+        models.extend(rows.iter().filter_map(|row| {
+            let name = row["name"].as_str()?;
+            Some(Model {
+                vehicle: decode_vehicle(row, name),
+                aliases: ["game_name", "slug", "class_name"]
+                    .into_iter()
+                    .filter_map(|key| row[key].as_str().map(str::to_owned))
+                    .collect(),
+            })
+        }));
+        if page["meta"]["last_page"]
+            .as_u64()
+            .is_some_and(|last| number >= last)
+        {
+            return Ok(MODELS.get_or_init(|| models));
+        }
+    }
+    Err("Pagination des vaisseaux invalide.".into())
+}
+
+pub fn names() -> Result<Vec<String>, String> {
+    Ok(models()?
+        .iter()
+        .map(|m| m.vehicle.name.clone())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
+}
+
+fn indexed_model(name: &str) -> Option<Vehicle> {
+    let list = models().ok()?;
+    list.iter()
+        .find(|m| m.vehicle.name.eq_ignore_ascii_case(name))
+        .or_else(|| {
+            list.iter().find(|m| {
+                m.aliases
+                    .iter()
+                    .any(|alias| alias.eq_ignore_ascii_case(name))
+            })
+        })
+        .map(|m| m.vehicle.clone())
 }
 
 pub fn find(model: &str) -> Result<Option<Vehicle>, String> {
+    if let Some(vehicle) = indexed_model(model.trim()) {
+        return Ok(Some(vehicle));
+    }
     let client = wiki_client()?;
     let mut search = api_url("/api/search");
     search
@@ -81,6 +123,9 @@ pub fn find(model: &str) -> Result<Option<Vehicle>, String> {
 
 pub fn find_by_name(model: &str) -> Result<Option<Vehicle>, String> {
     let model = model.trim();
+    if let Some(vehicle) = indexed_model(model) {
+        return Ok(Some(vehicle));
+    }
     let client = wiki_client()?;
     let mut url = api_url("/api/vehicles");
     url.path_segments_mut()
@@ -178,6 +223,20 @@ mod tests {
     use super::{decode_vehicle, is_rsi_url};
     use reqwest::Url;
     use serde_json::json;
+
+    #[test]
+    #[ignore = "requires access to the public Star Citizen Wiki"]
+    fn live_fleet_resolves_display_and_game_names_from_the_index() {
+        assert!(super::names().unwrap().len() > 100);
+        assert_eq!(
+            super::find_by_name("Cutlass Black").unwrap().unwrap().name,
+            "Cutlass Black"
+        );
+        assert_eq!(
+            super::find("Anvil Carrack").unwrap().unwrap().name,
+            "Carrack"
+        );
+    }
 
     #[test]
     fn vehicle_detail_accepts_localized_fields_and_validates_rsi_links() {
